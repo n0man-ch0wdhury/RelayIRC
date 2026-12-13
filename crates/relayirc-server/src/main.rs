@@ -23,38 +23,53 @@ struct Args {
     command: Option<Command>,
 
     /// Plaintext listen address
-    #[arg(long, default_value = "127.0.0.1:6667")]
+    #[arg(long, default_value = "127.0.0.1:6667", env = "RELAYIRC_BIND")]
     bind: SocketAddr,
 
     /// TLS listen address, used when a certificate is given
-    #[arg(long, default_value = "127.0.0.1:6697")]
+    #[arg(long, default_value = "127.0.0.1:6697", env = "RELAYIRC_TLS_BIND")]
     tls_bind: SocketAddr,
 
     /// PEM certificate chain; enables the TLS listener
-    #[arg(long, value_name = "FILE", requires = "tls_key")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_key",
+        env = "RELAYIRC_TLS_CERT"
+    )]
     tls_cert: Option<PathBuf>,
 
     /// PEM private key for --tls-cert
-    #[arg(long, value_name = "FILE", requires = "tls_cert")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_cert",
+        env = "RELAYIRC_TLS_KEY"
+    )]
     tls_key: Option<PathBuf>,
 
     /// Serve TLS only, without a plaintext listener
-    #[arg(long, requires = "tls_cert")]
+    #[arg(long, requires = "tls_cert", env = "RELAYIRC_TLS_ONLY")]
     tls_only: bool,
 
     /// Server name shown to clients
-    #[arg(long, default_value = "irc.relayirc.local")]
+    #[arg(
+        long,
+        default_value = "irc.relayirc.local",
+        env = "RELAYIRC_SERVER_NAME"
+    )]
     server_name: String,
 
     /// Network name shown to clients
-    #[arg(long, default_value = "RelayIRC")]
+    #[arg(long, default_value = "RelayIRC", env = "RELAYIRC_NETWORK")]
     network: String,
 
     /// Message of the day, or @FILE to read it from a file
     #[arg(
         long,
         value_name = "TEXT|@FILE",
-        default_value = "Welcome to RelayIRC."
+        default_value = "Welcome to RelayIRC.",
+        env = "RELAYIRC_MOTD"
     )]
     motd: String,
 
@@ -65,48 +80,54 @@ struct Args {
 
     /// SQLite file for accounts, created if missing. Without it, accounts are
     /// disabled
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "RELAYIRC_DB")]
     db: Option<PathBuf>,
 
     /// Account that becomes a server operator when it logs in. It must already
-    /// be registered. May be repeated
-    #[arg(long, value_name = "ACCOUNT", requires = "db")]
+    /// be registered. May be repeated, or a list separated by commas
+    #[arg(
+        long,
+        value_name = "ACCOUNT",
+        requires = "db",
+        env = "RELAYIRC_OPERATOR",
+        value_delimiter = ','
+    )]
     operator: Vec<String>,
 
     /// How long channels keep messages for logged-in members who are away: from
     /// 1m to 7d, or off. Channel operators can change it with mode +H. Needs
     /// --db
-    #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history)]
+    #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history, env = "RELAYIRC_HISTORY")]
     history: History,
 
     /// File with the key that encrypts kept messages, created if missing
     /// [default: the --db file's name followed by .key]
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "RELAYIRC_HISTORY_KEY")]
     history_key: Option<PathBuf>,
 
     /// Delete kept messages as soon as every member has received them. Channel
     /// operators can change it with mode +D
-    #[arg(long)]
+    #[arg(long, env = "RELAYIRC_HISTORY_UNTIL_SEEN")]
     history_until_seen: bool,
 
     /// Maximum simultaneous connections
-    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000), env = "RELAYIRC_MAX_CLIENTS")]
     max_clients: u32,
 
     /// Sustained messages per second allowed per client
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..), env = "RELAYIRC_RATE")]
     rate: u32,
 
     /// Messages a client may send in a burst
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..), env = "RELAYIRC_BURST")]
     burst: u32,
 
     /// Seconds of silence before a client is pinged
-    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86_400), env = "RELAYIRC_PING_INTERVAL")]
     ping_interval: u64,
 
     /// Seconds a pinged client has to respond
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400), env = "RELAYIRC_PONG_TIMEOUT")]
     pong_timeout: u64,
 }
 
