@@ -2,7 +2,7 @@
 //! messages to send come out through [`App::take_outgoing`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -36,7 +36,7 @@ const COMMANDS: [(&str, &str, &str); 22] = [
         "store private messages on the server, if the other person does too",
     ),
     ("/invite", "<nick> [#channel]", "invite someone"),
-    ("/join", "<#channel>", "join a channel"),
+    ("/join", "<#channel> [password]", "join a channel"),
     ("/kick", "[#channel] <nick> [reason]", "remove someone"),
     (
         "/kill",
@@ -330,6 +330,8 @@ pub struct App {
     channels: Vec<String>,
     /// Keys of channels being joined again, which must not take the focus.
     rejoining: HashSet<String>,
+    /// Passwords of channels by key, for joining again.
+    passwords: HashMap<String, String>,
     /// While the server may still tell us about channels that our other devices
     /// are in: the keys of the channels we want.
     starting: Option<HashSet<String>>,
@@ -383,6 +385,7 @@ impl App {
             reclaim: None,
             channels: identity.channels.clone(),
             rejoining: HashSet::new(),
+            passwords: HashMap::new(),
             starting: None,
             returning: false,
             reconnect: false,
@@ -594,18 +597,32 @@ impl App {
         }
         self.returning = true;
 
+        // Those with a password each get a message of their own.
+        let (locked, open): (Vec<String>, Vec<String>) = missing
+            .into_iter()
+            .partition(|name| self.passwords.contains_key(&irc_lower(name)));
         let mut batches: Vec<String> = Vec::new();
-        for channel in &missing {
+        for channel in open {
             match batches.last_mut() {
                 Some(batch) if batch.len() + channel.len() < 400 => {
                     batch.push(',');
-                    batch.push_str(channel);
+                    batch.push_str(&channel);
                 }
-                _ => batches.push(channel.clone()),
+                _ => batches.push(channel),
             }
         }
-        for batch in batches {
-            self.send(Message::new("JOIN").param(batch));
+        for names in batches.into_iter().chain(locked) {
+            let join = self.join_message(names);
+            self.send(join);
+        }
+    }
+
+    fn join_message(&self, names: String) -> Message {
+        let password = self.passwords.get(&irc_lower(&names)).cloned();
+        let message = Message::new("JOIN").param(names);
+        match password {
+            Some(password) => message.param(password),
+            None => message,
         }
     }
 
@@ -1028,7 +1045,15 @@ impl App {
                 if self.support.always_param.contains(letter)
                     || (adding && self.support.set_param.contains(letter))
                 {
-                    params.next();
+                    let param = params.next();
+                    let key = irc_lower(&self.buffers[index].name);
+                    if letter == 'k' && !adding {
+                        self.passwords.remove(&key);
+                    } else if letter == 'k'
+                        && let Some(password) = param.filter(|p| *p != "*")
+                    {
+                        self.passwords.insert(key, password.clone());
+                    }
                 }
                 continue;
             };
@@ -1086,6 +1111,19 @@ impl App {
                     self.join_channels();
                     self.starting = None;
                 }
+            }
+            RPL_CHANNELMODEIS => {
+                if let Some(index) = self.find(arg(1)) {
+                    self.apply_modes(index, message.params.get(2..).unwrap_or_default());
+                }
+                self.info(self.active, rest.join(" "));
+            }
+            ERR_BADCHANNELKEY => {
+                let name = arg(1);
+                self.passwords.remove(&irc_lower(name));
+                let index = self.find(name).unwrap_or(self.active);
+                let text = format!("{name} needs the right password: /join {name} <password>");
+                self.note(index, LineKind::Error, text);
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
             RPL_NAMREPLY => {
@@ -1392,11 +1430,12 @@ impl App {
                 };
                 // Asked for by hand, so it may take the focus.
                 self.rejoining.remove(&irc_lower(&channel));
-                let message = Message::new("JOIN").param(channel);
-                match split_word(after_first).0 {
-                    "" => message,
-                    key => message.param(key),
+                let password = split_word(after_first).0;
+                if !password.is_empty() {
+                    let key = irc_lower(&channel);
+                    self.passwords.insert(key, password.into());
                 }
+                self.join_message(channel)
             }
             "/part" => {
                 if !first.starts_with('#') && here_kind == BufferKind::Query {
@@ -2110,6 +2149,31 @@ mod tests {
         assert_eq!(app.login.as_ref().unwrap().password, "new password");
         feed(&mut app, "ERROR :Password changed");
         assert!(app.refused);
+    }
+
+    #[test]
+    fn channel_passwords_are_remembered() {
+        let mut app = joined();
+        assert_eq!(enter(&mut app, "/join #k wrong"), ["JOIN #k wrong"]);
+        feed(&mut app, ":s 475 me #k :Cannot join channel (+k)");
+        assert!(last(&app, 1).text.contains("/join #k <password>"));
+        assert_eq!(enter(&mut app, "/join #k"), ["JOIN #k"], "forgotten");
+        assert_eq!(enter(&mut app, "/join #k pass"), ["JOIN #k pass"]);
+        feed(&mut app, ":me!u@h JOIN #k");
+        feed(&mut app, ":op!u@h MODE #c +lk 5 new");
+        let mut again = |expected: &[&str]| {
+            app.on_closed("gone");
+            app.on_reconnected();
+            app.take_outgoing();
+            feed(&mut app, ":s 001 me :Welcome");
+            assert_eq!(sent(&mut app), expected);
+            feed(&mut app, ":me!u@h JOIN #c");
+            feed(&mut app, ":me!u@h JOIN #k");
+            feed(&mut app, ":op!u@h MODE #c -k *");
+            feed(&mut app, ":s 324 me #k +ntk changed");
+        };
+        again(&["JOIN #c new", "JOIN #k pass"]);
+        again(&["JOIN #c", "JOIN #k changed"]);
     }
 
     #[test]

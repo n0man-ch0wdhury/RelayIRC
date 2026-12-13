@@ -277,3 +277,23 @@ test('private conversations', () => {
   assert.deepEqual(bob.lines.map((l) => l.text).filter((t) => t !== 'Disconnected'), ['old', 'new', 'from my phone', 'four', 'live']);
   assert.equal(bob.unread, 3);
 });
+
+test('channel passwords are remembered', () => {
+  const { client, feed, take } = joined();
+  client.input('/join #k wrong');
+  feed(':s 475 me #k :Cannot join channel (+k)');
+  client.input('/join #k');
+  client.input('/join #k pass');
+  assert.deepEqual(take(), ['JOIN #k wrong', 'JOIN #k', 'JOIN #k pass']);
+  feed(':me!u@h JOIN #k', ':op!u@h MODE #c +lk 5 new');
+  const again = () => {
+    client.closed();
+    client.opened();
+    feed('CAP * LS :', ':s 001 me :Welcome');
+    const joins = take().filter((line) => line.startsWith('JOIN'));
+    feed(':me!u@h JOIN #c', ':me!u@h JOIN #k', ':op!u@h MODE #c -k *', ':s 324 me #k +ntk changed');
+    return joins;
+  };
+  assert.deepEqual(again(), ['JOIN #c new', 'JOIN #k pass']);
+  assert.deepEqual(again(), ['JOIN #c', 'JOIN #k changed']);
+});

@@ -17,7 +17,7 @@ export const COMMANDS = {
   help: ['', 'show this list'],
   history: ['[on|off|time] [seen]', 'store private messages on the server, if the other person does too'],
   invite: ['<nick> [#channel]', 'invite someone'],
-  join: ['<#channel> [key]', 'join a channel'],
+  join: ['<#channel> [password]', 'join a channel'],
   kick: ['[#channel] <nick> [reason]', 'remove someone'],
   kill: ['<nick> [reason]', 'disconnect someone from the server'],
   kline: ['[[time] <nick|address> [reason]]', 'ban from the server, or list such bans'],
@@ -213,6 +213,8 @@ export class Client {
     this.lineId = 0;
     this.newPassword = null;
     this.rejoining = new Set();
+    /** Passwords of channels, by name, for joining again. Never saved. */
+    this.keys = new Map();
     /** We have been in our channels before. */
     this.returning = false;
     this.reset();
@@ -428,6 +430,10 @@ export class Client {
     if (wanted) this.channels.push(name);
   }
 
+  join(name, key = this.keys.get(lower(name))) {
+    this.send('JOIN', name, ...(key ? [key] : []));
+  }
+
   /** Joins the channels we want, except those that our other devices have left. */
   joinChannels() {
     const restored = this.buffers.filter((b) => b.joined);
@@ -438,7 +444,7 @@ export class Client {
         const buffer = this.find(name);
         if (buffer) this.event(buffer, 'You left this channel on another device');
       } else {
-        this.send('JOIN', name);
+        this.join(name);
       }
     }
     if (!this.returning && restored.length && this.active === this.server) this.show(restored[0]);
@@ -672,7 +678,7 @@ export class Client {
     }
   }
 
-  /** Tracks operator and voice changes in the member list. */
+  /** Tracks operator and voice changes in the member list, and the password. */
   modes(buffer, [letters = '', ...params]) {
     let adding = true;
     for (const letter of letters) {
@@ -682,7 +688,11 @@ export class Client {
       }
       const status = this.status.find(([l]) => l === letter);
       if (!status) {
-        if (this.alwaysParam.includes(letter) || (adding && this.setParam.includes(letter))) params.shift();
+        const hasParam = this.alwaysParam.includes(letter) || (adding && this.setParam.includes(letter));
+        const param = hasParam ? params.shift() : '';
+        if (letter !== 'k') continue;
+        if (!adding) this.keys.delete(lower(buffer.name));
+        else if (param && param !== '*') this.keys.set(lower(buffer.name), param);
         continue;
       }
       const member = buffer.members.get(lower(params.shift() ?? ''));
@@ -728,6 +738,12 @@ export class Client {
         else this.joinChannels();
         return;
       }
+      case 324:
+        if (channel) this.modes(channel, params.slice(2));
+        return this.info(rest);
+      case 475:
+        this.keys.delete(lower(arg(1)));
+        return this.error(`${arg(1)} needs the right password: /join ${arg(1)} <password>`, channel ?? this.active);
       case 5: return params.slice(1).forEach((token) => this.learn(token));
       case 301:
         if (!this.inWhois) {
@@ -889,7 +905,9 @@ export class Client {
         const buffer = this.find(channel);
         if (buffer?.joined) return this.show(buffer);
         this.rejoining.delete(lower(channel));
-        return this.send('JOIN', channel, ...optional(cutWord(rest)[0]));
+        const [password] = cutWord(rest);
+        if (password) this.keys.set(lower(channel), password);
+        return this.join(channel);
       }
       case 'kick': {
         const [channel, who] = scoped();
