@@ -244,6 +244,11 @@ pub struct App {
     registered: bool,
     user: String,
     password: Option<String>,
+    /// The nickname asked for at startup.
+    first_nick: String,
+    /// The nickname held when the connection was lost, until it is back. The
+    /// server may not have noticed yet that the old session is dead.
+    reclaim: Option<String>,
     /// Channels to be in, joined again after every reconnection.
     channels: Vec<String>,
     /// Keys of channels being joined again, which must not take the focus.
@@ -272,6 +277,8 @@ impl App {
             registered: false,
             user: identity.user.clone(),
             password: identity.password.clone(),
+            first_nick: identity.nick.clone(),
+            reclaim: None,
             channels: identity.channels.clone(),
             rejoining: HashSet::new(),
             reconnect: false,
@@ -393,7 +400,9 @@ impl App {
 
     pub fn on_closed(&mut self, reason: &str) {
         self.connected = false;
-        self.registered = false;
+        if std::mem::take(&mut self.registered) {
+            self.reclaim.get_or_insert_with(|| self.nick.clone());
+        }
         for index in 0..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             buffer.members.clear();
@@ -420,6 +429,7 @@ impl App {
         self.support = Support::default();
         // Anything still queued was meant for the old session.
         self.outgoing.clear();
+        self.nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
         self.event(0, "Reconnected");
         self.register();
     }
@@ -527,6 +537,10 @@ impl App {
                     {
                         self.event(index, &text);
                     }
+                }
+                // The old session has finally timed out.
+                if let Some(nick) = self.reclaim.clone().filter(|n| irc_eq(n, from)) {
+                    self.send(Message::new("NICK").param(nick));
                 }
             }
             "NICK" => self.on_nick(from, arg(0), is_me),
@@ -665,6 +679,8 @@ impl App {
     fn on_nick(&mut self, from: &str, to: &str, is_me: bool) {
         let text = if is_me {
             self.nick = to.into();
+            // Either this is the one, or the user has chosen another.
+            self.reclaim = None;
             format!("You are now known as {to}")
         } else {
             format!("{from} is now known as {to}")
@@ -746,6 +762,7 @@ impl App {
                 self.registered = true;
                 self.nick = arg(0).into();
                 self.info(0, arg(1));
+                self.reclaim.take_if(|nick| irc_eq(nick, &self.nick));
                 self.join_channels();
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
@@ -1494,6 +1511,26 @@ mod tests {
         feed(&mut app, ":newme!u@h JOIN #d");
         assert_eq!(app.active, 1, "rejoining leaves the focus alone");
         assert_eq!(enter(&mut app, "back"), ["PRIVMSG #c :back"]);
+    }
+
+    #[test]
+    fn nickname_is_reclaimed_from_a_dead_session() {
+        let mut app = joined();
+        for _ in 0..2 {
+            app.on_closed("gone");
+            app.on_reconnected();
+            assert!(sent(&mut app).contains(&"NICK me".to_owned()));
+            feed(&mut app, ":s 433 * me :in use");
+            feed(&mut app, ":s 001 me_ :Welcome");
+            feed(&mut app, ":me_!u@h JOIN #c");
+            sent(&mut app);
+        }
+        feed(&mut app, ":op!u@h QUIT :bye");
+        assert!(sent(&mut app).is_empty());
+        feed(&mut app, ":me!u@h QUIT :Ping timeout");
+        assert_eq!(sent(&mut app), ["NICK me"]);
+        feed(&mut app, ":me_!u@h NICK me");
+        assert!(app.reclaim.is_none());
     }
 
     #[test]
