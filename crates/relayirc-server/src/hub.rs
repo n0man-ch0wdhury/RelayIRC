@@ -11,6 +11,7 @@ mod accounts;
 mod channels;
 mod history;
 mod messaging;
+mod operators;
 mod queries;
 mod registration;
 
@@ -135,6 +136,8 @@ struct Client {
     /// `CAP` negotiation is open, which holds back registration.
     negotiating: bool,
     registered: bool,
+    /// User mode `+o`: a server operator.
+    operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
     /// The account this client has logged in to.
@@ -177,6 +180,7 @@ impl Client {
             password: None,
             negotiating: false,
             registered: false,
+            operator: false,
             invisible: false,
             account: None,
             sasl: None,
@@ -428,6 +432,8 @@ impl Hub {
             "MODE" => self.mode(id, args),
             "KICK" => self.kick(id, args),
             "INVITE" => self.invite(id, args),
+            "OPER" => self.oper(id),
+            "KILL" => self.kill(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
@@ -476,6 +482,16 @@ impl Hub {
 
     fn broadcast_channel(&mut self, key: &str, message: &Message) {
         self.broadcast(self.member_ids(key), message);
+    }
+
+    /// Tells a channel what `by` did. A server operator may not be a member, but
+    /// gets to see the result as well.
+    fn announce(&mut self, by: ClientId, key: &str, message: &Message) {
+        let mut audience = self.member_ids(key);
+        if !audience.contains(&by) {
+            audience.push(by);
+        }
+        self.broadcast(audience, message);
     }
 
     fn reply(&self, id: ClientId) -> Reply {
@@ -582,12 +598,28 @@ impl Hub {
         }
     }
 
+    /// Like `require_member`, but server operators need not be members.
+    fn require_presence(&mut self, id: ClientId, name: &str) -> Option<String> {
+        if self.is_server_operator(id) {
+            self.require_channel(id, name)
+        } else {
+            self.require_member(id, name)
+        }
+    }
+
     /// The authorization check behind every privileged channel action. Returns
-    /// the channel key only for a current operator, and otherwise sends 403,
-    /// 442 or 482.
+    /// the channel key only for a current operator of the channel or the
+    /// server, and otherwise sends 403, 442 or 482.
     fn require_operator(&mut self, id: ClientId, name: &str) -> Option<String> {
-        let key = self.require_member(id, name)?;
+        let key = self.require_presence(id, name)?;
         if self.channels[&key].is_op(id) {
+            Some(key)
+        } else if self.is_server_operator(id) {
+            info!(
+                by = self.hostmask(id),
+                channel = key,
+                "server operator steps in"
+            );
             Some(key)
         } else {
             self.error(

@@ -225,6 +225,8 @@ impl Hub {
                 self.replay_missed(id, &key);
             }
         }
+        // During registration this waits until after the welcome.
+        self.grant_operator(id);
     }
 
     fn login_failed(&mut self, id: ClientId, text: &str) {

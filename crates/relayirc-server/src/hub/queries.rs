@@ -74,7 +74,8 @@ impl Hub {
         let multi = self.clients.get(&id).is_some_and(|c| c.caps.multi_prefix);
         let mut reply = self.reply(id);
         let mut row = |channel: &str, client: &Client, prefix: &str| {
-            let flags = format!("H{prefix}");
+            let star = if client.operator { "*" } else { "" };
+            let flags = format!("H{star}{prefix}");
             let detail = format!("0 {}", client.realname);
             let server = &self.config.server_name;
             reply.numeric(
@@ -160,6 +161,9 @@ impl Hub {
                 &[nick, &self.config.server_name],
                 Some(&self.config.network),
             );
+            if client.operator {
+                reply.numeric(RPL_WHOISOPERATOR, &[nick], Some("is a server operator"));
+            }
             if client.peer.secure {
                 reply.numeric(
                     RPL_WHOISSECURE,
@@ -193,7 +197,10 @@ impl Hub {
             .iter()
             .take(5)
             .filter_map(|nick| self.clients.get(&self.find_user(nick)?))
-            .map(|c| format!("{}=+{}@{}", c.nick(), c.user(), c.peer.host))
+            .map(|c| {
+                let star = if c.operator { "*" } else { "" };
+                format!("{}{star}=+{}@{}", c.nick(), c.user(), c.peer.host)
+            })
             .collect();
         self.numeric(id, RPL_USERHOST, &[], Some(&found.join(" ")));
     }

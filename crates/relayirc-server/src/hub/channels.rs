@@ -140,7 +140,7 @@ impl Hub {
             return;
         };
 
-        let Some(key) = self.require_member(id, name) else {
+        let Some(key) = self.require_presence(id, name) else {
             return;
         };
         if self.channels[&key].modes.topic_lock && self.require_operator(id, name).is_none() {
@@ -158,7 +158,7 @@ impl Hub {
             set_at: Utc::now().timestamp(),
         });
         let change = change.from(self.prefix(id));
-        self.broadcast_channel(&key, &change);
+        self.announce(id, &key, &change);
     }
 
     pub(super) fn kick(&mut self, id: ClientId, args: &[String]) {
@@ -181,7 +181,7 @@ impl Hub {
                 .param(&self.channels[&key].name)
                 .param(self.clients.get(&victim).map_or("*", Client::nick))
                 .trailing(truncate_utf8(reason, MAX_KICK_LEN));
-            self.broadcast_channel(&key, &kick);
+            self.announce(id, &key, &kick);
             self.stop_reading(victim, &key);
             self.leave_channel(victim, &key);
         }
@@ -208,7 +208,7 @@ impl Hub {
         let (Some(nick), Some(name)) = (args.first(), args.get(1)) else {
             return self.need_more_params(id, "INVITE");
         };
-        let Some(key) = self.require_member(id, name) else {
+        let Some(key) = self.require_presence(id, name) else {
             return;
         };
         if self.channels[&key].modes.invite_only && self.require_operator(id, name).is_none() {
@@ -258,23 +258,34 @@ impl Hub {
             return;
         };
         let Some(changes) = args.first() else {
-            let modes = if client.invisible { "+i" } else { "+" };
-            return self.numeric(id, RPL_UMODEIS, &[modes], None);
+            let invisible = if client.invisible { "i" } else { "" };
+            let operator = if client.operator { "o" } else { "" };
+            let modes = format!("+{invisible}{operator}");
+            return self.numeric(id, RPL_UMODEIS, &[&modes], None);
         };
-        let before = client.invisible;
+        let before = [(client.invisible, 'i'), (client.operator, 'o')];
         let (mut adding, mut unknown) = (true, false);
         for letter in changes.chars() {
             match letter {
                 '+' | '-' => adding = letter == '+',
                 'i' => client.invisible = adding,
+                // Can be given up, but not taken.
+                'o' => client.operator &= adding,
                 _ => unknown = true,
             }
         }
-        if client.invisible != before {
+        let mut changed = String::new();
+        for ((was, letter), is) in before.into_iter().zip([client.invisible, client.operator]) {
+            if is != was {
+                changed.push(if is { '+' } else { '-' });
+                changed.push(letter);
+            }
+        }
+        if !changed.is_empty() {
             let change = Message::new("MODE")
                 .from(client.prefix())
                 .param(client.nick())
-                .trailing(if client.invisible { "+i" } else { "-i" });
+                .trailing(changed);
             self.broadcast([id], &change);
         }
         if unknown {
@@ -384,7 +395,7 @@ impl Hub {
         for param in applied.into_iter().filter_map(|(_, _, param)| param) {
             change = change.param(param);
         }
-        self.broadcast_channel(&key, &change);
+        self.announce(id, &key, &change);
         if keeps {
             self.save_settings(id, &key);
         }

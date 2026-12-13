@@ -1368,3 +1368,93 @@ async fn stored_messages_need_their_key() {
     open(off).unwrap();
     open(config()).expect("nothing is left that needs the old key");
 }
+
+// --- Server operators ---------------------------------------------------------
+
+/// Starts a server on which the account `root` exists and is an operator.
+async fn start_with_operator(dir: &tempfile::TempDir) -> TestServer {
+    let server = start_with_accounts(dir).await;
+    Client::create_account(&server, "root").await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    restart_with_operator(dir).await
+}
+
+async fn restart_with_operator(dir: &tempfile::TempDir) -> TestServer {
+    let mut server = Server::new(Config {
+        operators: vec!["Root".into()],
+        ..config()
+    });
+    server.use_database(&dir.path().join("irc.db")).unwrap();
+    launch(server, None).await
+}
+
+/// Logs in during the handshake.
+async fn log_in(server: &TestServer, account: &str) -> Client {
+    let mut client = Client::connect(server).await;
+    client.ask("CAP REQ sasl").await;
+    client
+        .send(&format!("NICK {account}\r\nUSER u 0 * :u"))
+        .await;
+    assert_eq!(client.login(account, "password").await, "903");
+    client.send("CAP END").await;
+    client.until("376").await;
+    client
+}
+
+#[tokio::test]
+async fn operators_are_existing_accounts_that_log_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(Config {
+        operators: vec!["root".into()],
+        ..config()
+    });
+    let error = server
+        .use_database(&dir.path().join("irc.db"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("register"), "{error}");
+
+    let server = start_with_operator(&dir).await;
+    let mut root = log_in(&server, "root").await;
+    assert_eq!(root.recv().await.params, ["root", "+o"]);
+    assert_eq!(root.recv().await.command, "381");
+    assert_eq!(root.ask("MODE root").await.params[1], "+o");
+    let mut user = Client::register(&server, "user").await;
+    assert_eq!(user.ask("OPER root password").await.command, "491");
+    user.send("MODE user +o").await;
+    assert!(user.pending().await.is_empty(), "cannot be taken");
+    assert_eq!(user.ask("KILL root :no").await.command, "481");
+    user.send("WHOIS root").await;
+    user.until("313").await;
+    user.until("318").await;
+
+    assert_eq!(root.ask("MODE root -o").await.params[1], "-o");
+    assert_eq!(root.ask("KILL user").await.command, "481");
+    assert_eq!(root.ask("OPER root x").await.params[1], "+o");
+}
+
+#[tokio::test]
+async fn operators_can_kill_and_step_into_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(&dir).await;
+    let mut root = log_in(&server, "root").await;
+    root.until("381").await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bad = Client::join(&server, "bad", "#c").await;
+    op.until("JOIN").await;
+
+    // Not a member of the channel, but sees the effect.
+    for command in ["MODE #c +m", "TOPIC #c :calm down", "KICK #c bad :out"] {
+        let name = command.split(' ').next().unwrap();
+        assert_eq!(root.ask(command).await.command, name);
+        assert_eq!(nick_of(&op.until(name).await), "root");
+    }
+    bad.until("KICK").await;
+    assert_eq!(root.ask("PART #c").await.command, "442");
+
+    assert_eq!(root.ask("KILL nobody").await.command, "401");
+    root.send("KILL bad :spam").await;
+    let lines = bad.rest().await;
+    assert_eq!(lines.last().unwrap(), "ERROR :Killed by root: spam");
+}

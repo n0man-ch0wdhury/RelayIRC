@@ -250,7 +250,7 @@ impl Hub {
         } else {
             ("bimnotv", "CHANMODES=b,,,imnt")
         };
-        reply.numeric(RPL_MYINFO, &[server_name, version, "i", modes], None);
+        reply.numeric(RPL_MYINFO, &[server_name, version, "io", modes], None);
         for tokens in [
             vec![
                 "CASEMAPPING=rfc1459".to_owned(),
@@ -277,6 +277,7 @@ impl Hub {
         }
         self.add_motd(&mut reply);
         self.send(id, reply);
+        self.grant_operator(id);
     }
 
     pub(super) fn add_motd(&self, reply: &mut Reply) {

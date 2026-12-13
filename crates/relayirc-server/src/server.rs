@@ -7,8 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use chrono::Utc;
+use relayirc_proto::irc_lower;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
@@ -75,6 +76,13 @@ impl Server {
     pub fn use_database(&mut self, path: &Path) -> anyhow::Result<()> {
         let store = AccountStore::new(database::open(path)?);
         let keys = store.keys()?;
+        for name in &self.config.operators {
+            // Otherwise whoever registered the name first would get the status.
+            ensure!(
+                keys.contains(&irc_lower(name)),
+                "operator '{name}' has no account yet; register it before naming it an operator"
+            );
+        }
         self.accounts = Some((store, keys));
         // A connection of its own, since it is used by another thread.
         let db = database::open(path)?;

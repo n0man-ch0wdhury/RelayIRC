@@ -11,6 +11,8 @@ pub struct Config {
     pub motd: Vec<String>,
     /// If set, clients must send a matching `PASS` before registering.
     pub password: Option<String>,
+    /// Accounts that become server operators when they log in. They must exist.
+    pub operators: Vec<String>,
     /// How long new channels keep messages for members who are away. `None`
     /// turns history off. Needs a database.
     pub history: Option<Duration>,
@@ -44,6 +46,7 @@ impl Default for Config {
             network: "RelayIRC".into(),
             motd: vec!["Welcome to RelayIRC.".into()],
             password: None,
+            operators: Vec::new(),
             history: Some(Duration::from_secs(24 * 3600)),
             history_until_seen: false,
             history_key: None,
