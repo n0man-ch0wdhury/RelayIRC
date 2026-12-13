@@ -21,7 +21,10 @@ const MAX_IDS: usize = 5000;
 const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Graphemes of a message shown where another refers to it.
 const QUOTE_LEN: usize = 30;
-const WANTED_CAPS: [&str; 12] = [
+/// Messages shown by `/search`.
+const MAX_FOUND: usize = 20;
+const SEARCH: &str = "soju.im/search";
+const WANTED_CAPS: [&str; 13] = [
     "message-tags",
     "server-time",
     "echo-message",
@@ -34,9 +37,10 @@ const WANTED_CAPS: [&str; 12] = [
     "setname",
     "draft/message-redaction",
     "relayirc/edit",
+    SEARCH,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 33] = [
+const COMMANDS: [(&str, &str, &str); 34] = [
     (
         "/bell",
         "<on|off>",
@@ -111,6 +115,11 @@ const COMMANDS: [(&str, &str, &str); 33] = [
         "<nick> <text>",
         "answer the latest message of someone",
     ),
+    (
+        "/search",
+        "<words>",
+        "find messages here; add from:nick for those of one person",
+    ),
     ("/setname", "<name>", "change your real name"),
     ("/topic", "[#channel] [text]", "show or change the topic"),
     (
@@ -178,6 +187,23 @@ struct Incoming<'a> {
     edited: i64,
     /// Not from the server's history.
     live: bool,
+}
+
+/// What `/search` was asked for, and what it has found so far.
+#[derive(Debug)]
+struct Search {
+    input: String,
+    /// By ID, or position here if they have none.
+    found: HashMap<String, Found>,
+}
+
+#[derive(Debug)]
+struct Found {
+    time: DateTime<Local>,
+    /// Where it was said.
+    place: String,
+    from: String,
+    text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +436,13 @@ impl std::fmt::Debug for Login {
     }
 }
 
+/// When a message was sent, or else now.
+fn time_of(message: &Message) -> DateTime<Local> {
+    let tag = message.tags.iter().find(|tag| tag.key == "time");
+    tag.and_then(|tag| DateTime::parse_from_rfc3339(&tag.value).ok())
+        .map_or_else(Local::now, |time| time.with_timezone(&Local))
+}
+
 /// The content of a message with this text.
 fn body(text: &str, action: bool) -> String {
     if action {
@@ -497,6 +530,12 @@ pub struct App {
     tags: bool,
     /// The server lets people change messages, and checks who does.
     edits: bool,
+    /// The server can search what it has stored.
+    searches: bool,
+    /// Searches that the server has yet to answer, in order.
+    searching: VecDeque<Search>,
+    /// The answer being received: the name of its batch.
+    finding: Option<String>,
     /// Our reactions, as message ID and emoji, to take them back.
     reactions: HashSet<(String, String)>,
     pub tell_typing: bool,
@@ -563,6 +602,9 @@ impl App {
             echo: false,
             tags: false,
             edits: false,
+            searches: false,
+            searching: VecDeque::new(),
+            finding: None,
             reactions: HashSet::new(),
             tell_typing: true,
             bell: false,
@@ -743,6 +785,9 @@ impl App {
         self.echo = false;
         self.tags = false;
         self.edits = false;
+        self.searches = false;
+        self.searching.clear();
+        self.finding = None;
         self.away_notify = false;
         self.absent.clear();
         self.aliases.clear();
@@ -946,6 +991,16 @@ impl App {
             "PONG" => {}
             "TAGMSG" => self.on_tags(message),
             "REDACT" => self.on_deleted(from, message),
+            "BATCH" if arg(1) == SEARCH => {
+                self.finding = arg(0).strip_prefix('+').map(Into::into);
+            }
+            "BATCH"
+                if self.finding.is_some()
+                    && arg(0).strip_prefix('-') == self.finding.as_deref() =>
+            {
+                self.finding = None;
+                self.show_found();
+            }
             "BATCH" if arg(0).starts_with('-') => {
                 if let Some(index) = self.replaying.take().filter(|&i| i < self.buffers.len()) {
                     self.event(index, "End of earlier messages");
@@ -1109,6 +1164,11 @@ impl App {
                 let text = message.params.last().map_or("", String::as_str);
                 self.info(self.active, text);
             }
+            "FAIL" if arg(0) == "SEARCH" => {
+                let text = message.params.last().map_or("", String::as_str);
+                self.error(format!("The server did not search: {text}"));
+                self.show_found();
+            }
             "FAIL" => {
                 if matches!(arg(0), "REGISTER" | "PASSWD") {
                     self.new_password = None;
@@ -1175,6 +1235,7 @@ impl App {
                 self.echo |= granted("echo-message");
                 self.tags |= granted("message-tags");
                 self.edits |= granted("relayirc/edit");
+                self.searches |= granted(SEARCH);
                 self.away_notify |= granted("away-notify");
                 if granted("sasl") {
                     self.send(Message::new("AUTHENTICATE").param("PLAIN"));
@@ -1220,17 +1281,15 @@ impl App {
             let tag = message.tags.iter().find(|tag| tag.key == key);
             tag.map(|tag| tag.value.as_str())
         };
+        if self.finding.is_some() && tag("batch") == self.finding.as_deref() {
+            return self.on_found(message, target, text);
+        }
         // After a lost connection the server repeats what may not have arrived.
         if tag("msgid").is_some_and(|id| !self.is_new(id)) {
             return;
         }
         let notice = message.command.eq_ignore_ascii_case("NOTICE");
-        let time = message
-            .tags
-            .iter()
-            .find(|tag| tag.key == "time")
-            .and_then(|tag| DateTime::parse_from_rfc3339(&tag.value).ok())
-            .map_or_else(Local::now, |time| time.with_timezone(&Local));
+        let time = time_of(message);
         let from = match &message.prefix {
             Some(prefix) => prefix.name.clone(),
             None => self.server.clone(),
@@ -1452,6 +1511,124 @@ impl App {
         match line.filter(|_| self.tags).map(|line| line.id.clone()) {
             Some(id) => self.say_here(text, false, &id),
             None => self.error(format!("There is no message of {nick} to answer")),
+        }
+    }
+
+    /// Looks for words in the conversation in view, or everywhere: here, and on
+    /// the server.
+    fn search(&mut self, input: &str) {
+        let mut nick = "";
+        let mut words = Vec::new();
+        for word in input.split_whitespace() {
+            match word.strip_prefix("from:").filter(|nick| !nick.is_empty()) {
+                Some(name) => nick = name,
+                None => words.push(word),
+            }
+        }
+        let wanted: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+        let buffer = self.active_buffer();
+        let everywhere = buffer.kind == BufferKind::Server;
+        let mut found = HashMap::new();
+        for buffer in self
+            .buffers
+            .iter()
+            .filter(|b| everywhere || b.name == buffer.name)
+        {
+            for (index, line) in buffer.lines.iter().enumerate() {
+                let text = &line.text[line.quote..];
+                let lower = text.to_lowercase();
+                if line.from.is_empty()
+                    || line.deleted
+                    || !nick.is_empty() && !irc_eq(&line.from, nick)
+                    || !wanted.iter().all(|word| lower.contains(word))
+                {
+                    continue;
+                }
+                let key = if line.id.is_empty() {
+                    format!("{} {index}", buffer.name)
+                } else {
+                    line.id.clone()
+                };
+                let message = Found {
+                    time: line.time,
+                    place: buffer.name.clone(),
+                    from: line.from.clone(),
+                    text: text.into(),
+                };
+                found.insert(key, message);
+            }
+        }
+        let mut query = Vec::new();
+        for (key, value) in [("from", nick), ("text", &words.join(" "))] {
+            if !value.is_empty() {
+                query.push(Tag::new(key, value));
+            }
+        }
+        if !everywhere {
+            query.push(Tag::new("in", buffer.name.clone()));
+        }
+        let kept = everywhere || buffer.joined || buffer.kind == BufferKind::Query;
+        query.push(Tag::new("limit", MAX_FOUND.to_string()));
+        self.searching.push_back(Search {
+            input: input.into(),
+            found,
+        });
+        let mut attributes = String::new();
+        for tag in query {
+            if !attributes.is_empty() {
+                attributes.push(';');
+            }
+            if tag.encode(&mut attributes).is_err() {
+                self.searching.pop_back();
+                return self.error("This cannot be searched for");
+            }
+        }
+        if self.searches && self.account.is_some() && kept {
+            self.send(Message::new("SEARCH").param(attributes));
+        } else {
+            self.show_found();
+        }
+    }
+
+    fn on_found(&mut self, message: &Message, target: &str, text: &str) {
+        let from = message.prefix.as_ref().map_or("", |p| p.name.as_str());
+        let id = message.tags.iter().find(|tag| tag.key == "msgid");
+        let Some(id) = id.filter(|_| !self.ignores(from)) else {
+            return;
+        };
+        let private = !target.starts_with(['#', '&']) && !irc_eq(from, &self.nick);
+        let found = Found {
+            time: time_of(message),
+            place: sanitize(if private { from } else { target }),
+            from: sanitize(from),
+            text: sanitize(action(text).unwrap_or(text)),
+        };
+        if let Some(search) = self.searching.front_mut() {
+            search.found.entry(id.value.clone()).or_insert(found);
+        }
+    }
+
+    /// Shows the result of the search that was asked for first.
+    fn show_found(&mut self) {
+        let Some(Search { input, found }) = self.searching.pop_front() else {
+            return;
+        };
+        let mut found: Vec<Found> = found.into_values().collect();
+        found.sort_by_key(|message| message.time);
+        let skipped = found.len().saturating_sub(MAX_FOUND);
+        let count = match found.len() - skipped {
+            0 => "No messages".into(),
+            1 => "1 message".into(),
+            count if count == MAX_FOUND => format!("The latest {count} messages"),
+            count => format!("{count} messages"),
+        };
+        self.info(self.active, format!("{count} for \"{input}\""));
+        for message in &found[skipped..] {
+            let time = message.time.format("%m-%d %H:%M");
+            let Found {
+                place, from, text, ..
+            } = message;
+            self.info(self.active, format!("  {time} {place} <{from}> {text}"));
         }
     }
 
@@ -2181,6 +2358,7 @@ impl App {
             "/monitor" => return self.change_monitored(first, true),
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
+            "/search" if !args.is_empty() => return self.search(args),
             "/edit" if !args.is_empty() => return self.edit(args),
             "/delete" => return self.delete(first),
             "/react" if !first.is_empty() => return self.react(first, after_first),
@@ -2952,6 +3130,78 @@ mod tests {
             (last(&app, 1).kind, &*last(&app, 1).text),
             (LineKind::Action, "nods")
         );
+    }
+
+    #[test]
+    fn searching() {
+        let mut app = joined();
+        let texts = |app: &mut App| -> Vec<String> {
+            let lines = std::mem::take(&mut app.buffers[app.active].lines);
+            let shown = lines.iter().filter(|line| line.kind == LineKind::Info);
+            // Without the time, which depends on where the test runs.
+            shown
+                .map(|line| line.text.get(14..).unwrap_or_default().to_owned())
+                .collect()
+        };
+        feed(&mut app, "@msgid=1 :alice!u@h PRIVMSG #c :Lunch at ten");
+        feed(&mut app, "@msgid=2 :vic!u@h PRIVMSG #c :lunch?");
+        feed(&mut app, "@msgid=3 :vic!u@h PRIVMSG me :a secret lunch");
+        assert!(enter(&mut app, "/search LUNCH").is_empty(), "a guest");
+        let lines = app.buffers[1].lines.len();
+        assert_eq!(
+            app.buffers[1].lines[lines - 3].text,
+            "2 messages for \"LUNCH\""
+        );
+        app.buffers[1].lines.truncate(lines - 3);
+
+        app.searches = true;
+        app.account = Some("me".into());
+        assert_eq!(
+            enter(&mut app, "/search from:alice a;b lunch"),
+            ["SEARCH from=alice;text=a\\:b\\slunch;in=#c;limit=20"]
+        );
+        assert_eq!(
+            enter(&mut app, "/search lunch")[0],
+            "SEARCH text=lunch;in=#c;limit=20"
+        );
+        feed(&mut app, "BATCH +h chathistory #c");
+        assert_eq!(app.searching.len(), 2, "that was something else");
+        for line in [
+            "BATCH +a soju.im/search",
+            "BATCH -a",
+            "BATCH +b soju.im/search",
+            "@batch=b;msgid=0;time=2026-01-01T00:00:00.000Z :me!u@h PRIVMSG #c :early lunch",
+            "@batch=b;msgid=1;time=2026-01-01T00:00:00.000Z :alice!u@h PRIVMSG #c :Lunch at ten",
+            "BATCH -b",
+        ] {
+            feed(&mut app, line);
+        }
+        let shown = texts(&mut app);
+        assert_eq!(
+            shown[2..],
+            [
+                "#c <me> early lunch",
+                "#c <alice> Lunch at ten",
+                "#c <vic> lunch?"
+            ]
+        );
+
+        enter(&mut app, "/search x");
+        feed(&mut app, ":s FAIL SEARCH INTERNAL_ERROR * :Wait");
+        let errors = app.buffers[1]
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Error);
+        assert_eq!(errors.count(), 1);
+        assert!(app.searching.is_empty());
+        app.active = 0;
+        assert_eq!(
+            enter(&mut app, "/search lunch"),
+            ["SEARCH text=lunch;limit=20"]
+        );
+        feed(&mut app, "BATCH +c soju.im/search");
+        feed(&mut app, "BATCH -c");
+        assert_eq!(texts(&mut app).last().unwrap(), "vic <vic> a secret lunch");
     }
 
     #[test]
