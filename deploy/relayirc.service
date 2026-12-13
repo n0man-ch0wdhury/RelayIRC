@@ -1,0 +1,51 @@
+[Unit]
+Description=RelayIRC server
+Documentation=https://github.com/n0man-ch0wdhury/RelayIRC
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=relayirc
+Group=relayirc
+EnvironmentFile=/etc/relayirc/relayirc.env
+ExecStart=/usr/local/bin/relayirc-server
+# Reads a renewed certificate again without disconnecting anyone.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+StateDirectory=relayirc
+StateDirectoryMode=0700
+UMask=0077
+# One descriptor per client, and then some.
+LimitNOFILE=65536
+
+# The server needs the network and its state directory, and nothing else.
+CapabilityBoundingSet=
+DevicePolicy=closed
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

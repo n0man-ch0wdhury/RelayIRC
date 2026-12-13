@@ -1,0 +1,27 @@
+# docker compose -f deploy/compose.yaml up -d
+services:
+  relayirc:
+    image: ghcr.io/n0man-ch0wdhury/relayirc:latest
+    # To build it yourself instead:
+    # build: ..
+    restart: unless-stopped
+    ports:
+      - "6697:6697"
+    volumes:
+      - data:/data
+      # Must be readable by user 65532, which the server runs as.
+      - ./tls:/tls:ro
+    environment:
+      RELAYIRC_SERVER_NAME: irc.example.org
+      RELAYIRC_NETWORK: Example
+      RELAYIRC_TLS_CERT: /tls/cert.pem
+      RELAYIRC_TLS_KEY: /tls/key.pem
+      RELAYIRC_TLS_ONLY: "true"
+      # After registering the account:
+      # RELAYIRC_OPERATOR: alice
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  data:

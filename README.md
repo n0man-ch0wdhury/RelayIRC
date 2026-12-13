@@ -44,7 +44,11 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
 | `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
 
-Set `RUST_LOG=debug` for more logging. `SIGINT` and `SIGTERM` shut down cleanly.
+Each option can also be set in the environment, such as `RELAYIRC_TLS_BIND` for `--tls-bind`. Set
+`RUST_LOG=debug` for more logging. `SIGINT` and `SIGTERM` shut down cleanly, and `SIGHUP` reads a renewed
+certificate without disconnecting anyone.
+
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) describes how to run it permanently, with systemd or Docker.
 
 ### Accounts
 
