@@ -6,7 +6,7 @@
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
 | `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `rate_limit`, `tls` |
-| `relayirc-client` | `net` (connection tasks), `app` (state, no I/O), `ui` (drawing, no state changes) |
+| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
 
@@ -83,6 +83,19 @@ in silence, it disconnects the client. Any line counts as a sign of life, not on
 The token bucket allows 10 messages at once and 5 per second after that. A client over the limit is
 *delayed*, not cut off: the session stops reading until a token is available. Nothing is lost, and
 pasting a few lines is not punished.
+
+## Client reconnection
+
+`Link` holds either the connection or the progress towards the next one, and the event loop waits on it
+alongside the keyboard. The interface therefore stays usable while offline.
+
+- The delay doubles from 2 seconds to 2 minutes, less up to a quarter at random, so that clients cut off
+  by a server restart do not all return at once. It starts over after a connection that lasted 30 seconds.
+- `App` keeps the list of channels the user wants to be in. Joining adds to it; parting, being kicked or
+  closing the buffer removes. A second drop in the middle of rejoining therefore loses nothing.
+- After a network failure the server may still hold the old session, and with it the nickname. The client
+  registers under a fallback name and asks for the old one when it sees that session quit.
+- A failed *first* connection ends the program, since it usually means a mistyped address.
 
 ## Untrusted input
 

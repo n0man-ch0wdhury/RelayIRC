@@ -206,6 +206,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     if !app.connected {
         let alert = Style::new().fg(Color::White).bg(Color::Red);
         spans.push(Span::styled(" DISCONNECTED ", alert));
+        spans.push(Span::raw(" /reconnect to try now "));
     }
     let scroll = app.active_buffer().scroll;
     if scroll > 0 {

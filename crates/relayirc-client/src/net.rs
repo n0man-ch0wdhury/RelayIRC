@@ -181,7 +181,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut writer: W, mut outgoing: mpsc::Re
     while let Some(message) = outgoing.recv().await {
         // The app validates what it builds; anything else is safest unsent.
         let Ok(line) = message.encode() else { continue };
-        if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
+        let write = async {
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await
+        };
+        // Bounded, so that a dead connection does not keep this task around.
+        if !matches!(timeout(IDLE_GIVE_UP, write).await, Ok(Ok(()))) {
             return;
         }
     }
