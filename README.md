@@ -89,6 +89,9 @@ Channel operators can choose for their own channel. This applies to new messages
 | `/mode -H` | Keep nothing |
 | `/mode +D`, `/mode -D` | Delete messages once seen, or not |
 
+The web client, and others that support `draft/chathistory`, can also load messages you have seen already.
+Nobody can load messages from before they joined the channel.
+
 These settings are remembered when the channel empties or the server restarts, until it has been unused for
 30 days. Whoever joins an empty channel becomes its operator, though, and can change them, unless the
 channel is [registered](#registered-channels).
@@ -162,8 +165,8 @@ with TLS, or they cannot log in to accounts:
 ```
 
 The page works on phones, reconnects by itself, and has most commands of the terminal client; `/help`
-lists them. It remembers the nickname and channels, never passwords. Messages are kept only as long as the
-page is open, apart from those the server [keeps](#message-history) for you while you are away.
+lists them. It remembers the nickname and channels, never passwords. If you are logged in, it loads the
+latest messages that the server [keeps](#message-history), and older ones as you scroll up.
 
 ### WebSocket
 

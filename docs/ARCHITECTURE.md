@@ -134,14 +134,17 @@ messages overtake replayed ones. Every change also goes through a bounded queue 
 to SQLite in batches. If the disk falls behind, the hub drops the write rather than wait, which only
 matters after a restart.
 
-For each channel there is a list of messages and, for each account, the ID of the last one received. IDs
-are the time in microseconds, adjusted to be unique, so they also order and date the messages.
+For each channel there is a list of messages and, for each account, the IDs of the last one received and of
+the point where it joined, before which it gets nothing. IDs are the time in microseconds, adjusted to be unique, so they also order and date the messages.
 
 Being queued for a client does not mean a message arrived, and neither does hearing from the client
 afterwards, as it may have spoken before the message reached it. The hub therefore queues a `PING` with an
 ID behind the messages. Clients answer in order, so the matching `PONG` proves that everything before it
 arrived, and only then does the position advance. When in doubt, messages are repeated rather than lost,
 and the client drops duplicates by ID.
+
+A client with `draft/chathistory` fetches messages itself, perhaps only some. The hub remembers which of the
+missed ones it has not fetched, and does not advance the position until there are none.
 
 The writer thread encrypts each message with AES-256-GCM, bound to its ID and channel. This protects copies
 of the database, not a machine that holds the key as well. Channel names, times and the list of readers
