@@ -244,3 +244,36 @@ test('sharing channels with other devices', () => {
   assert.equal(last(client.find('bob')).text, 'from my phone');
   assert.equal(client.find('bob').unread, 0);
 });
+
+test('private conversations', () => {
+  const { client, feed, take } = start({ password: 'secret', channels: [] });
+  const connect = () => {
+    client.opened();
+    feed('CAP * LS :sasl draft/chathistory', 'CAP * ACK :sasl draft/chathistory', ':s 900 * * me :in',
+      ':s 903 * :ok', ':s 001 me :Welcome');
+    take();
+    feed(':s 376 me :End');
+    return take();
+  };
+  const page = (...lines) => feed('BATCH +h chathistory bob', ...lines.map((l) => `@batch=h;${l}`), 'BATCH -h');
+  const time = (n) => `time=2026-01-01T00:00:0${n}.000Z`;
+  assert.deepEqual(connect(), ['CHATHISTORY TARGETS timestamp=1970-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z 100']);
+  feed(':s BATCH +t draft/chathistory-targets', '@batch=t :s CHATHISTORY TARGETS bob 2026-01-01T00:00:02.000Z', ':s BATCH -t');
+  assert.match(take()[0], /^CHATHISTORY LATEST bob \* \d+$/);
+  page(`msgid=1;${time(1)} :bob!u@h PRIVMSG me :old`, `msgid=2;relayirc/missed;${time(2)} :bob!u@h PRIVMSG me :new`);
+  const bob = client.find('bob');
+  assert.deepEqual([bob.unread, bob.highlight], [1, true], 'another device has the first');
+
+  // Back after a while, with something new since then.
+  client.closed();
+  assert.deepEqual(connect(), ['CHATHISTORY TARGETS timestamp=2026-01-01T00:00:02.000Z timestamp=2100-01-01T00:00:00.000Z 100']);
+  feed(`@msgid=5;${time(5)} :bob!u@h PRIVMSG me :live`);
+  feed('@batch=t :s CHATHISTORY TARGETS bob 2026-01-01T00:00:05.000Z');
+  assert.deepEqual(take(), ['CHATHISTORY AFTER bob msgid=2 100'], 'not after the live one');
+  page(`msgid=3;${time(3)} :me!u@h PRIVMSG bob :from my phone`);
+  assert.deepEqual(take(), ['CHATHISTORY AFTER bob msgid=3 100']);
+  feed('@draft/chathistory-end BATCH +h chathistory bob', `@batch=h;msgid=4;relayirc/missed;${time(4)} :bob!u@h PRIVMSG me :four`,
+    `@batch=h;msgid=5;relayirc/missed;${time(5)} :bob!u@h PRIVMSG me :live`, 'BATCH -h');
+  assert.deepEqual(bob.lines.map((l) => l.text).filter((t) => t !== 'Disconnected'), ['old', 'new', 'from my phone', 'four', 'live']);
+  assert.equal(bob.unread, 3);
+});

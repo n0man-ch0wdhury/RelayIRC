@@ -15,6 +15,7 @@ const ACTION = '\x01ACTION ';
 export const COMMANDS = {
   away: ['[reason]', 'mark yourself as away, or as back'],
   help: ['', 'show this list'],
+  history: ['[on|off|time] [seen]', 'store private messages on the server, if the other person does too'],
   invite: ['<nick> [#channel]', 'invite someone'],
   join: ['<#channel> [key]', 'join a channel'],
   kick: ['[#channel] <nick> [reason]', 'remove someone'],
@@ -336,7 +337,8 @@ export class Client {
 
   /** Whether the server keeps messages of this channel for us. */
   hasHistory(buffer) {
-    return buffer.joined && this.account !== null && this.caps.has('draft/chathistory');
+    return (buffer.joined || (buffer.kind === 'query' && this.registered))
+      && this.account !== null && this.caps.has('draft/chathistory');
   }
 
   loadOlder(buffer) {
@@ -346,10 +348,22 @@ export class Client {
     else this.load(buffer, 'older', 'LATEST', '*', PAGE);
   }
 
+  /** Finds out about private conversations since the last message we have. */
+  loadConversations() {
+    if (this.account === null || !this.caps.has('draft/chathistory')) return;
+    // Noted now, as new messages may arrive before the answer.
+    const queries = this.buffers.filter((b) => b.kind === 'query');
+    for (const b of queries) b.anchor = b.lines.findLast((line) => line.msgid);
+    const newest = Math.max(0, ...queries.map((b) => b.anchor?.time.getTime() ?? 0));
+    const at = (time) => `timestamp=${new Date(time).toISOString()}`;
+    // The other end is later than any message, whatever our clock says.
+    this.send('CHATHISTORY', 'TARGETS', at(newest), 'timestamp=2100-01-01T00:00:00.000Z', String(PAGE));
+  }
+
   /** After joining: what was missed since the last message we have, if any. */
   loadRecent(buffer) {
     if (!this.hasHistory(buffer)) return;
-    const newest = buffer.lines.findLast((line) => line.msgid);
+    const newest = buffer.kind === 'query' ? buffer.anchor : buffer.lines.findLast((line) => line.msgid);
     if (newest) this.load(buffer, 'missed', 'AFTER', `msgid=${newest.msgid}`, PAGE);
     else this.load(buffer, 'latest', 'LATEST', '*', FIRST_PAGE);
   }
@@ -378,11 +392,15 @@ export class Client {
       .map((message) => this.messageLine(buffer, message));
     for (const line of lines) {
       buffer.ids.add(line.msgid);
-      if (what === 'missed') this.count(buffer, line);
+      // For conversations, the server knows whether another device has them.
+      if (buffer.kind === 'query' ? line.missed : what === 'missed') this.count(buffer, line);
     }
     // If the line about joining is gone, so is everything before it.
-    const at = what === 'older' ? 0 : Math.max(0, buffer.lines.indexOf(buffer.joinLine));
+    const before = buffer.kind === 'query'
+      ? buffer.lines.indexOf(buffer.anchor) + 1 : buffer.lines.indexOf(buffer.joinLine);
+    const at = what === 'older' ? 0 : Math.max(0, before);
     buffer.lines.splice(at, 0, ...lines);
+    if (what === 'missed' && lines.length) buffer.anchor = lines.at(-1);
     if (lines.length) buffer.revision += 1;
     const done = end || !messages.length;
     if (what !== 'missed') buffer.complete = done;
@@ -524,6 +542,10 @@ export class Client {
         this.newPassword = null;
         return this.info(command === 'PASSWD' ? 'Password changed'
           : `Account ${arg(1)} created. Enter its password when you connect next time`);
+      case 'CHATHISTORY':
+        if (arg(0) === 'TARGETS' && !isChannel(arg(1))) this.loadRecent(this.open(arg(1)));
+        return;
+      case 'NOTE': return this.info(params.at(-1) ?? '');
       case 'FAIL':
         if (arg(0) === 'CHATHISTORY') {
           const buffer = this.find(arg(3));
@@ -610,12 +632,14 @@ export class Client {
     const stamp = new Date(tags.get('time') ?? Number.NaN);
     const kind = notice ? 'notice' : 'message';
     const own = same(from, this.nick);
-    return this.line(action ? 'action' : kind, shown, {
+    const line = this.line(action ? 'action' : kind, shown, {
       from: from || 'server',
       time: Number.isNaN(stamp.getTime()) ? new Date() : stamp,
       highlight: !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick)),
       msgid: tags.get('msgid') ?? '',
     });
+    line.missed = tags.has('relayirc/missed');
+    return line;
   }
 
   renamed(from, to, isMe) {
@@ -752,6 +776,7 @@ export class Client {
       case 376: case 422:
         if (this.starting) this.joinChannels();
         this.starting = null;
+        this.loadConversations();
         return;
       case 900:
         this.account = arg(2);
@@ -880,6 +905,7 @@ export class Client {
         need(target);
         return this.send('KLINE', ...(timed ? [first] : []), target, ...optional(reason));
       }
+      case 'history': return this.send('HISTORY', ...args.split(/\s+/).filter(Boolean));
       case 'list': return this.send('LIST');
       case 'me': need(args); return this.say(this.active, args, true);
       case 'mode': {
