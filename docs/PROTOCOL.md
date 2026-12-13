@@ -37,6 +37,10 @@ of `[]\~`.
 | `server-time` | Adds a `time` tag to messages from users |
 | `echo-message` | Returns the client's own messages to it |
 | `multi-prefix` | Shows `@+` rather than only `@` in `NAMES` and `WHO` |
+| `sasl` | Login with `AUTHENTICATE`; only `PLAIN`. Requires accounts |
+| `draft/account-registration` | The server accepts `REGISTER`. Requires accounts |
+
+The last two are offered only if the server has a database and the client uses TLS or a loopback address.
 
 ## Commands
 
@@ -45,6 +49,8 @@ of `[]\~`.
 | `PASS <password>` | Before registration, if the server has a password |
 | `NICK <nick>` | |
 | `USER <user> <mode> <unused> <realname>` | Shown as `~user`, since it is not verified |
+| `AUTHENTICATE <mechanism or data>` | Before or after registration |
+| `REGISTER <account> <email> <password>` | The account is `*` or the current nickname; the email is ignored |
 | `PING <token>`, `PONG` | |
 | `QUIT [reason]` | |
 | `JOIN <#a[,#b]>` | `JOIN 0` leaves every channel. The creator becomes operator |
@@ -60,6 +66,31 @@ of `[]\~`.
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
 | `WHO [#channel or mask]`, `WHOIS <nick>`, `USERHOST <nick>...` | |
 | `MOTD` | |
+
+## Accounts
+
+Logging in, normally between `CAP REQ` and `CAP END`:
+
+```text
+C: AUTHENTICATE PLAIN
+S: AUTHENTICATE +
+C: AUTHENTICATE <base64 of NUL, account, NUL, password>
+S: :irc.relayirc.local 900 alice alice!~alice@127.0.0.1 alice :You are now logged in as alice
+S: :irc.relayirc.local 903 alice :Login successful
+```
+
+Responses of 400 bytes or more are split into lines of 400; a shorter line, or `+`, ends them.
+
+Creating an account is answered with `REGISTER SUCCESS <account> <text>` and `900`, or with
+`FAIL REGISTER <code> <account> <text>`. The codes are `COMPLETE_CONNECTION_REQUIRED`,
+`ALREADY_AUTHENTICATED`, `ACCOUNT_NAME_MUST_BE_NICK`, `ACCOUNT_EXISTS`, `WEAK_PASSWORD` (under 8 bytes),
+`UNACCEPTABLE_PASSWORD` (over 300) and `TEMPORARILY_UNAVAILABLE`.
+
+A nickname that belongs to an account gives `433` to everyone else. The owner, once logged in, can take it
+with `NICK` even if it is in use; the other session is disconnected.
+
+Three failed logins end the connection. Each address, or /64 network for IPv6, has ten failed logins and
+registrations per ten minutes.
 
 ## Channel modes
 
@@ -98,7 +129,9 @@ A channel ceases to exist when its last member leaves. Operator status is not pa
 | 318 | `RPL_ENDOFWHOIS` | | 375 | `RPL_MOTDSTART` |
 | 319 | `RPL_WHOISCHANNELS` | | 376 | `RPL_ENDOFMOTD` |
 | 321-323 | `RPL_LISTSTART`, `RPL_LIST`, `RPL_LISTEND` | | 671 | `RPL_WHOISSECURE` |
-| 324 | `RPL_CHANNELMODEIS` | | | |
+| 324 | `RPL_CHANNELMODEIS` | | 900 | `RPL_LOGGEDIN` |
+| 330 | `RPL_WHOISACCOUNT` | | 903 | `RPL_SASLSUCCESS` |
+| | | | 908 | `RPL_SASLMECHS` |
 
 ## Errors
 
@@ -125,9 +158,11 @@ A channel ceases to exist when its last member leaves. Operator status is not pa
 | 473, 474 | `ERR_INVITEONLYCHAN`, `ERR_BANNEDFROMCHAN` | |
 | 478 | `ERR_BANLISTFULL` | |
 | 482 | `ERR_CHANOPRIVSNEEDED` | |
+| 904 | `ERR_SASLFAIL` | Login refused or not available |
+| 905, 906, 907 | `ERR_SASLTOOLONG`, `ERR_SASLABORTED`, `ERR_SASLALREADY` | |
 | 501, 502 | `ERR_UMODEUNKNOWNFLAG`, `ERR_USERSDONTMATCH` | |
 
 ## Disconnection
 
 The server's last line is `ERROR :<reason>`: `Quit: ...`, `Ping timeout`, `Max SendQ exceeded`,
-`Registration timeout`, `Bad password`, `Line too long`, `Server full` or `Server shutting down`.
+`Registration timeout`, `Bad password`, `Too many failed logins`, `Replaced by the account owner`, `Line too long`, `Server full` or `Server shutting down`.

@@ -35,11 +35,24 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
+| `--db` | none | SQLite file for accounts; without it, accounts are off |
 | `--max-clients` | 1024 | Simultaneous connections |
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
 | `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
 
 Set `RUST_LOG=debug` for more logging. `SIGINT` and `SIGTERM` shut down cleanly.
+
+### Accounts
+
+Start the server with `--db irc.db` to enable accounts. An account reserves its nickname: nobody else can
+use it, and logging in takes it back from a session that is still holding it.
+
+In the client, `/register <password>` creates an account for your current nickname. After that, start it
+with `--account <name>` and it asks for the password. Other clients can use SASL PLAIN to log in, and
+`/quote REGISTER * * <password>` to create an account.
+
+Accounts are only offered over TLS, or to clients on the same machine, so that passwords cannot be
+overheard. Keep a copy of the database file: there is no password reset yet.
 
 ### TLS with a self-signed certificate
 
@@ -66,6 +79,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
 | `/list`, `/names [#channel]` | List channels; refresh members |
+| `/register <password>` | Create an account for your nickname |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
 | `/quit [reason]`, `/help` | Exit; show commands |
 
@@ -73,7 +87,8 @@ Where the channel is optional, it defaults to the one on screen. `//text` sends 
 
 If the connection drops, the client reconnects by itself, waiting from 2 seconds up to 2 minutes between
 attempts. It returns to your channels and takes your nickname back when the server releases it. Messages
-sent while you were away are not recovered. It stops trying if the server rejects the password.
+sent while you were away are not recovered. It stops trying if the server rejects the server
+password, or if you log in to the same account elsewhere.
 
 | Key | |
 |---|---|
@@ -144,7 +159,7 @@ is forbidden.
 
 ## Not included
 
-Accounts and SASL, message history, server-to-server links, and server operators.
+Message history, password changes and resets, server-to-server links, and server operators.
 
 ## License
 
