@@ -1763,3 +1763,216 @@ async fn whox() {
     guest.recv().await;
     assert_eq!(guest.ask("WHO guest o").await.command, "352", "plain WHO");
 }
+
+// --- WebSocket ----------------------------------------------------------------
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as Frame};
+
+struct WebClient {
+    stream: WebSocketStream<TcpStream>,
+    protocol: Option<String>,
+}
+
+impl WebClient {
+    async fn connect(
+        server: &TestServer,
+        headers: &[(&'static str, &'static str)],
+    ) -> Result<Self, WsError> {
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let mut request = format!("ws://{}/", server.addr)
+            .into_client_request()
+            .unwrap();
+        for (name, value) in headers {
+            request
+                .headers_mut()
+                .append(*name, HeaderValue::from_static(value));
+        }
+        let (stream, response) = tokio_tungstenite::client_async(request, tcp).await?;
+        let protocol = response.headers().get("sec-websocket-protocol");
+        let protocol = protocol.map(|p| p.to_str().unwrap().to_owned());
+        Ok(Self { stream, protocol })
+    }
+
+    async fn register(&mut self, nick: &str) {
+        self.send(&format!("NICK {nick}")).await;
+        self.send(&format!("USER {nick} 0 * :{nick}")).await;
+        self.until("376").await;
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.stream.send(Frame::text(line)).await.unwrap();
+    }
+
+    /// The next message, or `None` once the server has closed properly.
+    async fn recv(&mut self) -> Option<Message> {
+        let frame = timeout(PATIENCE, self.stream.next()).await.unwrap();
+        match frame.expect("cut off").unwrap() {
+            Frame::Text(text) => {
+                assert!(!text.contains(['\r', '\n']), "{text:?}");
+                Some(Message::parse(&text).unwrap())
+            }
+            Frame::Close(_) => None,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    async fn until(&mut self, command: &str) -> Message {
+        loop {
+            let message = self.recv().await.expect("closed");
+            if message.command == command {
+                return message;
+            }
+        }
+    }
+}
+
+async fn start_websocket(config: Config) -> TestServer {
+    let mut server = Server::new(config);
+    let addr = server
+        .listen_websocket("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.run(shutdown.clone()));
+    TestServer {
+        addr,
+        shutdown,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn websockets_carry_one_line_per_message() {
+    let server = start_websocket(config()).await;
+    let mut alice = WebClient::connect(&server, &[]).await.unwrap();
+    assert_eq!(alice.protocol, None);
+    alice.register("alice").await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    let offer = ("sec-websocket-protocol", "other, text.ircv3.net");
+    let mut bob = WebClient::connect(&server, &[offer]).await.unwrap();
+    assert_eq!(bob.protocol.as_deref(), Some("text.ircv3.net"));
+    bob.register("bob").await;
+    bob.send("JOIN #c").await;
+    bob.until("366").await;
+    // A line ending does no harm.
+    bob.send("PRIVMSG #c :héllo\r\n").await;
+    assert_eq!(alice.until("PRIVMSG").await.params[1], "héllo");
+
+    alice.send(&format!("PING {}", "x".repeat(600))).await;
+    alice.until("417").await;
+    alice.send("QUIT :bye").await;
+    assert_eq!(alice.until("ERROR").await.params, ["Quit: bye"]);
+    assert!(alice.recv().await.is_none());
+    assert_eq!(bob.until("QUIT").await.params, ["Quit: bye"]);
+
+    // Far beyond any line, the connection ends.
+    bob.send(&"x".repeat(10_000)).await;
+    let end = timeout(PATIENCE, bob.stream.next()).await.unwrap();
+    assert!(!matches!(end, Some(Ok(Frame::Text(_)))), "{end:?}");
+
+    let mut carol = WebClient::connect(&server, &[]).await.unwrap();
+    carol.register("carol").await;
+    server.shutdown.cancel();
+    carol.until("ERROR").await;
+    assert!(carol.recv().await.is_none());
+    server.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn websockets_can_carry_bytes() {
+    let server = start_websocket(config()).await;
+    let offer = ("sec-websocket-protocol", "binary.ircv3.net");
+    let mut client = WebClient::connect(&server, &[offer]).await.unwrap();
+    assert_eq!(client.protocol.as_deref(), Some("binary.ircv3.net"));
+    let ping = Frame::binary(b"PING x".to_vec());
+    client.stream.send(ping).await.unwrap();
+    let pong = client.stream.next().await.unwrap().unwrap();
+    assert!(pong.is_binary());
+    assert!(pong.into_data().ends_with(b"PONG test.server :x"));
+}
+
+#[tokio::test]
+async fn websites_need_permission() {
+    let server = start_websocket(Config {
+        ws_origins: vec!["https://chat.example.org".into()],
+        ..config()
+    })
+    .await;
+    let good = ("origin", "https://chat.example.org");
+    assert!(WebClient::connect(&server, &[good]).await.is_ok());
+    match WebClient::connect(&server, &[("origin", "https://evil.example")]).await {
+        Err(WsError::Http(response)) => assert_eq!(response.status(), 403),
+        other => panic!("not refused: {:?}", other.map(|c| c.protocol)),
+    }
+    // Something that does not speak WebSocket at all.
+    let mut raw = Client::connect(&server).await;
+    raw.send("NICK alice\r\nUSER a 0 * :a\r\n").await;
+    let mut rest = Vec::new();
+    let _ = timeout(PATIENCE, raw.reader.read_to_end(&mut rest)).await;
+    assert!(!String::from_utf8_lossy(&rest).contains("001"));
+}
+
+#[tokio::test]
+async fn proxies_reveal_the_actual_client() {
+    let server = start_websocket(Config {
+        ws_proxies: vec![relayirc_server::network::Network::parse("127.0.0.1").unwrap()],
+        ..config()
+    })
+    .await;
+    let headers = [
+        ("x-forwarded-for", "6.6.6.6, 203.0.113.5"),
+        ("x-forwarded-proto", "https"),
+    ];
+    let mut client = WebClient::connect(&server, &headers).await.unwrap();
+    client.register("alice").await;
+    client.send("WHOIS alice").await;
+    assert_eq!(client.until("311").await.params[3], "203.0.113.5");
+    client.until("671").await;
+}
+
+#[tokio::test]
+async fn websocket_clients_that_stop_reading_are_dropped() {
+    let server = start_websocket(Config {
+        sendq: 8,
+        flush_timeout: Duration::from_millis(200),
+        ..config()
+    })
+    .await;
+    let mut slow = WebClient::connect(&server, &[]).await.unwrap();
+    slow.register("slow").await;
+    slow.send("JOIN #c").await;
+    slow.until("366").await;
+    let mut fast = WebClient::connect(&server, &[]).await.unwrap();
+    fast.register("fast").await;
+    fast.send("JOIN #c").await;
+    fast.until("366").await;
+    let line = format!("PRIVMSG #c :{}", "x".repeat(400));
+    let deadline = Instant::now() + PATIENCE;
+    let quit = loop {
+        assert!(Instant::now() < deadline, "never dropped");
+        for _ in 0..100 {
+            fast.stream.feed(Frame::text(line.as_str())).await.unwrap();
+        }
+        fast.send("PING x").await;
+        let message = loop {
+            let message = fast.recv().await.unwrap();
+            if matches!(message.command.as_str(), "PONG" | "QUIT") {
+                break message;
+            }
+        };
+        if message.command == "QUIT" {
+            break message;
+        }
+    };
+    assert_eq!(quit.params, ["Max SendQ exceeded"]);
+    server.shutdown.cancel();
+    timeout(Duration::from_secs(2), server.task)
+        .await
+        .expect("the stuck connection must not hold up the server")
+        .unwrap();
+}

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use chrono::Utc;
+use futures_util::future::Either;
 use relayirc_proto::irc_lower;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -28,13 +29,21 @@ use crate::hub::Hub;
 use crate::registry::Registry;
 use crate::session::{self, Peer};
 use crate::vault::Vault;
+use crate::websocket::{self, WebSocket};
 
 /// Events waiting for the hub. When full, sessions stop reading their sockets.
 const HUB_QUEUE: usize = 1024;
 
 struct Listener {
     tcp: TcpListener,
+    protocol: Protocol,
+}
+
+/// What a listener expects on top of TCP.
+#[derive(Clone)]
+struct Protocol {
     tls: Option<TlsAcceptor>,
+    websocket: bool,
 }
 
 /// A server whose sockets are bound but which is not yet accepting.
@@ -63,12 +72,33 @@ impl Server {
         addr: SocketAddr,
         tls: Option<Arc<rustls::ServerConfig>>,
     ) -> io::Result<SocketAddr> {
+        self.add_listener(addr, tls, false).await
+    }
+
+    /// Like `listen`, but for WebSocket connections.
+    pub async fn listen_websocket(
+        &mut self,
+        addr: SocketAddr,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> io::Result<SocketAddr> {
+        self.add_listener(addr, tls, true).await
+    }
+
+    async fn add_listener(
+        &mut self,
+        addr: SocketAddr,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        websocket: bool,
+    ) -> io::Result<SocketAddr> {
         let tcp = TcpListener::bind(addr).await?;
         let local = tcp.local_addr()?;
-        info!(%local, tls = tls.is_some(), "listening");
+        info!(%local, tls = tls.is_some(), websocket, "listening");
         self.listeners.push(Listener {
             tcp,
-            tls: tls.map(TlsAcceptor::from),
+            protocol: Protocol {
+                tls: tls.map(TlsAcceptor::from),
+                websocket,
+            },
         });
         Ok(local)
     }
@@ -161,7 +191,7 @@ impl Server {
                     };
                     let Ok(slot) = slots.clone().try_acquire_owned() else {
                         warn!(%peer, "refused: server full");
-                        if listener.tls.is_none() {
+                        if listener.protocol.tls.is_none() && !listener.protocol.websocket {
                             // A fresh socket is writable at once, so the bound
                             // is only a safeguard for the accept loop.
                             let mut stream = stream;
@@ -171,11 +201,11 @@ impl Server {
                         continue;
                     };
                     let id = ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (tls, hub_tx) = (listener.tls.clone(), hub_tx.clone());
+                    let (protocol, hub_tx) = (listener.protocol.clone(), hub_tx.clone());
                     let (config, shutdown) = (config.clone(), shutdown.clone());
                     let session = async move {
                         let _slot = slot;
-                        serve(stream, peer, id, tls, hub_tx, config, shutdown).await;
+                        serve(stream, peer, id, protocol, hub_tx, config, shutdown).await;
                     };
                     sessions.spawn(session.instrument(info_span!("client", id)));
                 }
@@ -206,7 +236,7 @@ async fn serve(
     stream: TcpStream,
     peer: SocketAddr,
     id: u64,
-    tls: Option<TlsAcceptor>,
+    protocol: Protocol,
     hub: mpsc::Sender<crate::hub::HubEvent>,
     config: Arc<Config>,
     shutdown: CancellationToken,
@@ -215,30 +245,78 @@ async fn serve(
     if let Err(error) = stream.set_nodelay(true) {
         debug!(%error, "set_nodelay failed");
     }
-    let ip = peer.ip().to_canonical();
-    let mut client = Peer {
-        address: ip,
-        host: host_string(ip),
-        network: network_string(ip),
-        secure: false,
-        private: ip.is_loopback(),
+    let address = peer.ip().to_canonical();
+    let client = websocket::Client {
+        address,
+        secure: protocol.tls.is_some(),
+        private: protocol.tls.is_some() || address.is_loopback(),
     };
-    let Some(tls) = tls else {
-        return session::run(stream, id, client, hub, config).await;
+    let handshakes = async {
+        if let Some(tls) = protocol.tls {
+            let stream = tls.accept(stream).await.context("TLS handshake failed")?;
+            Connection::open(stream, client, protocol.websocket, &config)
+                .await
+                .map(Either::Left)
+        } else {
+            Connection::open(stream, client, protocol.websocket, &config)
+                .await
+                .map(Either::Right)
+        }
     };
-    let handshake = timeout(config.registration_timeout, tls.accept(stream));
     let result = tokio::select! {
         () = shutdown.cancelled() => return,
-        result = handshake => result,
+        result = timeout(config.registration_timeout, handshakes) => result,
     };
     match result {
-        Ok(Ok(stream)) => {
-            client.secure = true;
-            client.private = true;
-            session::run(stream, id, client, hub, config).await;
+        Ok(Ok(Either::Left(connection))) => connection.serve(id, hub, config).await,
+        Ok(Ok(Either::Right(connection))) => connection.serve(id, hub, config).await,
+        Ok(Err(error)) => debug!(%peer, "{error:#}"),
+        Err(_) => debug!(%peer, "handshake timed out"),
+    }
+}
+
+/// A connection that is ready for IRC.
+enum Connection<S> {
+    Plain(S, websocket::Client),
+    WebSocket(Box<WebSocket<S>>),
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection<S> {
+    async fn open(
+        stream: S,
+        client: websocket::Client,
+        websocket: bool,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        Ok(if websocket {
+            let accepted = websocket::accept(stream, client, config).await?;
+            Self::WebSocket(accepted.into())
+        } else {
+            Self::Plain(stream, client)
+        })
+    }
+
+    async fn serve(self, id: u64, hub: mpsc::Sender<crate::hub::HubEvent>, config: Arc<Config>) {
+        match self {
+            Self::Plain(stream, client) => {
+                session::run(stream, id, describe(client), hub, config).await;
+            }
+            Self::WebSocket(websocket) => {
+                let peer = describe(websocket.origin);
+                let session = |stream| session::run(stream, id, peer, hub, config.clone());
+                websocket.serve(&config, session).await;
+            }
         }
-        Ok(Err(error)) => debug!(%peer, %error, "TLS handshake failed"),
-        Err(_) => debug!(%peer, "TLS handshake timed out"),
+    }
+}
+
+fn describe(client: websocket::Client) -> Peer {
+    Peer {
+        address: client.address,
+        host: host_string(client.address),
+        network: network_string(client.address),
+        secure: client.secure,
+        private: client.private,
     }
 }
 

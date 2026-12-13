@@ -14,6 +14,7 @@ mod server;
 pub mod session;
 pub mod tls;
 pub mod vault;
+pub mod websocket;
 
 pub use config::Config;
 pub use server::Server;

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use relayirc_server::accounts::{AccountStore, password_problem};
 use relayirc_server::history::parse_retention;
+use relayirc_server::network::Network;
 use relayirc_server::tls::Certificate;
 use relayirc_server::{Config, Server, database};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +52,43 @@ struct Args {
     /// Serve TLS only, without a plaintext listener
     #[arg(long, requires = "tls_cert", env = "RELAYIRC_TLS_ONLY")]
     tls_only: bool,
+
+    /// WebSocket listen address without TLS, for use behind a proxy
+    #[arg(long, value_name = "ADDRESS", env = "RELAYIRC_WS_BIND")]
+    ws_bind: Option<SocketAddr>,
+
+    /// WebSocket listen address with TLS
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        requires = "tls_cert",
+        env = "RELAYIRC_WSS_BIND"
+    )]
+    wss_bind: Option<SocketAddr>,
+
+    /// Site whose pages may connect by WebSocket, such as
+    /// https://chat.example.org, or * for any. May be repeated, or a list
+    /// separated by commas
+    #[arg(
+        long,
+        value_name = "ORIGIN",
+        value_parser = parse_origin,
+        env = "RELAYIRC_WS_ORIGIN",
+        value_delimiter = ','
+    )]
+    ws_origin: Vec<String>,
+
+    /// Address or range of a proxy that reports the actual client in
+    /// X-Forwarded-For and X-Forwarded-Proto. May be repeated, or a list
+    /// separated by commas
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        value_parser = Network::parse,
+        env = "RELAYIRC_WS_PROXY",
+        value_delimiter = ','
+    )]
+    ws_proxy: Vec<Network>,
 
     /// Server name shown to clients
     #[arg(
@@ -141,6 +179,16 @@ fn parse_history(text: &str) -> Result<History> {
     }
 }
 
+/// Accepts what browsers send as `Origin`: a scheme and host without a path.
+fn parse_origin(text: &str) -> Result<String> {
+    let host = text.split_once("://").map(|(_, host)| host);
+    ensure!(
+        text == "*" || host.is_some_and(|h| !h.is_empty() && !h.contains('/')),
+        "use a scheme and host without a path, such as https://chat.example.org"
+    );
+    Ok(text.to_owned())
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Replace the password of an account, for someone who has forgotten it.
@@ -182,6 +230,8 @@ impl Args {
             history: self.history,
             history_until_seen: self.history_until_seen,
             history_key: self.history_key.clone(),
+            ws_origins: self.ws_origin.clone(),
+            ws_proxies: self.ws_proxy.clone(),
             max_clients: self.max_clients as usize,
             rate: self.rate.into(),
             burst: self.burst.into(),
@@ -276,9 +326,21 @@ async fn main() -> Result<()> {
         let loaded = Certificate::load(cert, key)?;
         let tls = certificate.insert(loaded).server_config()?;
         server
-            .listen(args.tls_bind, Some(tls))
+            .listen(args.tls_bind, Some(tls.clone()))
             .await
             .with_context(|| format!("cannot listen on {}", args.tls_bind))?;
+        if let Some(bind) = args.wss_bind {
+            server
+                .listen_websocket(bind, Some(tls))
+                .await
+                .with_context(|| format!("cannot listen on {bind}"))?;
+        }
+    }
+    if let Some(bind) = args.ws_bind {
+        server
+            .listen_websocket(bind, None)
+            .await
+            .with_context(|| format!("cannot listen on {bind}"))?;
     }
 
     let shutdown = CancellationToken::new();

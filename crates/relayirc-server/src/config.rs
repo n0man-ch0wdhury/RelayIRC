@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::network::Network;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Name used as the prefix of server messages. Must be a single word.
@@ -21,6 +23,11 @@ pub struct Config {
     pub history_key: Option<PathBuf>,
     /// Whether new channels delete messages once every member has them.
     pub history_until_seen: bool,
+    /// Sites whose pages may connect by WebSocket, such as
+    /// `https://chat.example.org`, or `*` for any.
+    pub ws_origins: Vec<String>,
+    /// Proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed.
+    pub ws_proxies: Vec<Network>,
     /// Simultaneous connections, registered or not.
     pub max_clients: usize,
     /// Queue entries a client may fall behind by before it is dropped.
@@ -50,6 +57,8 @@ impl Default for Config {
             history: Some(Duration::from_secs(24 * 3600)),
             history_until_seen: false,
             history_key: None,
+            ws_origins: Vec::new(),
+            ws_proxies: Vec::new(),
             max_clients: 1024,
             sendq: 256,
             rate: 5.0,
