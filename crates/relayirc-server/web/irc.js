@@ -8,6 +8,7 @@ const WANTED_CAPS = [
 ];
 const MAX_LINES = 2000;
 const MAX_IDS = 5000;
+const ACTION = '\x01ACTION ';
 
 export const COMMANDS = {
   away: ['[reason]', 'mark yourself as away, or as back'],
@@ -42,8 +43,15 @@ export const isChannel = (name) => /^[#&]/.test(name);
 
 const TAG_ESCAPES = { ':': ';', s: ' ', r: '\r', n: '\n' };
 
+/** Cuts characters in `unwanted` off the end. */
+function trimEnd(text, unwanted) {
+  let end = text.length;
+  while (end > 0 && unwanted.includes(text[end - 1])) end -= 1;
+  return text.slice(0, end);
+}
+
 export function parse(line) {
-  let rest = line.replace(/[\r\n]+$/, '');
+  let rest = trimEnd(line, '\r\n');
   const word = () => {
     const end = rest.indexOf(' ');
     const found = end < 0 ? rest : rest.slice(0, end);
@@ -82,11 +90,17 @@ export function build(command, ...params) {
   return [command, ...parts].join(' ');
 }
 
+/** Colour codes are followed by digits, which would stay behind as text. */
+const COLOURS = [['\x03', /^\d{1,2}(?:,\d{1,2})?/], ['\x04', /^[\da-f]{6}(?:,[\da-f]{6})?/i]];
+
 /** Removes formatting codes and characters that could disguise text. */
 export function clean(text) {
-  return text
-    .replace(/\x03(\d{1,2}(,\d{1,2})?)?|\x04([0-9a-f]{6}(,[0-9a-f]{6})?)?/gi, '')
-    .replace(/[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]/g, '');
+  let plain = text;
+  for (const [code, digits] of COLOURS) {
+    const [start, ...coloured] = plain.split(code);
+    plain = start + coloured.map((part) => part.replace(digits, '')).join('');
+  }
+  return plain.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '');
 }
 
 /** Splits text so that each piece takes at most `limit` bytes, at spaces if possible. */
@@ -121,15 +135,17 @@ export function mentions(text, nick) {
   return false;
 }
 
+const PUNCTUATION = ".,;:!?'*";
+
 /** Splits text into strings and `{ url }` objects. Only http and https count. */
 export function links(text) {
   const parts = [];
   let end = 0;
   for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"]+/gi)) {
-    let url = match[0].replace(/[.,;:!?'*]+$/, '');
+    let url = trimEnd(match[0], PUNCTUATION);
     // A closing bracket belongs to the sentence, unless opened in the address.
     while (url.endsWith(')') && url.split(')').length > url.split('(').length) {
-      url = url.slice(0, -1).replace(/[.,;:!?'*]+$/, '');
+      url = trimEnd(url.slice(0, -1), PUNCTUATION);
     }
     if (!URL.canParse(url)) continue;
     parts.push(text.slice(end, match.index), { url });
@@ -140,8 +156,8 @@ export function links(text) {
 }
 
 const cutWord = (text) => {
-  const [, first, rest] = /^(\S*)\s*([^]*)$/.exec(text);
-  return [first, rest];
+  const end = text.search(/\s/);
+  return end < 0 ? [text, ''] : [text.slice(0, end), text.slice(end).trimStart()];
 };
 const inBrackets = (text) => (text ? ` (${text})` : '');
 
@@ -340,7 +356,8 @@ export class Client {
         this.absent.delete(key);
         buffer.members.set(key, { nick: clean(from), status: '' });
         const named = arg(1) && arg(1) !== '*' && !same(arg(1), from);
-        return this.event(buffer, `${from} joined${named ? ` (logged in as ${arg(1)})` : ''}`);
+        const account = named ? `logged in as ${arg(1)}` : '';
+        return this.event(buffer, `${from} joined${inBrackets(account)}`);
       }
       case 'PART':
         if (!channel) return;
@@ -436,7 +453,7 @@ export class Client {
     if (!this.login) return;
     const { account, password } = this.login;
     const bytes = new TextEncoder().encode(`\0${account}\0${password}`);
-    const data = btoa(String.fromCharCode(...bytes));
+    const data = btoa(String.fromCodePoint(...bytes));
     // Sent in pieces of 400. The first shorter one, if need be empty, ends it.
     for (let at = 0; at <= data.length; at += 400) {
       this.send('AUTHENTICATE', data.slice(at, at + 400) || '+');
@@ -465,11 +482,12 @@ export class Client {
       this.replaying = buffer;
       this.event(buffer, 'Messages you missed:');
     }
-    const action = /^\x01ACTION ([^]*?)\x01?$/.exec(text);
-    const shown = action ? action[1] : text;
-    const stamp = new Date(tags.get('time') ?? NaN);
+    const action = text.startsWith(ACTION);
+    const shown = action ? trimEnd(text.slice(ACTION.length), '\x01') : text;
+    const stamp = new Date(tags.get('time') ?? Number.NaN);
+    const kind = notice ? 'notice' : 'message';
     const highlight = !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick));
-    this.add(buffer, action ? 'action' : notice ? 'notice' : 'message', shown, from || 'server',
+    this.add(buffer, action ? 'action' : kind, shown, from || 'server',
       Number.isNaN(stamp.getTime()) ? new Date() : stamp, highlight);
   }
 
@@ -652,7 +670,7 @@ export class Client {
     // What others receive must fit 512 bytes, with our name and address.
     const overhead = `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length + 63 + (action ? 9 : 0);
     for (const piece of split(text, 512 - overhead)) {
-      const body = action ? `\x01ACTION ${piece}\x01` : piece;
+      const body = action ? `${ACTION}${piece}\x01` : piece;
       this.transmit(`PRIVMSG ${buffer.name} :${body}`);
       if (!this.caps.has('echo-message')) {
         this.add(buffer, action ? 'action' : 'message', piece, this.nick);

@@ -36,7 +36,8 @@ test('parsing and building', () => {
 });
 
 test('text', () => {
-  assert.equal(clean('\x02bold\x02 \x0304,12red\x03 ‮evil'), 'bold red evil');
+  assert.equal(clean('\x02bold\x02 \x0304,12red\x03 \u202eevil'), 'bold red evil');
+  assert.equal(clean('\x0312 \x04FF0000,00ff00x \x03,5 a\u2066b \u{1f468}\u200d\u{1f467}'), ' x ,5 ab \u{1f468}\u200d\u{1f467}');
   assert.deepEqual(split('aaa bbb ccc', 8), ['aaa bbb', 'ccc']);
   assert.deepEqual(split('éééé', 5), ['éé', 'éé']);
   assert.ok(mentions('hi Bob, ok', 'bob') && !mentions('bobby', 'bob') && mentions('bobby bob', 'bob'));
