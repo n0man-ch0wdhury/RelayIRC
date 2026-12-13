@@ -1,4 +1,5 @@
-//! Message history: what logged-in channel members missed while away.
+//! Message history: what logged-in channel members missed while away, and what
+//! was said earlier since they joined.
 //!
 //! The hub answers from memory, so replayed and live messages stay in order.
 //! SQLite holds a copy for restarts, written by a thread of its own.
@@ -86,11 +87,81 @@ pub struct Entry {
     pub until_seen: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Reader {
+    /// Messages up to this one are from before the account joined, and none of
+    /// its business.
+    since: MessageId,
+    /// The last message the account has received.
+    seen: MessageId,
+}
+
 #[derive(Debug, Default)]
 struct Room {
     entries: VecDeque<Entry>,
-    /// Account key to the last message the account has received.
-    readers: HashMap<String, MessageId>,
+    /// By account key.
+    readers: HashMap<String, Reader>,
+}
+
+/// A place in the history named by a client. A time only counts milliseconds,
+/// so it stands for all IDs within one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    first: MessageId,
+    last: MessageId,
+}
+
+impl Position {
+    pub fn message(id: MessageId) -> Self {
+        Self {
+            first: id,
+            last: id,
+        }
+    }
+
+    pub fn time(millis: i64) -> Self {
+        let first = millis.saturating_mul(1000);
+        Self {
+            first,
+            last: first.saturating_add(999),
+        }
+    }
+}
+
+/// Which messages a client asks for. The positions themselves are excluded,
+/// except for `Around`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    Before(Position),
+    After(Position),
+    /// The newest ones, or the newest ones after a position.
+    Latest(Option<Position>),
+    Around(Position),
+    /// Counted from the first position towards the second.
+    Between(Position, Position),
+}
+
+impl Selection {
+    /// For `Between`: whether an ID lies within.
+    pub fn contains(self, id: MessageId) -> bool {
+        match self {
+            Self::Between(a, b) if a.first <= b.first => a.last < id && id < b.first,
+            Self::Between(a, b) => b.last < id && id < a.first,
+            _ => true,
+        }
+    }
+
+    /// For `Between`: whether it counts from newer to older.
+    pub fn is_backwards(self) -> bool {
+        matches!(self, Self::Between(a, b) if a.first > b.first)
+    }
+}
+
+/// Messages in order, and whether there are no more where they came from.
+#[derive(Debug)]
+pub struct Page<'a> {
+    pub entries: Vec<&'a Entry>,
+    pub end: bool,
 }
 
 /// What channel operators have chosen with `+H` and `+D`.
@@ -116,7 +187,7 @@ enum Save {
     Reader {
         channel: String,
         account: String,
-        seen: MessageId,
+        reader: Reader,
     },
     RemoveReader {
         channel: String,
@@ -151,13 +222,16 @@ impl History {
 
         let mut rooms: HashMap<String, Room> = HashMap::new();
         let mut newest = 0;
-        let mut query = db.prepare("SELECT channel, account, seen FROM readers")?;
+        let mut query = db.prepare("SELECT channel, account, seen, since FROM readers")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let room = rooms.entry(row.get(0)?).or_default();
-            let seen = row.get(2)?;
-            room.readers.insert(row.get(1)?, seen);
-            newest = newest.max(seen);
+            let reader = Reader {
+                seen: row.get(2)?,
+                since: row.get(3)?,
+            };
+            room.readers.insert(row.get(1)?, reader);
+            newest = newest.max(reader.seen);
         }
         drop(rows);
         drop(query);
@@ -294,11 +368,15 @@ impl History {
             return;
         }
         let room = self.rooms.entry(channel.into()).or_default();
-        room.readers.insert(account.into(), now);
+        let reader = Reader {
+            since: now,
+            seen: now,
+        };
+        room.readers.insert(account.into(), reader);
         self.save(Save::Reader {
             channel: channel.into(),
             account: account.into(),
-            seen: now,
+            reader,
         });
     }
 
@@ -336,14 +414,15 @@ impl History {
         let Some(room) = self.rooms.get_mut(channel) else {
             return;
         };
-        let Some(seen) = room.readers.get_mut(account) else {
+        let Some(reader) = room.readers.get_mut(account) else {
             return;
         };
-        let before = *seen;
+        let before = reader.seen;
         if id <= before {
             return;
         }
-        *seen = id;
+        reader.seen = id;
+        let reader = *reader;
         // Without a message in between, the old position on disk is as good,
         // except that it must not grow so old that the reader is forgotten.
         let newest = room.entries.partition_point(|entry| entry.id <= id);
@@ -352,7 +431,7 @@ impl History {
             self.save(Save::Reader {
                 channel: channel.into(),
                 account: account.into(),
-                seen: id,
+                reader,
             });
         }
     }
@@ -368,13 +447,63 @@ impl History {
         let Some(room) = self.rooms.get(channel) else {
             return Vec::new();
         };
-        let Some(&seen) = room.readers.get(account) else {
+        let Some(&Reader { seen, .. }) = room.readers.get(account) else {
             return Vec::new();
         };
         room.entries
             .iter()
             .filter(|entry| entry.id > seen && entry.expires > now)
             .collect()
+    }
+
+    /// Up to `limit` messages that an account may see, or `None` if it is not a
+    /// reader of the channel.
+    pub fn page(
+        &self,
+        channel: &str,
+        account: &str,
+        selection: Selection,
+        limit: usize,
+        now: i64,
+    ) -> Option<Page<'_>> {
+        let room = self.rooms.get(channel)?;
+        let since = room.readers.get(account)?.since;
+        let visible: Vec<&Entry> = room
+            .entries
+            .iter()
+            .filter(|entry| entry.id > since && entry.expires > now)
+            .collect();
+        let before = |at: Position| visible.partition_point(|entry| entry.id < at.first);
+        let after = |at: Position| visible.partition_point(|entry| entry.id <= at.last);
+        // The range asked for, and the part of it within the limit.
+        let (from, to, newest_first) = match selection {
+            Selection::Before(at) => (0, before(at), true),
+            Selection::After(at) => (after(at), visible.len(), false),
+            Selection::Latest(at) => (at.map_or(0, after), visible.len(), true),
+            Selection::Between(a, b) if a.first <= b.first => (after(a), before(b), false),
+            Selection::Between(a, b) => (after(b), before(a), true),
+            Selection::Around(at) => {
+                let start = before(at).saturating_sub(limit / 2);
+                let end = (start + limit).min(visible.len());
+                // Near the newest message, there is room for more older ones.
+                let start = end.saturating_sub(limit);
+                return Some(Page {
+                    entries: visible[start..end].to_vec(),
+                    end: end - start == visible.len(),
+                });
+            }
+        };
+        let range = visible.get(from..to).unwrap_or_default();
+        let skipped = range.len().saturating_sub(limit);
+        let entries = if newest_first {
+            &range[skipped..]
+        } else {
+            &range[..range.len() - skipped]
+        };
+        Some(Page {
+            entries: entries.to_vec(),
+            end: skipped == 0,
+        })
     }
 
     /// Deletes messages that have expired or have been seen by everyone, and
@@ -386,14 +515,15 @@ impl History {
         let mut emptied = Vec::new();
         for (channel, room) in &mut self.rooms {
             let forgotten = now.saturating_sub(micros(LIFETIME));
-            room.readers.retain(|account, seen| {
-                let keep = *seen > forgotten;
+            room.readers.retain(|account, reader| {
+                let keep = reader.seen > forgotten;
                 if !keep {
                     gone.push((channel.clone(), account.clone()));
                 }
                 keep
             });
-            let everyone = room.readers.values().min().copied().unwrap_or(i64::MAX);
+            let everyone = room.readers.values().map(|reader| reader.seen).min();
+            let everyone = everyone.unwrap_or(i64::MAX);
             room.entries.retain(|entry| {
                 let keep = entry.expires > now && !(entry.until_seen && entry.id <= everyone);
                 if !keep {
@@ -531,10 +661,12 @@ fn write(tx: &Transaction, vault: &Vault, save: &Save) -> Result<()> {
         Save::Reader {
             channel,
             account,
-            seen,
+            reader,
         } => {
-            tx.prepare_cached("REPLACE INTO readers (channel, account, seen) VALUES (?1, ?2, ?3)")?
-                .execute(params![channel, account, seen])?;
+            tx.prepare_cached(
+                "REPLACE INTO readers (channel, account, seen, since) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![channel, account, reader.seen, reader.since])?;
         }
         Save::RemoveReader { channel, account } => {
             tx.prepare_cached("DELETE FROM readers WHERE channel = ?1 AND account = ?2")?
@@ -609,6 +741,76 @@ mod tests {
         history.remove_reader("#c", "alice");
         history.add_reader("#c", "alice", 3);
         assert!(missed(&history, "alice", 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pages() {
+        let (mut history, _, _) = History::start(database::in_memory(), test_vault(), 0).unwrap();
+        history.add_reader("#c", "bob", 0);
+        history.record("#c", entry(1000, i64::MAX, false));
+        history.add_reader("#c", "alice", 1500);
+        for id in [2000, 2400, 3000, 4000, 5000] {
+            history.record(
+                "#c",
+                entry(id, if id == 4000 { 10 } else { i64::MAX }, false),
+            );
+        }
+        let page = |account, selection, limit| {
+            let page = history.page("#c", account, selection, limit, 10)?;
+            let ids: Vec<i64> = page.entries.iter().map(|entry| entry.id).collect();
+            Some((ids, page.end))
+        };
+        let (id, time) = (Position::message, Position::time);
+        for (selection, limit, ids, end) in [
+            (
+                Selection::Latest(None),
+                9,
+                vec![2000, 2400, 3000, 5000],
+                true,
+            ),
+            (Selection::Latest(None), 2, vec![3000, 5000], false),
+            (Selection::Latest(Some(id(2400))), 2, vec![3000, 5000], true),
+            (Selection::Before(id(3000)), 1, vec![2400], false),
+            (Selection::Before(id(3000)), 2, vec![2000, 2400], true),
+            (Selection::Before(id(0)), 2, vec![], true),
+            (Selection::After(id(2000)), 1, vec![2400], false),
+            (Selection::After(id(i64::MAX)), 1, vec![], true),
+            // Both messages of that millisecond.
+            (Selection::After(time(2)), 9, vec![3000, 5000], true),
+            (Selection::Before(time(2)), 9, vec![], true),
+            (Selection::Between(id(2000), id(5000)), 1, vec![2400], false),
+            (Selection::Between(id(5000), id(2000)), 1, vec![3000], false),
+            (
+                Selection::Between(id(5000), id(2000)),
+                9,
+                vec![2400, 3000],
+                true,
+            ),
+            (Selection::Between(id(2000), id(2000)), 9, vec![], true),
+            (
+                Selection::Around(id(2400)),
+                3,
+                vec![2000, 2400, 3000],
+                false,
+            ),
+            (
+                Selection::Around(id(9000)),
+                3,
+                vec![2400, 3000, 5000],
+                false,
+            ),
+            (
+                Selection::Around(id(1)),
+                9,
+                vec![2000, 2400, 3000, 5000],
+                true,
+            ),
+        ] {
+            let found = page("alice", selection, limit).unwrap();
+            assert_eq!(found, (ids, end), "{selection:?} {limit}");
+        }
+        assert_eq!(page("bob", Selection::Latest(None), 9).unwrap().0.len(), 5);
+        assert!(page("eve", Selection::Latest(None), 9).is_none());
     }
 
     #[tokio::test]
@@ -695,6 +897,7 @@ mod tests {
         assert_eq!(newest, 3);
         assert_eq!(missed(&history, "alice", 20), [3]);
         assert_eq!(missed(&history, "bob", 20), [1, 3]);
+        assert_eq!(history.rooms["#c"].readers["alice"].since, 0);
         assert_eq!(history.missed("#c", "bob", 20)[1], &entry(3, 100, true));
         assert!(!history.rooms.contains_key("#gone"));
         let count: i64 = open()
@@ -711,7 +914,7 @@ mod tests {
             .execute_batch(
                 "INSERT INTO plain_messages VALUES
                      (1, '#c', 'a!b@c', 'PRIVMSG', 'message 1', 100, 0);
-                 INSERT INTO readers VALUES ('#c', 'alice', 0);",
+                 INSERT INTO readers VALUES ('#c', 'alice', 0, 0);",
             )
             .unwrap();
         for id in [2, 3] {

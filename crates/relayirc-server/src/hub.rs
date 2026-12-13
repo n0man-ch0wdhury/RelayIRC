@@ -38,7 +38,7 @@ use crate::config::Config;
 use crate::history::{History, MessageId};
 use crate::registry::Registry;
 use crate::session::{Close, Peer};
-use history::RECEIPT_INTERVAL;
+use history::{MAX_PAGE, RECEIPT_INTERVAL};
 
 pub type ClientId = u64;
 
@@ -95,10 +95,11 @@ struct Caps {
     extended_join: bool,
     sasl: bool,
     account_registration: bool,
+    chathistory: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -110,11 +111,15 @@ impl Caps {
         "extended-join",
         "sasl",
         "draft/account-registration",
+        "draft/chathistory",
     ];
 
     /// Capabilities that only exist where accounts can be used.
     fn needs_accounts(name: &str) -> bool {
-        matches!(name, "sasl" | "draft/account-registration")
+        matches!(
+            name,
+            "sasl" | "draft/account-registration" | "draft/chathistory"
+        )
     }
 
     fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
@@ -130,6 +135,7 @@ impl Caps {
             "extended-join" => Some(&mut self.extended_join),
             "sasl" => Some(&mut self.sasl),
             "draft/account-registration" => Some(&mut self.account_registration),
+            "draft/chathistory" => Some(&mut self.chathistory),
             _ => None,
         }
     }
@@ -174,9 +180,12 @@ struct Client {
     confirmed: MessageId,
     /// The ID in the last `PING` that asked for confirmation.
     asked: MessageId,
-    /// When missed messages were sent to each channel, as an ID. Until that is
+    /// When missed messages were sent for each channel, as an ID. Until that is
     /// confirmed, `confirmed` says nothing about those older messages.
     replayed: HashMap<String, MessageId>,
+    /// Missed messages that a client using `CHATHISTORY` has yet to ask for, by
+    /// channel. Meanwhile, the entry in `replayed` cannot be confirmed.
+    unfetched: HashMap<String, HashSet<MessageId>>,
     connected: Instant,
     signed_on: i64,
     last_spoke: Instant,
@@ -211,6 +220,7 @@ impl Client {
             confirmed: 0,
             asked: 0,
             replayed: HashMap::new(),
+            unfetched: HashMap::new(),
             connected: now,
             signed_on: 0,
             last_spoke: now,
@@ -484,6 +494,7 @@ impl Hub {
             "NAMES" => self.names(id, args),
             "WHO" => self.who(id, args),
             "WHOIS" => self.whois(id, args),
+            "CHATHISTORY" => self.chathistory(id, args),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {
                 let mut reply = self.reply(id);

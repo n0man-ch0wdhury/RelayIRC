@@ -52,8 +52,9 @@ of `[]\~`.
 | `extended-join` | `JOIN` includes the account, or `*`, and the real name |
 | `sasl` | Login with `AUTHENTICATE`; only `PLAIN`. Requires accounts |
 | `draft/account-registration` | The server accepts `REGISTER`. Requires accounts |
+| `draft/chathistory` | The server accepts `CHATHISTORY`, and does not send missed messages by itself. Requires history |
 
-`sasl` and `draft/account-registration` are offered only if the server has a database and the client uses TLS or a loopback address.
+`sasl`, `draft/account-registration` and `draft/chathistory` are offered only if the server has a database and the client uses TLS or a loopback address.
 
 ## Commands
 
@@ -81,6 +82,7 @@ of `[]\~`.
 | `AWAY [reason]` | Without a reason, no longer away |
 | `WHO [#channel or mask] [%fields[,token]]` | With fields, answers `354` as in WHOX |
 | `WHOIS <nick>`, `USERHOST <nick>...` | |
+| `CHATHISTORY <subcommand> ...` | See [History](#history) |
 | `MOTD` | |
 | `OPER` | Answers `381` to an operator, else `491`: the status comes with the account |
 | `KILL <nick> [reason]` | Server operators |
@@ -136,7 +138,24 @@ To find out what has arrived, the server sends logged-in clients `PING :<number>
 most about once per second. Messages count as received once the client answers `PONG :<number>`. If the
 connection ends before that, they are sent again with the same `msgid`, so clients can drop duplicates.
 
-There is no command to request older messages.
+### Requesting messages
+
+Clients with `draft/chathistory` request messages themselves, following the
+[IRCv3 draft](https://ircv3.net/specs/extensions/chathistory):
+
+```text
+C: CHATHISTORY LATEST #lobby * 50
+C: CHATHISTORY BEFORE #lobby msgid=1767268800000000 50
+S: @draft/chathistory-end :irc.relayirc.local BATCH +history2 chathistory #lobby
+```
+
+The subcommands are `LATEST`, `BEFORE`, `AFTER`, `AROUND`, `BETWEEN` and `TARGETS`, with `msgid=` or
+`timestamp=`. A reply has at most 100 messages, and `draft/chathistory-end` if there are no more.
+
+Only members who are logged in can request messages, and only those sent since their account joined the
+channel. Everyone else gets `FAIL CHATHISTORY INVALID_TARGET`. Missed messages that are not requested still
+count as missed, so they are not deleted under `+D`, and are sent to the account's next client without the
+capability.
 
 ## Server operators
 

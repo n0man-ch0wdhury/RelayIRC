@@ -1212,6 +1212,124 @@ async fn missed_messages_are_replayed_once_even_after_a_restart() {
     assert!(alice.pending().await.is_empty());
 }
 
+const ASKS: &str = "batch server-time message-tags draft/chathistory";
+
+#[tokio::test]
+async fn clients_can_ask_for_earlier_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut bob = Client::join(&server, "bob", "#C").await;
+    let mut owner = Client::create_account(&server, "owner").await;
+    owner.send("JOIN #c").await;
+    owner.until("366").await;
+    bob.send("PRIVMSG #c :before alice").await;
+    bob.pending().await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nQUIT").await;
+    alice.rest().await;
+    for n in 1..=5 {
+        bob.send(&format!("PRIVMSG #c :{n}")).await;
+    }
+    bob.pending().await;
+
+    let mut alice = Client::return_to(&server, "alice", "#c", ASKS).await;
+    assert!(alice.pending().await.is_empty(), "only on request");
+    alice.send("CHATHISTORY LATEST #c * 2").await;
+    let seen = alice.pending().await;
+    assert_eq!(texts(&seen), ["4", "5"]);
+    assert_eq!(seen[0].params[1..], ["chathistory", "#C"]);
+    assert!(seen[0].tags.is_empty(), "there are more");
+    let tag = |message: &Message, key: &str| {
+        let tag = message.tags.iter().find(|tag| tag.key == key);
+        tag.map(|tag| tag.value.clone())
+    };
+    let msgid = tag(&seen[1], "msgid").unwrap();
+    let time = tag(&seen[2], "time").unwrap();
+
+    alice
+        .send(&format!("CHATHISTORY before #c msgid={msgid} 1000"))
+        .await;
+    let seen = alice.pending().await;
+    assert_eq!(texts(&seen), ["1", "2", "3"], "nothing from before joining");
+    assert_eq!(seen[0].tags[0].key, "draft/chathistory-end");
+    alice
+        .send(&format!("CHATHISTORY AFTER #c timestamp={time} 10"))
+        .await;
+    assert_eq!(alice.pending().await.len(), 2, "an empty batch");
+    alice
+        .send("CHATHISTORY TARGETS timestamp=2000-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z 9")
+        .await;
+    let seen = alice.pending().await;
+    assert_eq!(seen[0].params[1], "draft/chathistory-targets");
+    assert_eq!(seen[1].params, ["TARGETS", "#C", &time]);
+
+    for (command, code) in [
+        ("CHATHISTORY", "INVALID_PARAMS"),
+        ("CHATHISTORY NEWEST #c * 5", "INVALID_PARAMS"),
+        ("CHATHISTORY LATEST #c *", "INVALID_PARAMS"),
+        ("CHATHISTORY LATEST #c * 5 6", "INVALID_PARAMS"),
+        ("CHATHISTORY LATEST #c * 0", "INVALID_PARAMS"),
+        ("CHATHISTORY BEFORE #c timestamp=noon 5", "INVALID_PARAMS"),
+        ("CHATHISTORY BEFORE #c * 5", "INVALID_MSGREFTYPE"),
+        ("CHATHISTORY LATEST bob * 5", "INVALID_TARGET"),
+        ("CHATHISTORY LATEST #none * 5", "INVALID_TARGET"),
+        ("CHATHISTORY LATEST #c * :5 ", "INVALID_PARAMS"),
+    ] {
+        let answer = alice.ask(command).await;
+        assert_eq!(answer.command, "FAIL", "{command}");
+        assert_eq!(answer.params[1], code, "{command}");
+    }
+
+    // Only members, and only with an account.
+    alice.send("PART #c").await;
+    alice.until("PART").await;
+    let answer = alice.ask("CHATHISTORY LATEST #c * 5").await;
+    assert_eq!(answer.params[1], "INVALID_TARGET");
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    alice.send("CHATHISTORY LATEST #c * 5").await;
+    assert!(texts(&alice.pending().await).is_empty(), "a fresh start");
+    bob.pending().await;
+    assert_eq!(bob.ask("CHATHISTORY LATEST #c * 5").await.command, "421");
+    assert_eq!(bob.ask(&format!("CAP REQ :{ASKS}")).await.params[1], "ACK");
+    let answer = bob.ask("CHATHISTORY LATEST #c * 5").await;
+    assert_eq!(answer.params[1], "INVALID_TARGET");
+}
+
+#[tokio::test]
+async fn messages_not_asked_for_still_count_as_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nQUIT").await;
+    alice.rest().await;
+    for n in 1..=3 {
+        bob.send(&format!("PRIVMSG #c :{n}")).await;
+    }
+    bob.pending().await;
+
+    // She asks for the newest only, and confirms later messages.
+    let mut alice = Client::return_to(&server, "alice", "#c", ASKS).await;
+    alice.send("CHATHISTORY LATEST #c * 1").await;
+    assert_eq!(texts(&alice.pending().await), ["3"]);
+    bob.send("PRIVMSG #c :4").await;
+    alice.until("PRIVMSG").await;
+    alice.confirm().await;
+    alice.send("QUIT").await;
+    alice.rest().await;
+
+    let mut alice = Client::return_to(&server, "alice", "#c", ASKS).await;
+    alice.send("CHATHISTORY LATEST #c * 2").await;
+    alice.send("CHATHISTORY LATEST #c * 50").await;
+    let seen = alice.pending().await;
+    assert_eq!(texts(&seen), ["3", "4", "1", "2", "3", "4"]);
+    alice.send("QUIT").await;
+    alice.rest().await;
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert!(alice.pending().await.is_empty(), "has everything now");
+}
+
 #[tokio::test]
 async fn unconfirmed_messages_are_replayed_after_a_dead_connection() {
     let dir = tempfile::tempdir().unwrap();

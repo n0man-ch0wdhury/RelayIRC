@@ -48,7 +48,11 @@
         <button id="show-members" type="button" aria-label="Members" aria-expanded="false"><span id="count"></span></button>
       </header>
       <div id="link" hidden><output id="link-text"></output> <button id="retry" type="button">Try now</button></div>
-      <div id="log" role="log" aria-label="Messages"></div>
+      <div id="log" role="log" aria-label="Messages">
+        <button id="earlier" type="button" hidden></button>
+        <p id="beginning" hidden>The server keeps no earlier messages for you.</p>
+        <div id="rows"></div>
+      </div>
       <button id="newer" type="button" hidden>New messages ↓</button>
       <form id="compose">
         <input id="line" aria-label="Message" autocomplete="off" enterkeyhint="send">
