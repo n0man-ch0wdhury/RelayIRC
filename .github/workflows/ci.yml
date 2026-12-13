@@ -36,3 +36,5 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test the web client
+        run: node --test crates/relayirc-server/tests/web/irc.test.mjs

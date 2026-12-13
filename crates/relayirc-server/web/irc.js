@@ -1,0 +1,780 @@
+// Protocol and state of the web client, without any access to the page. Lines
+// from the server go into `Client.receive`, and lines to send come out of the
+// `send` callback.
+
+const WANTED_CAPS = [
+  'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
+  'away-notify', 'extended-join',
+];
+const MAX_LINES = 2000;
+const MAX_IDS = 5000;
+
+export const COMMANDS = {
+  away: ['[reason]', 'mark yourself as away, or as back'],
+  help: ['', 'show this list'],
+  invite: ['<nick> [#channel]', 'invite someone'],
+  join: ['<#channel> [key]', 'join a channel'],
+  kick: ['[#channel] <nick> [reason]', 'remove someone'],
+  kill: ['<nick> [reason]', 'disconnect someone from the server'],
+  kline: ['[[time] <nick|address> [reason]]', 'ban from the server, or list such bans'],
+  list: ['', 'list channels'],
+  me: ['<action>', 'describe an action'],
+  mode: ['[target] [modes] [params]', 'show or change modes'],
+  msg: ['<target> [text]', 'send or open a private message'],
+  nick: ['<nick>', 'change your nickname'],
+  part: ['[#channel] [reason]', 'leave a channel or close a conversation'],
+  passwd: ['<new password>', "change your account's password"],
+  quit: ['[reason]', 'disconnect'],
+  register: ['<password>', 'create an account for your nickname'],
+  topic: ['[#channel] [text]', 'show or change the topic'],
+  unkline: ['<address>', 'lift a server ban'],
+  whois: ['<nick>', 'look someone up'],
+};
+
+export function lower(name) {
+  return name.replace(/[A-Z[\]\\~]/g, (c) =>
+    ({ '[': '{', ']': '}', '\\': '|', '~': '^' })[c] ?? c.toLowerCase());
+}
+
+export const same = (a, b) => lower(a) === lower(b);
+
+export const isChannel = (name) => /^[#&]/.test(name);
+
+const TAG_ESCAPES = { ':': ';', s: ' ', r: '\r', n: '\n' };
+
+export function parse(line) {
+  let rest = line.replace(/[\r\n]+$/, '');
+  const word = () => {
+    const end = rest.indexOf(' ');
+    const found = end < 0 ? rest : rest.slice(0, end);
+    rest = end < 0 ? '' : rest.slice(end).replace(/^ +/, '');
+    return found;
+  };
+  const tags = new Map();
+  if (rest.startsWith('@')) {
+    for (const tag of word().slice(1).split(';')) {
+      const [key, ...value] = tag.split('=');
+      tags.set(key, value.join('=').replace(/\\(.?)/g, (_, c) => TAG_ESCAPES[c] ?? c));
+    }
+  }
+  const prefix = rest.startsWith(':') ? word().slice(1) : '';
+  const command = word().toUpperCase();
+  const params = [];
+  while (rest) {
+    if (rest.startsWith(':')) {
+      params.push(rest.slice(1));
+      break;
+    }
+    params.push(word());
+  }
+  return { tags, from: prefix.split('!')[0], isUser: prefix.includes('!'), command, params };
+}
+
+/** Builds a line. The last parameter may hold spaces. */
+export function build(command, ...params) {
+  const last = params.length - 1;
+  const parts = params.map((param, i) => {
+    if (/[\r\n\0]/.test(param)) throw new Error('A command must be a single line');
+    const needsColon = param === '' || param.startsWith(':') || param.includes(' ');
+    if (needsColon && i < last) throw new Error("Names cannot contain spaces or start with ':'");
+    return needsColon ? `:${param}` : param;
+  });
+  return [command, ...parts].join(' ');
+}
+
+/** Removes formatting codes and characters that could disguise text. */
+export function clean(text) {
+  return text
+    .replace(/\x03(\d{1,2}(,\d{1,2})?)?|\x04([0-9a-f]{6}(,[0-9a-f]{6})?)?/gi, '')
+    .replace(/[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]/g, '');
+}
+
+/** Splits text so that each piece takes at most `limit` bytes, at spaces if possible. */
+export function split(text, limit) {
+  const size = (s) => new TextEncoder().encode(s).length;
+  const pieces = [];
+  let piece = '';
+  let used = 0;
+  for (const char of text) {
+    const bytes = size(char);
+    if (used + bytes > limit) {
+      const space = piece.lastIndexOf(' ');
+      const cut = space > piece.length / 2 ? space + 1 : piece.length;
+      pieces.push(piece.slice(0, cut).trimEnd());
+      piece = piece.slice(cut);
+      used = size(piece);
+    }
+    piece += char;
+    used += bytes;
+  }
+  if (piece) pieces.push(piece);
+  return pieces.filter((p) => p !== '');
+}
+
+/** Whether `text` contains `nick` as a word of its own. */
+export function mentions(text, nick) {
+  const part = /[\p{L}\p{N}_\-[\]\\`^{}|]/u;
+  const [where, what] = [lower(text), lower(nick)];
+  for (let at = where.indexOf(what); what && at >= 0; at = where.indexOf(what, at + 1)) {
+    if (!part.test(where[at - 1] ?? ' ') && !part.test(where[at + what.length] ?? ' ')) return true;
+  }
+  return false;
+}
+
+/** Splits text into strings and `{ url }` objects. Only http and https count. */
+export function links(text) {
+  const parts = [];
+  let end = 0;
+  for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"]+/gi)) {
+    let url = match[0].replace(/[.,;:!?'*]+$/, '');
+    // A closing bracket belongs to the sentence, unless opened in the address.
+    while (url.endsWith(')') && url.split(')').length > url.split('(').length) {
+      url = url.slice(0, -1).replace(/[.,;:!?'*]+$/, '');
+    }
+    if (!URL.canParse(url)) continue;
+    parts.push(text.slice(end, match.index), { url });
+    end = match.index + url.length;
+  }
+  parts.push(text.slice(end));
+  return parts.filter((part) => part !== '');
+}
+
+const cutWord = (text) => {
+  const [, first, rest] = /^(\S*)\s*([^]*)$/.exec(text);
+  return [first, rest];
+};
+const inBrackets = (text) => (text ? ` (${text})` : '');
+
+class Buffer {
+  constructor(name, kind) {
+    this.name = name;
+    this.kind = kind; // 'server', 'channel' or 'query'
+    this.lines = [];
+    this.topic = '';
+    this.joined = false;
+    this.members = new Map(); // key -> { nick, status }
+    this.namesComplete = true;
+    this.unread = 0;
+    this.highlight = false;
+    this.awayShown = '';
+  }
+}
+
+export class Client {
+  /**
+   * `options`: nick, password (of the account with that name), serverPassword,
+   * channels, and `secure`, whether passwords can be sent without being
+   * overheard.
+   */
+  constructor(options, send) {
+    this.options = options;
+    this.transmit = send;
+    this.nick = options.nick;
+    /** The nickname to have, if it becomes free. */
+    this.wantedNick = options.nick;
+    this.login = options.password ? { account: options.nick, password: options.password } : null;
+    this.channels = [...options.channels];
+    this.server = new Buffer('Server', 'server');
+    this.buffers = [this.server];
+    this.active = this.server;
+    this.away = null;
+    /** Why there is no point in connecting again, if so. */
+    this.refused = null;
+    this.everRegistered = false;
+    this.lineId = 0;
+    this.ids = new Set();
+    this.newPassword = null;
+    this.rejoining = new Set();
+    this.reset();
+  }
+
+  reset() {
+    this.registered = false;
+    this.account = null;
+    this.caps = new Set();
+    this.offered = new Set();
+    this.absent = new Set();
+    this.askedWho = new Set();
+    this.inWhois = false;
+    this.replaying = null;
+    this.status = [['o', '@'], ['v', '+']];
+    this.alwaysParam = 'bk';
+    this.setParam = 'l';
+  }
+
+  // --- Connection
+
+  opened() {
+    this.reset();
+    if (this.options.serverPassword) this.send('PASS', this.options.serverPassword);
+    this.send('CAP', 'LS', '302');
+  }
+
+  closed() {
+    const was = this.registered;
+    this.registered = false;
+    // Channels being joined again must not take the focus.
+    for (const b of this.buffers) if (b.joined) this.rejoining.add(lower(b.name));
+    for (const buffer of this.buffers) {
+      if (was && (buffer.joined || buffer === this.server || buffer === this.active)) {
+        this.event(buffer, 'Disconnected');
+      }
+      buffer.joined = false;
+      buffer.members.clear();
+    }
+  }
+
+  /** After the capabilities and login are settled, which protects our nickname. */
+  register() {
+    if (this.registered || this.refused) return;
+    this.send('NICK', this.nick);
+    this.send('USER', 'web', '0', '*', this.options.nick);
+    this.send('CAP', 'END');
+  }
+
+  send(command, ...params) {
+    this.transmit(build(command, ...params));
+  }
+
+  // --- Buffers
+
+  find(name) {
+    return this.buffers.find((b) => b !== this.server && same(b.name, name));
+  }
+
+  open(name) {
+    let buffer = this.find(name);
+    if (!buffer) {
+      buffer = new Buffer(clean(name), isChannel(name) ? 'channel' : 'query');
+      this.buffers.push(buffer);
+    }
+    return buffer;
+  }
+
+  show(buffer) {
+    this.active = buffer;
+    this.seen();
+  }
+
+  /** The user is looking at the active buffer. */
+  seen() {
+    this.active.unread = 0;
+    this.active.highlight = false;
+  }
+
+  close(buffer) {
+    const index = this.buffers.indexOf(buffer);
+    if (index < 1) return;
+    this.buffers.splice(index, 1);
+    if (this.active === buffer) this.show(this.buffers[Math.min(index, this.buffers.length - 1)]);
+  }
+
+  /** `kind`: message, action, notice, event, info or error. */
+  add(buffer, kind, text, from = '', time = new Date(), highlight = false) {
+    const own = same(from, this.nick);
+    buffer.lines.push({
+      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, own,
+    });
+    if (buffer.lines.length > MAX_LINES) buffer.lines.shift();
+    if (['message', 'action', 'notice'].includes(kind) && !own) {
+      buffer.unread += 1;
+      buffer.highlight ||= highlight;
+    }
+  }
+
+  event(buffer, text) { this.add(buffer, 'event', text); }
+  info(text, buffer = this.active) { this.add(buffer, 'info', text); }
+  error(text, buffer = this.active) { this.add(buffer, 'error', text); }
+
+  members(buffer) {
+    const rank = (m) => {
+      const at = this.status.findIndex(([, symbol]) => m.status.includes(symbol));
+      return at < 0 ? this.status.length : at;
+    };
+    return [...buffer.members]
+      .sort(([a, x], [b, y]) => rank(x) - rank(y) || (a < b ? -1 : 1))
+      .map(([key, member]) => ({ ...member, absent: this.absent.has(key) }));
+  }
+
+  wantChannel(name, wanted) {
+    this.channels = this.channels.filter((c) => !same(c, name));
+    if (wanted) this.channels.push(name);
+  }
+
+  // --- From the server
+
+  receive(line) {
+    const message = parse(line);
+    const { command, from, params } = message;
+    const arg = (i) => params[i] ?? '';
+    if (/^\d{3}$/.test(command)) return this.numeric(Number(command), params);
+    const isMe = same(from, this.nick);
+    const key = lower(from);
+    const channel = this.find(arg(0));
+    switch (command) {
+      case 'PING': return this.send('PONG', arg(0));
+      case 'PONG': case 'TAGMSG': case 'ACCOUNT': return;
+      case 'CAP': return this.capability(params);
+      case 'AUTHENTICATE': return this.authenticate();
+      case 'PRIVMSG': case 'NOTICE': return this.text(message);
+      case 'BATCH':
+        if (arg(0).startsWith('-') && this.replaying) {
+          this.event(this.replaying, 'End of missed messages');
+          this.replaying = null;
+        }
+        return;
+      case 'JOIN': {
+        const buffer = isMe ? this.open(arg(0)) : channel;
+        if (!buffer) return;
+        if (isMe) {
+          buffer.joined = true;
+          buffer.members.clear();
+          this.wantChannel(arg(0), true);
+          if (!this.rejoining.delete(lower(arg(0)))) this.show(buffer);
+          if (this.caps.has('away-notify')) {
+            this.askedWho.add(lower(arg(0)));
+            this.send('WHO', arg(0));
+          }
+        }
+        // If they are away, the server says so next.
+        this.absent.delete(key);
+        buffer.members.set(key, { nick: clean(from), status: '' });
+        const named = arg(1) && arg(1) !== '*' && !same(arg(1), from);
+        return this.event(buffer, `${from} joined${named ? ` (logged in as ${arg(1)})` : ''}`);
+      }
+      case 'PART':
+        if (!channel) return;
+        if (isMe) {
+          this.wantChannel(arg(0), false);
+          return this.close(channel);
+        }
+        channel.members.delete(key);
+        return this.event(channel, `${from} left${inBrackets(arg(1))}`);
+      case 'KICK':
+        if (!channel) return;
+        if (same(arg(1), this.nick)) {
+          channel.joined = false;
+          channel.members.clear();
+          this.wantChannel(arg(0), false);
+          return this.error(`You were kicked by ${from}${inBrackets(arg(2))}. /join ${arg(0)} to return`, channel);
+        }
+        channel.members.delete(lower(arg(1)));
+        return this.event(channel, `${arg(1)} was kicked by ${from}${inBrackets(arg(2))}`);
+      case 'QUIT':
+        this.absent.delete(key);
+        for (const buffer of this.buffers) {
+          if (buffer.members.delete(key)) this.event(buffer, `${from} quit${inBrackets(arg(0))}`);
+        }
+        // Our old session has finally timed out.
+        if (same(from, this.wantedNick) && !isMe) this.send('NICK', this.wantedNick);
+        return;
+      case 'NICK': return this.renamed(from, arg(0), isMe);
+      case 'AWAY': return this.setAbsent(from, arg(0) !== '');
+      case 'TOPIC':
+        if (!channel) return;
+        channel.topic = clean(arg(1));
+        return this.event(channel, arg(1)
+          ? `${from} changed the topic to: ${arg(1)}` : `${from} cleared the topic`);
+      case 'MODE':
+        if (!channel) return this.event(this.server, `Your mode is now ${params.slice(1).join(' ')}`);
+        this.modes(channel, params.slice(1));
+        return this.event(channel, `${from} set mode ${params.slice(1).join(' ')}`);
+      case 'INVITE':
+        return this.info(`${from} invited you to ${arg(1)}. /join ${arg(1)} to accept`);
+      case 'REGISTER': case 'PASSWD':
+        if (arg(0) !== 'SUCCESS') return;
+        // From now on, log in when reconnecting.
+        if (this.newPassword) {
+          this.login = { account: this.account ?? arg(1), password: this.newPassword };
+          if (command === 'REGISTER') this.login.account = arg(1);
+        }
+        this.newPassword = null;
+        return this.info(command === 'PASSWD' ? 'Password changed'
+          : `Account ${arg(1)} created. Enter its password when you connect next time`);
+      case 'FAIL':
+        this.newPassword = null;
+        return this.error(params.at(-1) ?? '');
+      case 'ERROR':
+        // Coming back would replace the other session in turn, without end, or
+        // undo what a moderator has decided.
+        if (/^(Replaced by|Password changed|Killed by|Banned|Bad password|Too many failed)/.test(arg(0))) {
+          this.refused ??= arg(0);
+        }
+        return this.error(arg(0), this.server);
+      default:
+        return this.info([command, ...params].join(' '), this.server);
+    }
+  }
+
+  capability(params) {
+    const [, verb = '', ...rest] = params;
+    const names = (rest.at(-1) ?? '').split(' ').filter(Boolean).map((c) => c.split('=')[0]);
+    switch (verb.toUpperCase()) {
+      case 'LS': {
+        for (const name of names) this.offered.add(name);
+        if (rest.length > 1) return; // more lines follow
+        if (this.login && !this.offered.has('sasl')) {
+          this.refused = 'The server does not offer logins on this connection';
+          return;
+        }
+        const wanted = [...WANTED_CAPS, ...(this.login ? ['sasl'] : [])]
+          .filter((c) => this.offered.has(c));
+        if (wanted.length) this.send('CAP', 'REQ', wanted.join(' '));
+        else this.register();
+        return;
+      }
+      case 'ACK':
+        for (const name of names) this.caps.add(name);
+        if (names.includes('sasl')) this.send('AUTHENTICATE', 'PLAIN');
+        else this.register();
+        return;
+      case 'NAK': this.register();
+    }
+  }
+
+  authenticate() {
+    if (!this.login) return;
+    const { account, password } = this.login;
+    const bytes = new TextEncoder().encode(`\0${account}\0${password}`);
+    const data = btoa(String.fromCharCode(...bytes));
+    // Sent in pieces of 400. The first shorter one, if need be empty, ends it.
+    for (let at = 0; at <= data.length; at += 400) {
+      this.send('AUTHENTICATE', data.slice(at, at + 400) || '+');
+    }
+  }
+
+  text({ tags, from, isUser, command, params: [target, text] }) {
+    if (text === undefined) return;
+    const id = tags.get('msgid');
+    if (id) {
+      // After a lost connection the server repeats what may not have arrived.
+      if (this.ids.has(id)) return;
+      this.ids.add(id);
+      if (this.ids.size > MAX_IDS) this.ids.delete(this.ids.values().next().value);
+    }
+    const notice = command === 'NOTICE';
+    const own = same(from, this.nick);
+    let buffer;
+    if (isChannel(target)) buffer = this.open(target);
+    else if (notice && !isUser) buffer = this.server;
+    else if (own) buffer = this.open(target);
+    else if (notice) buffer = this.find(from) ?? this.active;
+    else buffer = this.open(from);
+
+    if (tags.has('batch') && !this.replaying) {
+      this.replaying = buffer;
+      this.event(buffer, 'Messages you missed:');
+    }
+    const action = /^\x01ACTION ([^]*?)\x01?$/.exec(text);
+    const shown = action ? action[1] : text;
+    const stamp = new Date(tags.get('time') ?? NaN);
+    const highlight = !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick));
+    this.add(buffer, action ? 'action' : notice ? 'notice' : 'message', shown, from || 'server',
+      Number.isNaN(stamp.getTime()) ? new Date() : stamp, highlight);
+  }
+
+  renamed(from, to, isMe) {
+    const text = isMe ? `You are now known as ${to}` : `${from} is now known as ${to}`;
+    if (isMe) {
+      this.nick = to;
+      this.wantedNick = to;
+      this.event(this.server, text);
+    }
+    if (this.absent.delete(lower(from))) this.absent.add(lower(to));
+    for (const buffer of this.buffers.slice(1)) {
+      const member = buffer.members.get(lower(from));
+      const conversation = buffer.kind === 'query' && same(buffer.name, from);
+      if (member) {
+        buffer.members.delete(lower(from));
+        buffer.members.set(lower(to), { ...member, nick: clean(to) });
+      }
+      if (conversation) buffer.name = clean(to);
+      if (member || conversation) this.event(buffer, text);
+    }
+  }
+
+  setAbsent(nick, absent) {
+    if (absent) {
+      this.absent.add(lower(nick));
+    } else {
+      this.absent.delete(lower(nick));
+      const buffer = this.find(nick);
+      if (buffer) buffer.awayShown = '';
+    }
+  }
+
+  /** Tracks operator and voice changes in the member list. */
+  modes(buffer, [letters = '', ...params]) {
+    let adding = true;
+    for (const letter of letters) {
+      if (letter === '+' || letter === '-') {
+        adding = letter === '+';
+        continue;
+      }
+      const status = this.status.find(([l]) => l === letter);
+      if (!status) {
+        if (this.alwaysParam.includes(letter) || (adding && this.setParam.includes(letter))) params.shift();
+        continue;
+      }
+      const member = buffer.members.get(lower(params.shift() ?? ''));
+      if (!member) continue;
+      const held = this.status.map(([, symbol]) => symbol)
+        .filter((symbol) => (symbol === status[1] ? adding : member.status.includes(symbol)));
+      member.status = held.join('');
+    }
+  }
+
+  learn(token) {
+    const [name, value = ''] = token.split('=');
+    if (name === 'PREFIX') {
+      const match = /^\((\w+)\)(\S+)$/.exec(value);
+      if (match) this.status = [...match[1]].map((letter, i) => [letter, match[2][i]]);
+    } else if (name === 'CHANMODES') {
+      const [lists = '', always = '', set = ''] = value.split(',');
+      this.alwaysParam = lists + always;
+      this.setParam = set;
+    } else if (name === 'NETWORK') {
+      this.server.name = clean(value) || this.server.name;
+    }
+  }
+
+  numeric(code, params) {
+    const arg = (i) => params[i] ?? '';
+    const rest = params.slice(1).join(' ');
+    const channel = this.find(arg(1));
+    switch (code) {
+      case 1: {
+        this.registered = true;
+        this.everRegistered = true;
+        this.nick = arg(0);
+        this.info(arg(1), this.server);
+        // Owning the nickname, we need not wait for it to be free.
+        if (!same(this.nick, this.wantedNick) && this.account && same(this.account, this.wantedNick)) {
+          this.send('NICK', this.wantedNick);
+        }
+        if (this.away !== null) this.send('AWAY', this.away);
+        for (const name of this.channels) this.send('JOIN', name);
+        return;
+      }
+      case 5: return params.slice(1).forEach((token) => this.learn(token));
+      case 301:
+        if (!this.inWhois) {
+          // Once is enough for each reason.
+          this.absent.add(lower(arg(1)));
+          if (channel?.awayShown === arg(2)) return;
+          if (channel) channel.awayShown = arg(2);
+        }
+        return this.event(channel && !this.inWhois ? channel : this.active, `${arg(1)} is away: ${arg(2)}`);
+      case 311:
+        this.inWhois = true;
+        return this.info(`${arg(1)} is ${arg(2)}@${arg(3)} (${arg(5)})`);
+      case 317: return this.info(`${arg(1)} has been idle for ${arg(2)} seconds`);
+      case 318: this.inWhois = false; return;
+      case 319: return this.info(`${arg(1)} is in ${arg(2)}`);
+      case 315: this.askedWho.delete(lower(arg(1))); return;
+      case 352:
+        if (this.askedWho.has(lower(arg(1)))) return this.setAbsent(arg(5), arg(6).startsWith('G'));
+        return this.info(rest);
+      case 322: return this.info(`${arg(1)} (${arg(2)} users) ${arg(3)}`);
+      case 330: return this.info(`${arg(1)} is logged in as ${arg(2)}`);
+      case 331:
+        if (channel) channel.topic = '';
+        return this.info(rest);
+      case 332:
+        if (channel) channel.topic = clean(arg(2));
+        return this.event(channel ?? this.active, `Topic: ${arg(2)}`);
+      case 353: {
+        const buffer = this.find(arg(2));
+        if (!buffer) return;
+        if (buffer.namesComplete) buffer.members.clear();
+        buffer.namesComplete = false;
+        const symbols = this.status.map(([, symbol]) => symbol);
+        for (const name of arg(3).split(' ').filter(Boolean)) {
+          let at = 0;
+          while (symbols.includes(name[at])) at += 1;
+          const nick = name.slice(at);
+          buffer.members.set(lower(nick), { nick: clean(nick), status: name.slice(0, at) });
+        }
+        return;
+      }
+      case 366:
+        if (channel) channel.namesComplete = true;
+        return;
+      case 219: case 321: case 323: case 329: case 333: case 368: case 376: case 911: return;
+      case 900:
+        this.account = arg(2);
+        return this.info(arg(3), this.server);
+      case 903: return this.register();
+      case 904: case 905: case 906:
+        this.refused = 'Wrong nickname or password';
+        return;
+      case 432:
+        if (this.registered) break;
+        this.refused = 'This nickname is not allowed. Use letters, digits and -_[]{}|^, and begin with a letter';
+        return;
+      case 433:
+        if (this.registered) break;
+        this.nick = `${arg(1).slice(0, 25)}_`;
+        if (this.nick.length <= arg(1).length) {
+          this.refused = 'This nickname is in use';
+          return;
+        }
+        this.info(`${arg(1)} is in use, trying ${this.nick}`, this.server);
+        return this.send('NICK', this.nick);
+      case 464: this.refused = 'Wrong server password'; return;
+      case 465: this.refused ??= arg(1); return;
+    }
+    if (code >= 400 && code < 600) {
+      const named = params.slice(1).map((p) => this.find(p)).find(Boolean);
+      return this.error(rest, named);
+    }
+    const banner = code < 100 || (code >= 250 && code < 270) || code === 372 || code === 375;
+    this.info(rest, banner ? this.server : this.active);
+  }
+
+  // --- From the user
+
+  /** Handles a line typed in. Problems are shown in the active buffer. */
+  input(line) {
+    try {
+      if (!/^\/[^/ ]/.test(line)) return this.say(this.active, line.replace(/^\/\//, '/'));
+      const [name, args] = cutWord(line.slice(1));
+      this.command(name.toLowerCase(), args);
+    } catch (error) {
+      this.error(error.message);
+    }
+  }
+
+  say(buffer, text, action = false) {
+    if (buffer === this.server) throw new Error('This is not a conversation. /join a channel first');
+    if (!this.registered) throw new Error('Not connected');
+    if (!text.trim()) return;
+    // What others receive must fit 512 bytes, with our name and address.
+    const overhead = `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length + 63 + (action ? 9 : 0);
+    for (const piece of split(text, 512 - overhead)) {
+      const body = action ? `\x01ACTION ${piece}\x01` : piece;
+      this.transmit(`PRIVMSG ${buffer.name} :${body}`);
+      if (!this.caps.has('echo-message')) {
+        this.add(buffer, action ? 'action' : 'message', piece, this.nick);
+      }
+    }
+  }
+
+  command(name, args) {
+    if (!Object.hasOwn(COMMANDS, name)) throw new Error(`Unknown command /${name}. Try /help`);
+    const [first, rest] = cutWord(args);
+    const here = this.active.kind === 'channel' ? this.active.name : null;
+    const misuse = () => new Error(`Usage: /${name} ${COMMANDS[name][0]}`);
+    // For commands with an optional leading channel.
+    const scoped = () => {
+      if (isChannel(first)) return [first, rest];
+      if (here) return [here, args];
+      throw misuse();
+    };
+    const need = (value) => { if (!value) throw misuse(); };
+    const optional = (text) => (text ? [text] : []);
+
+    if (name === 'help') {
+      for (const [command, [usage, summary]] of Object.entries(COMMANDS)) {
+        this.info(`/${command} ${usage} - ${summary}`);
+      }
+      return this.info('Tab completes names, Up and Down recall what you typed');
+    }
+    if (name === 'part' && !isChannel(first) && this.active.kind === 'query') return this.close(this.active);
+    if (name === 'part') {
+      const [channel, reason] = scoped();
+      const buffer = this.find(channel);
+      // There is nothing to leave on the server after a kick.
+      if (buffer && !buffer.joined) {
+        this.wantChannel(channel, false);
+        return this.close(buffer);
+      }
+      return this.send('PART', channel, ...optional(reason));
+    }
+    if (name === 'quit') {
+      this.refused = 'You have left';
+      if (this.registered) this.send('QUIT', ...optional(args));
+      return;
+    }
+    if (!this.registered) throw new Error('Not connected');
+    switch (name) {
+      case 'away':
+        this.away = args || null;
+        return this.send('AWAY', ...optional(args));
+      case 'invite': {
+        const channel = cutWord(rest)[0] || here;
+        need(first && channel);
+        return this.send('INVITE', first, channel);
+      }
+      case 'join': {
+        need(first);
+        const channel = isChannel(first) ? first : `#${first}`;
+        const buffer = this.find(channel);
+        if (buffer?.joined) return this.show(buffer);
+        this.rejoining.delete(lower(channel));
+        return this.send('JOIN', channel, ...optional(cutWord(rest)[0]));
+      }
+      case 'kick': {
+        const [channel, who] = scoped();
+        const [nick, reason] = cutWord(who);
+        need(nick);
+        return this.send('KICK', channel, nick, ...optional(reason));
+      }
+      case 'kill': need(first); return this.send('KILL', first, ...optional(rest));
+      case 'kline': {
+        if (!first) return this.send('STATS', 'k');
+        const timed = /^\d+[mhd]?$/.test(first);
+        const [target, reason] = cutWord(timed ? rest : args);
+        need(target);
+        return this.send('KLINE', ...(timed ? [first] : []), target, ...optional(reason));
+      }
+      case 'list': return this.send('LIST');
+      case 'me': need(args); return this.say(this.active, args, true);
+      case 'mode': {
+        const words = args.split(/\s+/).filter(Boolean);
+        if (!words.length || /^[+-]/.test(first)) words.unshift(here ?? this.nick);
+        return this.send('MODE', ...words);
+      }
+      case 'msg':
+        need(first);
+        if (!isChannel(first)) {
+          build('PRIVMSG', first, '');
+          this.show(this.open(first));
+        }
+        if (rest) this.say(this.open(first), rest);
+        return;
+      case 'nick': need(first); return this.send('NICK', first);
+      case 'register': case 'passwd':
+        need(args);
+        if (!this.options.secure) throw new Error('Open this page over https first, or your password could be overheard');
+        if (name === 'register' && !this.offered.has('draft/account-registration')) {
+          throw new Error('This server does not offer accounts here');
+        }
+        if (name === 'passwd' && !this.account) throw new Error('Log in first, by entering your password when connecting');
+        this.newPassword = args;
+        return name === 'register' ? this.send('REGISTER', '*', '*', args) : this.send('PASSWD', args);
+      case 'topic': {
+        const [channel, text] = scoped();
+        return this.send('TOPIC', channel, ...optional(text));
+      }
+      case 'unkline': need(first); return this.send('UNKLINE', first);
+      case 'whois': need(first); return this.send('WHOIS', first);
+    }
+  }
+
+  /** Completes the word before `cursor`. Returns the candidates, in order. */
+  complete(text, cursor) {
+    const start = text.lastIndexOf(' ', cursor - 1) + 1;
+    const word = lower(text.slice(start, cursor));
+    if (!word) return { start, options: [] };
+    let names;
+    if (start === 0 && word.startsWith('/')) names = Object.keys(COMMANDS).map((c) => `/${c} `);
+    else if (isChannel(word)) names = this.buffers.filter((b) => b.kind === 'channel').map((b) => `${b.name} `);
+    else {
+      names = this.members(this.active).map((m) => m.nick).filter((n) => !same(n, this.nick));
+      if (this.active.kind === 'query') names.push(this.active.name);
+      names = names.map((n) => n + (start === 0 ? ': ' : ' '));
+    }
+    return { start, options: names.filter((n) => lower(n).startsWith(word)) };
+  }
+}
