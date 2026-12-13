@@ -87,8 +87,8 @@ member list, who leaves when the last device does.
 - You are away once all devices are.
 - A device that connects later gets the channels, and their recent messages if the server keeps any.
 
-Each device has its own unread markers, and private messages sent while a device is offline do not reach
-it. This works with any client that logs in, and needs no settings.
+Each device has its own unread markers. Private messages sent while a device is offline reach it only if they
+are [stored](#private-messages). This works with any client that logs in, and needs no settings.
 
 ### Message history
 
@@ -112,8 +112,7 @@ These settings are remembered when the channel empties or the server restarts, u
 channel is [registered](#registered-channels).
 
 Messages are kept for accounts that joined the channel and did not leave it with `/part`. Guests get no
-history, and "everyone" does not include them. At most 500 messages per channel are kept. Private messages
-are never stored. Deleting messages on the server does not remove them from the screens and logs of people
+history, and "everyone" does not include them. At most 500 messages per channel are kept. Deleting messages on the server does not remove them from the screens and logs of people
 who received them.
 
 Stored messages are encrypted: sender and text, but not channel names and times. The key is in
@@ -121,6 +120,25 @@ Stored messages are encrypted: sender and text, but not channel names and times.
 elsewhere. Whoever has both files can read the messages, and so can the running server. Without the key,
 the server refuses to start; restore it, or start once with `--history off`, which deletes all stored
 messages.
+
+#### Private messages
+
+The server does not store private messages unless both people have asked for it, each for their own account:
+
+| | |
+|---|---|
+| `/history on` | Store them for as long as the server's default |
+| `/history 3d`, `/history 12h seen` | Store them for 3 days; for 12 hours, or until both have received them |
+| `/history off` | Stop, and delete all of your conversations from the server at once |
+| `/history` | Show the current choice |
+
+If two people have chosen different times, the shorter one counts. You can then write to each other while
+one of you is offline, and your other devices get what they have missed. `off` also deletes conversations
+for the other person, though not from their screen. Other clients use `/quote HISTORY on`.
+
+They are encrypted like messages in channels, so whoever runs the server **can** read them: it holds the key.
+Who has a conversation with whom, and when, is not encrypted. At most 100 conversations per account are
+kept.
 
 ### Registered channels
 
@@ -317,7 +335,7 @@ is forbidden.
 
 ## Not included
 
-History for private messages, and server-to-server links.
+Server-to-server links, and end-to-end encryption.
 
 ## License
 

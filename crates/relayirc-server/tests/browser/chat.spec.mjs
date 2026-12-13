@@ -92,6 +92,36 @@ test('an account on two devices', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('alice quit');
 });
 
+test('private messages for someone who is offline', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  for (const [user, nick] of [[alice, 'alice'], [bob, 'bob']]) {
+    await user.join(nick);
+    await user.say('/register password');
+    await user.sees(`Account ${nick} created`);
+    await user.say('/history on');
+    await user.sees('stored for 1d');
+  }
+  await bob.page.close();
+  await alice.sees('bob quit');
+  await alice.say('/msg bob read this later');
+  await alice.conversation('bob').click();
+  await alice.sees('Offline. Your message is stored');
+
+  const again = await visitor();
+  await again.join('bob', { password: 'password' });
+  await expect(again.conversation('alice')).toContainText('1');
+  await again.conversation('alice').click();
+  await again.sees('read this later');
+  await again.say('got it');
+  await alice.sees('got it');
+
+  // Nothing is left to be found once one of them turns it off.
+  await alice.say('/history off');
+  await alice.sees('not stored');
+  await again.join('bob', { password: 'password' });
+  await expect(again.conversation('alice')).toHaveCount(0);
+});
+
 test('the page comes back after the server does', async ({ visitor, relay }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   await alice.join('alice');

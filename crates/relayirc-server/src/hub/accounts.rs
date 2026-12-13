@@ -263,6 +263,7 @@ impl Hub {
             self.restore_standing(id, &key);
             self.replay_missed(id, &key);
         }
+        self.replay_private(id, false);
         self.announce_login(id);
         self.grant_operator(id);
     }
@@ -302,7 +303,7 @@ impl Hub {
         self.send(id, reply);
     }
 
-    fn account_command_failed(
+    pub(super) fn account_command_failed(
         &mut self,
         id: ClientId,
         command: &str,

@@ -65,6 +65,7 @@ of `[]\~`.
 | `USER <user> <mode> <unused> <realname>` | Shown as `~user`, since it is not verified |
 | `AUTHENTICATE <mechanism or data>` | Before or after registration |
 | `REGISTER <account> <email> <password>` | The account is `*` or the current nickname; the email is ignored |
+| `HISTORY [<time>\|ON\|OFF] [SEEN]` | Whether to store private messages, see [below](#private-messages). Specific to RelayIRC |
 | `PASSWD <password>` | Changes the password of the account one is logged in to. Sent twice, see below. Specific to RelayIRC |
 | `PING <token>`, `PONG` | |
 | `QUIT [reason]` | |
@@ -166,6 +167,28 @@ To find out what has arrived, the server sends logged-in clients `PING :<number>
 most about once per second. Messages count as received once the client answers `PONG :<number>`. If the
 connection ends before that, they are sent again with the same `msgid`, so clients can drop duplicates.
 
+### Private messages
+
+`PRIVMSG` and `NOTICE` between two accounts are kept if both have turned that on with `HISTORY`, for the
+shorter of their times. `SEEN` deletes them once both have received them. The answer is a
+[standard reply](https://ircv3.net/specs/extensions/standard-replies):
+
+```text
+C: HISTORY 12h
+S: :irc.relayirc.local NOTE HISTORY ON alice 12h :Private messages are stored for 12h, ...
+C: HISTORY OFF
+S: :irc.relayirc.local NOTE HISTORY OFF alice :Your private messages are not stored on the server
+```
+
+Failures are `FAIL HISTORY` with `NOT_LOGGED_IN`, `INVALID_PARAMS` or `TEMPORARILY_UNAVAILABLE`.
+
+A message to an account that is offline is then stored and answered with `301`, rather than `401`. If the
+account is online under another nickname, the message goes there.
+
+After the message of the day, the server sends each conversation with missed messages as a `chathistory`
+batch named after the other person. It includes one's own messages, sent to that person. Both appear under
+their current nicknames, or the account's name if offline.
+
 ### Requesting messages
 
 Clients with `draft/chathistory` request messages themselves, following the
@@ -180,7 +203,10 @@ S: @draft/chathistory-end :irc.relayirc.local BATCH +history2 chathistory #lobby
 The subcommands are `LATEST`, `BEFORE`, `AFTER`, `AROUND`, `BETWEEN` and `TARGETS`, with `msgid=` or
 `timestamp=`. A reply has at most 100 messages, and `draft/chathistory-end` if there are no more.
 
-Only members who are logged in can request messages, and only those sent since their account joined the
+The target may also be a nickname or account, for a stored conversation with it, and `TARGETS` lists these.
+Messages that none of the account's devices has received are tagged `relayirc/missed`.
+
+Only members who are logged in can request messages of a channel, and only those sent since their account joined the
 channel. Everyone else gets `FAIL CHATHISTORY INVALID_TARGET`. Missed messages that are not requested still
 count as missed, so they are not deleted under `+D`, and are sent to the account's next client without the
 capability.
