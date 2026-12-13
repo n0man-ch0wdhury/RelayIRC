@@ -63,6 +63,18 @@ export class User {
     this.log = page.getByRole('log');
     this.problems = [];
     page.on('pageerror', (error) => this.problems.push(String(error)));
+    /** What happened since the user pressed the button, for `join`. */
+    this.events = [];
+    this.started = 0;
+    const note = (what) => this.events.push(`${Date.now() - this.started} ms: ${what}`);
+    page.on('console', (message) => note(`console: ${message.text()}`));
+    page.on('websocket', (socket) => {
+      note('connecting');
+      socket.once('framesent', () => note('first line sent'));
+      socket.once('framereceived', () => note('first line received'));
+      socket.on('socketerror', (error) => note(`connection failed: ${error}`));
+      socket.on('close', () => note('connection closed'));
+    });
   }
 
   async enter(nick, { password = '', channels = '#lobby' } = {}) {
@@ -70,12 +82,20 @@ export class User {
     await this.page.getByLabel('Nickname').fill(nick);
     if (password) await this.page.locator('#password').fill(password);
     await this.page.getByLabel('Channels').fill(channels);
+    this.events.length = 0;
+    this.started = Date.now();
     await this.page.getByRole('button', { name: 'Connect' }).click();
   }
 
   async join(nick, options) {
     await this.enter(nick, options);
-    await this.sees(`${nick} joined`);
+    try {
+      await this.sees(`${nick} joined`);
+    } catch (error) {
+      // This has happened on slow machines only, where nobody can look.
+      const page = await this.page.locator('body').innerText();
+      throw new Error(`${nick} could not join.\n${this.events.join('\n')}\nThe page: ${page}\n${error.message}`);
+    }
   }
 
   async say(text) {
