@@ -243,41 +243,72 @@ function drawLink() {
 }
 
 const log = $('log');
+const rows = $('rows');
 let drawnBuffer = null;
+let drawnRevision = 0;
 let drawnLine = 0;
 let drawnDay = '';
 const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 40;
 
 function drawLog() {
   const buffer = client.active;
-  const fresh = buffer !== drawnBuffer;
-  const follow = fresh || atEnd();
-  if (fresh) {
-    log.replaceChildren();
+  const switched = buffer !== drawnBuffer;
+  const follow = switched || atEnd();
+  const keep = follow ? null : topRow();
+  if (switched || buffer.revision !== drawnRevision) {
+    rows.replaceChildren();
     drawnBuffer = buffer;
+    drawnRevision = buffer.revision;
     drawnLine = 0;
     drawnDay = '';
   }
+  const hasHistory = client.hasHistory(buffer);
+  $('earlier').hidden = !hasHistory || buffer.complete;
+  $('earlier').textContent = buffer.loading ? 'Loading…' : 'Load earlier messages';
+  $('beginning').hidden = !hasHistory || !buffer.complete;
+
   // New lines are at the end, so there is no need to look through all.
   let first = buffer.lines.length;
-  while (first > 0 && buffer.lines[first - 1].id > drawnLine) first -= 1;
-  const rows = buffer.lines.slice(first).flatMap(row);
-  if (rows.length) {
-    drawnLine = buffer.lines.at(-1).id;
-    log.append(...rows);
-    if (follow) while (log.childElementCount > MAX_ROWS) log.firstChild.remove();
+  if (drawnLine) while (first > 0 && buffer.lines[first - 1].id > drawnLine) first -= 1;
+  else first = 0;
+  const fresh = buffer.lines.slice(first);
+  const arrived = drawnLine > 0 && fresh.length > 0;
+  rows.append(...fresh.flatMap(row));
+  // Earlier messages were added later, so the last line may not be the newest.
+  for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
+  if (follow) {
+    while (rows.childElementCount > MAX_ROWS) rows.firstChild.remove();
+    log.scrollTop = log.scrollHeight;
+    $('newer').hidden = true;
+    return;
   }
-  if (follow) log.scrollTop = log.scrollHeight;
-  else if (rows.length) $('newer').hidden = false;
-  if (follow) $('newer').hidden = true;
+  const kept = keep && rows.querySelector(`[data-id="${keep.id}"]`);
+  if (kept) log.scrollTop += kept.getBoundingClientRect().top - keep.top;
+  if (arrived) $('newer').hidden = false;
+}
+
+/** The first row in view, which is to stay where it is. */
+function topRow() {
+  const edge = log.getBoundingClientRect().top;
+  for (const node of rows.children) {
+    const { top, bottom } = node.getBoundingClientRect();
+    if (node.dataset.id && bottom > edge) return { id: node.dataset.id, top };
+  }
+  return null;
+}
+
+function loadOlder() {
+  if (!client) return;
+  client.loadOlder(client.active);
+  changed();
 }
 
 function row(line) {
-  const rows = [];
+  const nodes = [];
   const day = line.time.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
   if (day !== drawnDay) {
     drawnDay = day;
-    rows.push(element('div', 'day', day));
+    nodes.push(element('div', 'day', day));
   }
   const time = element('time', '', line.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
   time.dateTime = line.time.toISOString();
@@ -286,8 +317,10 @@ function row(line) {
     content.append(element('span', `from ${colour(line.from)}`, line.kind === 'action' ? `* ${line.from}` : line.from), ' ');
   }
   content.append(element('span', 'text', ...linked(line.text)));
-  rows.push(element('div', `row ${line.kind}${line.highlight ? ' highlight' : ''}`, time, content));
-  return rows;
+  const node = element('div', `row ${line.kind}${line.highlight ? ' highlight' : ''}`, time, content);
+  node.dataset.id = line.id;
+  nodes.push(node);
+  return nodes;
 }
 
 /** Text is only ever added as text, never as HTML. */
@@ -393,7 +426,9 @@ $('show-members').addEventListener('click', () => { toggle('buffers-open', false
 log.addEventListener('click', () => { toggle('buffers-open', false); toggle('members-open', false); });
 log.addEventListener('scroll', () => {
   if (atEnd() && !$('newer').hidden) { $('newer').hidden = true; changed(); }
+  if (log.scrollTop < 150) loadOlder();
 });
+$('earlier').addEventListener('click', loadOlder);
 $('newer').addEventListener('click', () => { log.scrollTop = log.scrollHeight; line.focus(); });
 $('retry').addEventListener('click', reconnect);
 $('leave').addEventListener('click', () => {

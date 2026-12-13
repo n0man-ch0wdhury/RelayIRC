@@ -102,9 +102,50 @@ test('messages', () => {
   const lines = take();
   assert.equal(lines[0], 'PRIVMSG #c :/slash');
   assert.ok(lines.length === 3 && lines.every((l) => l.length < 480));
-  feed('BATCH +h chathistory #c', '@batch=h;msgid=3;time=2026-01-01T00:00:00.000Z :op!u@h PRIVMSG #c :old', 'BATCH -h');
-  assert.deepEqual(channel.lines.slice(-3).map((l) => l.text),
-    ['Messages you missed:', 'old', 'End of missed messages']);
+});
+
+test('earlier messages', () => {
+  const { client, feed, take } = start({ password: 'password' });
+  const connect = () => {
+    client.opened();
+    feed('CAP * LS :sasl batch draft/chathistory', 'CAP * ACK :sasl batch draft/chathistory',
+      ':s 900 * * me :in', ':s 903 * :ok', ':s 001 me :Welcome');
+    take();
+    feed(':me!u@h JOIN #c');
+    return take();
+  };
+  const reply = (end, ...ids) => feed(`${end ? '@draft/chathistory-end ' : ''}BATCH +h chathistory #C`,
+    ...ids.map((n) => `@batch=h;msgid=${n} :op!u@h PRIVMSG #c :m${n}`), 'BATCH -h');
+  assert.deepEqual(connect(), ['CHATHISTORY LATEST #c * 50']);
+  const channel = client.active;
+  const texts = () => channel.lines.map((l) => l.text).join(' ');
+  feed('@msgid=9 :op!u@h PRIVMSG #c :m9');
+  reply(false, 7, 8, 9);
+  assert.equal(texts(), 'm7 m8 me joined m9');
+  assert.equal(channel.unread, 1, 'only the new one');
+  client.loadOlder(channel);
+  client.loadOlder(channel);
+  assert.deepEqual(take(), ['CHATHISTORY BEFORE #c msgid=7 100'], 'one at a time');
+  reply(true, 5, 6);
+  assert.equal(texts(), 'm5 m6 m7 m8 me joined m9');
+  client.loadOlder(channel);
+  assert.deepEqual(take(), [], 'there are no more');
+
+  // Coming back fills exactly the gap, however many pages it takes.
+  client.closed();
+  assert.deepEqual(connect(), ['CHATHISTORY AFTER #c msgid=9 100']);
+  feed('@msgid=13 :op!u@h PRIVMSG #c :m13');
+  reply(false, 10, 11);
+  assert.deepEqual(take(), ['CHATHISTORY AFTER #c msgid=11 100']);
+  reply(true, 12, 13);
+  assert.ok(texts().endsWith('m9 Disconnected m10 m11 m12 me joined m13'), texts());
+  assert.equal(channel.unread, 5);
+
+  // Guests have none.
+  const guest = joined();
+  guest.client.caps.add('draft/chathistory');
+  guest.client.loadOlder(guest.client.active);
+  assert.deepEqual(guest.take(), []);
 });
 
 test('commands', () => {

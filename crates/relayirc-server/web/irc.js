@@ -4,10 +4,12 @@
 
 const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
-  'away-notify', 'extended-join',
+  'away-notify', 'extended-join', 'draft/chathistory',
 ];
 const MAX_LINES = 2000;
-const MAX_IDS = 5000;
+/** Earlier messages to load on joining, and at a time after that. */
+const FIRST_PAGE = 50;
+const PAGE = 100;
 const ACTION = '\x01ACTION ';
 
 export const COMMANDS = {
@@ -173,6 +175,16 @@ class Buffer {
     this.unread = 0;
     this.highlight = false;
     this.awayShown = '';
+    /** IDs of the messages in `lines`, to recognize duplicates. */
+    this.ids = new Set();
+    /** Goes up when lines are added anywhere but at the end. */
+    this.revision = 0;
+    /** What has been asked for: 'latest', 'missed', 'older' or nothing. */
+    this.loading = null;
+    /** There are no older messages to ask for. */
+    this.complete = false;
+    /** The line about joining. What is fetched on joining goes before it. */
+    this.joinLine = null;
   }
 }
 
@@ -198,7 +210,6 @@ export class Client {
     this.refused = null;
     this.everRegistered = false;
     this.lineId = 0;
-    this.ids = new Set();
     this.newPassword = null;
     this.rejoining = new Set();
     this.reset();
@@ -212,7 +223,8 @@ export class Client {
     this.absent = new Set();
     this.askedWho = new Set();
     this.inWhois = false;
-    this.replaying = null;
+    /** Batches of earlier messages being received, by name. */
+    this.batches = new Map();
     this.status = [['o', '@'], ['v', '+']];
     this.alwaysParam = 'bk';
     this.setParam = 'l';
@@ -236,6 +248,7 @@ export class Client {
         this.event(buffer, 'Disconnected');
       }
       buffer.joined = false;
+      buffer.loading = null;
       buffer.members.clear();
     }
   }
@@ -286,19 +299,92 @@ export class Client {
   }
 
   /** `kind`: message, action, notice, event, info or error. */
-  add(buffer, kind, text, from = '', time = new Date(), highlight = false) {
-    const own = same(from, this.nick);
-    buffer.lines.push({
-      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, own,
-    });
-    if (buffer.lines.length > MAX_LINES) buffer.lines.shift();
-    if (['message', 'action', 'notice'].includes(kind) && !own) {
-      buffer.unread += 1;
-      buffer.highlight ||= highlight;
+  add(buffer, kind, text, details = {}) {
+    const line = this.line(kind, text, details);
+    buffer.lines.push(line);
+    if (line.msgid) buffer.ids.add(line.msgid);
+    if (buffer.lines.length > MAX_LINES) {
+      // It can be loaded again.
+      buffer.ids.delete(buffer.lines.shift().msgid);
+      buffer.complete = false;
+    }
+    this.count(buffer, line);
+    return line;
+  }
+
+  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '' } = {}) {
+    return {
+      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid,
+      own: same(from, this.nick),
+    };
+  }
+
+  count(buffer, { kind, own, highlight }) {
+    if (!['message', 'action', 'notice'].includes(kind) || own) return;
+    buffer.unread += 1;
+    buffer.highlight ||= highlight;
+  }
+
+  // --- Earlier messages
+
+  /** Whether the server keeps messages of this channel for us. */
+  hasHistory(buffer) {
+    return buffer.joined && this.account !== null && this.caps.has('draft/chathistory');
+  }
+
+  loadOlder(buffer) {
+    if (!this.hasHistory(buffer) || buffer.loading || buffer.complete) return;
+    const oldest = buffer.lines.find((line) => line.msgid);
+    if (oldest) this.load(buffer, 'older', 'BEFORE', `msgid=${oldest.msgid}`, PAGE);
+    else this.load(buffer, 'older', 'LATEST', '*', PAGE);
+  }
+
+  /** After joining: what was missed since the last message we have, if any. */
+  loadRecent(buffer) {
+    if (!this.hasHistory(buffer)) return;
+    const newest = buffer.lines.findLast((line) => line.msgid);
+    if (newest) this.load(buffer, 'missed', 'AFTER', `msgid=${newest.msgid}`, PAGE);
+    else this.load(buffer, 'latest', 'LATEST', '*', FIRST_PAGE);
+  }
+
+  load(buffer, what, subcommand, from, limit) {
+    buffer.loading = what;
+    this.send('CHATHISTORY', subcommand, buffer.name, from, String(limit));
+  }
+
+  batch([name, type, target], tags) {
+    if (name.startsWith('+') && type === 'chathistory') {
+      const end = tags.has('draft/chathistory-end');
+      this.batches.set(name.slice(1), { buffer: this.find(target), messages: [], end });
+      return;
+    }
+    const { buffer, messages, end } = this.batches.get(name.slice(1)) ?? {};
+    this.batches.delete(name.slice(1));
+    if (name.startsWith('-') && buffer) this.insert(buffer, messages, end);
+  }
+
+  insert(buffer, messages, end) {
+    const what = buffer.loading;
+    buffer.loading = null;
+    const lines = messages
+      .filter(({ tags }) => !buffer.ids.has(tags.get('msgid')))
+      .map((message) => this.messageLine(buffer, message));
+    for (const line of lines) {
+      buffer.ids.add(line.msgid);
+      if (what === 'missed') this.count(buffer, line);
+    }
+    // If the line about joining is gone, so is everything before it.
+    const at = what === 'older' ? 0 : Math.max(0, buffer.lines.indexOf(buffer.joinLine));
+    buffer.lines.splice(at, 0, ...lines);
+    if (lines.length) buffer.revision += 1;
+    const done = end || !messages.length;
+    if (what !== 'missed') buffer.complete = done;
+    else if (!done) {
+      this.load(buffer, 'missed', 'AFTER', `msgid=${messages.at(-1).tags.get('msgid')}`, PAGE);
     }
   }
 
-  event(buffer, text) { this.add(buffer, 'event', text); }
+  event(buffer, text) { return this.add(buffer, 'event', text); }
   info(text, buffer = this.active) { this.add(buffer, 'info', text); }
   error(text, buffer = this.active) { this.add(buffer, 'error', text); }
 
@@ -333,12 +419,7 @@ export class Client {
       case 'CAP': return this.capability(params);
       case 'AUTHENTICATE': return this.authenticate();
       case 'PRIVMSG': case 'NOTICE': return this.text(message);
-      case 'BATCH':
-        if (arg(0).startsWith('-') && this.replaying) {
-          this.event(this.replaying, 'End of missed messages');
-          this.replaying = null;
-        }
-        return;
+      case 'BATCH': return this.batch(params, message.tags);
       case 'JOIN': {
         const buffer = isMe ? this.open(arg(0)) : channel;
         if (!buffer) return;
@@ -357,7 +438,12 @@ export class Client {
         buffer.members.set(key, { nick: clean(from), status: '' });
         const named = arg(1) && arg(1) !== '*' && !same(arg(1), from);
         const account = named ? `logged in as ${arg(1)}` : '';
-        return this.event(buffer, `${from} joined${inBrackets(account)}`);
+        const line = this.event(buffer, `${from} joined${inBrackets(account)}`);
+        if (isMe) {
+          buffer.joinLine = line;
+          this.loadRecent(buffer);
+        }
+        return;
       }
       case 'PART':
         if (!channel) return;
@@ -409,6 +495,11 @@ export class Client {
         return this.info(command === 'PASSWD' ? 'Password changed'
           : `Account ${arg(1)} created. Enter its password when you connect next time`);
       case 'FAIL':
+        if (arg(0) === 'CHATHISTORY') {
+          const buffer = this.find(arg(3));
+          if (buffer) Object.assign(buffer, { loading: null, complete: true });
+          return;
+        }
         this.newPassword = null;
         return this.error(params.at(-1) ?? '');
       case 'ERROR':
@@ -460,14 +551,13 @@ export class Client {
     }
   }
 
-  text({ tags, from, isUser, command, params: [target, text] }) {
+  text(message) {
+    const { tags, from, isUser, command, params: [target, text] } = message;
     if (text === undefined) return;
-    const id = tags.get('msgid');
-    if (id) {
-      // After a lost connection the server repeats what may not have arrived.
-      if (this.ids.has(id)) return;
-      this.ids.add(id);
-      if (this.ids.size > MAX_IDS) this.ids.delete(this.ids.values().next().value);
+    const batch = this.batches.get(tags.get('batch'));
+    if (batch) {
+      batch.messages.push(message);
+      return;
     }
     const notice = command === 'NOTICE';
     const own = same(from, this.nick);
@@ -478,17 +568,24 @@ export class Client {
     else if (notice) buffer = this.find(from) ?? this.active;
     else buffer = this.open(from);
 
-    if (tags.has('batch') && !this.replaying) {
-      this.replaying = buffer;
-      this.event(buffer, 'Messages you missed:');
-    }
+    if (buffer.ids.has(tags.get('msgid'))) return;
+    const line = this.messageLine(buffer, message);
+    this.add(buffer, line.kind, line.text, line);
+  }
+
+  messageLine(buffer, { tags, from, command, params: [, text] }) {
+    const notice = command === 'NOTICE';
     const action = text.startsWith(ACTION);
     const shown = action ? trimEnd(text.slice(ACTION.length), '\x01') : text;
     const stamp = new Date(tags.get('time') ?? Number.NaN);
     const kind = notice ? 'notice' : 'message';
-    const highlight = !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick));
-    this.add(buffer, action ? 'action' : kind, shown, from || 'server',
-      Number.isNaN(stamp.getTime()) ? new Date() : stamp, highlight);
+    const own = same(from, this.nick);
+    return this.line(action ? 'action' : kind, shown, {
+      from: from || 'server',
+      time: Number.isNaN(stamp.getTime()) ? new Date() : stamp,
+      highlight: !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick)),
+      msgid: tags.get('msgid') ?? '',
+    });
   }
 
   renamed(from, to, isMe) {
@@ -673,7 +770,7 @@ export class Client {
       const body = action ? `${ACTION}${piece}\x01` : piece;
       this.transmit(`PRIVMSG ${buffer.name} :${body}`);
       if (!this.caps.has('echo-message')) {
-        this.add(buffer, action ? 'action' : 'message', piece, this.nick);
+        this.add(buffer, action ? 'action' : 'message', piece, { from: this.nick });
       }
     }
   }
