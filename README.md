@@ -36,6 +36,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--ws-origin` | none | Site whose pages may connect by WebSocket; may be repeated |
 | `--web-client` | off | Serve a web page to chat from, on the WebSocket addresses |
 | `--ws-proxy` | none | Proxy that reports the actual client's address; may be repeated |
+| `--metrics-bind` | none | Address to serve [metrics](docs/DEPLOYMENT.md#monitoring) on for Prometheus |
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |

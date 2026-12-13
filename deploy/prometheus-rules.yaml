@@ -1,0 +1,36 @@
+# Alerts for RelayIRC. Name this file under rule_files in prometheus.yml. The
+# job name must be relayirc, as in docs/DEPLOYMENT.md.
+groups:
+  - name: relayirc
+    rules:
+      - alert: RelayIRCDown
+        expr: up{job="relayirc"} == 0
+        for: 2m
+        annotations:
+          summary: "{{ $labels.instance }} does not answer"
+
+      - alert: RelayIRCNearlyFull
+        expr: sum by (job, instance) (relayirc_clients) / relayirc_max_clients > 0.9
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value | humanizePercentage }} of its connections in use"
+          description: Raise --max-clients, or look for a flood of connections.
+
+      - alert: RelayIRCNotSaving
+        expr: increase(relayirc_lost_writes_total[10m]) > 0
+        annotations:
+          summary: "{{ $labels.instance }} cannot save everything to its database"
+          description: The disk may be full or slow. What was lost is gone after a restart.
+
+      # One task handles all events, so this is the limit of the server.
+      - alert: RelayIRCOverloaded
+        expr: relayirc_queued_events > 500
+        for: 2m
+        annotations:
+          summary: "{{ $labels.instance }} cannot keep up"
+
+      - alert: RelayIRCPasswordGuessing
+        expr: rate(relayirc_logins_total{result="failure"}[10m]) * 60 > 10
+        for: 10m
+        annotations:
+          summary: "{{ $labels.instance }} sees {{ $value | humanize }} failed logins a minute"

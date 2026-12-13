@@ -83,6 +83,39 @@ To offer the web client as well, add `RELAYIRC_WEB_CLIENT=true`, and use `locati
 hit everyone. The server then logs a warning and offers no accounts to them. Name only proxies that you
 control, because the server believes whatever addresses they report.
 
+## Monitoring
+
+With `--metrics-bind 127.0.0.1:9667`, the server answers `http://127.0.0.1:9667/metrics` in the format of
+[Prometheus](https://prometheus.io):
+
+```yaml
+rule_files: [prometheus-rules.yaml]
+scrape_configs:
+  - job_name: relayirc
+    static_configs:
+      - targets: ["127.0.0.1:9667"]
+```
+
+[`deploy/prometheus-rules.yaml`](../deploy/prometheus-rules.yaml) has alerts for a server that is down,
+nearly full, overloaded, unable to save, or under password guessing.
+
+| Metric | |
+|---|---|
+| `relayirc_clients{state}`, `relayirc_max_clients` | Connected now, `registered` or still `registering`, and the limit |
+| `relayirc_channels`, `relayirc_history_messages` | Channels, and messages kept |
+| `relayirc_queued_events` | Waiting to be handled. Normally near 0; at 1024, clients are made to wait |
+| `relayirc_connections_total{transport}` | `tcp`, `tls`, `ws` or `wss` |
+| `relayirc_disconnections_total{reason}` | Such as `quit`, `ping_timeout` or `sendq_exceeded`, for clients too slow to keep up |
+| `relayirc_refused_connections_total`, `relayirc_failed_handshakes_total` | Server full; TLS or WebSocket failed |
+| `relayirc_messages_total`, `relayirc_deliveries_total` | Messages sent, and lines passed on to clients |
+| `relayirc_commands_total`, `relayirc_throttled_total` | Lines received, and those delayed by `--rate` |
+| `relayirc_logins_total{result}`, `relayirc_accounts_created_total` | Accounts |
+| `relayirc_lost_writes_total` | Changes not saved to the database. Should stay 0 |
+
+Counters start again at 0 with the server. Nothing identifies users or channels, but there is no password
+either, so keep the port private. In Docker, use `0.0.0.0:9667` and do not publish the port; Prometheus can
+reach it over a shared network.
+
 ## Certificates
 
 With [certbot](https://certbot.eff.org), copy each new certificate to where the server can read it and

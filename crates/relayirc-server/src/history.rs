@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::database;
+use crate::metrics::LOST_WRITES;
 use crate::vault::Vault;
 
 pub const MIN_RETENTION: Duration = Duration::from_secs(60);
@@ -289,8 +290,18 @@ impl History {
     fn save(&self, save: Save) {
         // Memory stays right either way; only a restart would notice.
         if self.saves.try_send(save).is_err() {
+            LOST_WRITES.add(1);
             warn!("the disk is too slow; some history will not survive a restart");
         }
+    }
+
+    /// The number of messages kept, for all channels.
+    pub fn len(&self) -> usize {
+        self.rooms.values().map(|room| room.entries.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// What was chosen for a channel, if anything was.

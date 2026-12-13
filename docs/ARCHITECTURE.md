@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -95,6 +95,12 @@ Messages come from strangers, so they are only ever inserted as text. As a secon
 The server's own page may connect without `--ws-origin`, if `Origin` and `Host` agree. This is limited to
 TLS, `localhost` and bare addresses: over plain HTTP, anyone could point a domain of theirs at the server,
 and its pages would pass.
+
+## Metrics
+
+Counters are atomics that any task may raise; the hub updates the gauges after each event. A request only
+reads them, so it neither waits for the hub nor delays it, and works when the hub is overloaded or the
+server full. Labels come from fixed lists, never from users, so their number is bounded.
 
 ## Watchdog and rate limit
 

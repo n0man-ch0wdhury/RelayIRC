@@ -178,6 +178,7 @@ impl Hub {
         client.account_busy = false;
         match outcome {
             Outcome::LoggedIn(name) => {
+                self.metrics.logins.add(1);
                 let network = client.peer.network.clone();
                 if let Some(attempts) = self.attempts.get_mut(&network) {
                     attempts.count = attempts.count.saturating_sub(1);
@@ -188,6 +189,7 @@ impl Hub {
             Outcome::WrongPassword => self.login_failed(id, "Wrong account name or password"),
             Outcome::LoginFailed => self.login_failed(id, "Login is temporarily unavailable"),
             Outcome::Registered(name) => {
+                self.metrics.accounts_created.add(1);
                 self.account_command_done(id, "REGISTER", &name, "Account created");
                 self.log_in(id, name);
             }
@@ -232,6 +234,7 @@ impl Hub {
     }
 
     fn login_failed(&mut self, id: ClientId, text: &str) {
+        self.metrics.failed_logins.add(1);
         self.error(id, ERR_SASLFAIL, &[], text);
         let Some(client) = self.clients.get_mut(&id) else {
             return;

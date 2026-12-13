@@ -94,6 +94,11 @@ struct Args {
     )]
     ws_proxy: Vec<Network>,
 
+    /// Address to serve metrics on for Prometheus, at /metrics. Anyone who can
+    /// connect to it can read them
+    #[arg(long, value_name = "ADDRESS", env = "RELAYIRC_METRICS_BIND")]
+    metrics_bind: Option<SocketAddr>,
+
     /// Server name shown to clients
     #[arg(
         long,
@@ -340,6 +345,12 @@ async fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("cannot listen on {bind}"))?;
         }
+    }
+    if let Some(bind) = args.metrics_bind {
+        server
+            .listen_metrics(bind)
+            .await
+            .with_context(|| format!("cannot listen on {bind}"))?;
     }
     if let Some(bind) = args.ws_bind {
         server

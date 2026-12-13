@@ -78,6 +78,7 @@ impl Hub {
                 recipients.retain(|r| self.clients.get(r).is_some_and(|c| c.caps.message_tags));
             }
 
+            self.metrics.messages.add(1);
             let id_of_message = self.next_message_id();
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
             if let Some(text) = text.filter(|_| command != "TAGMSG") {

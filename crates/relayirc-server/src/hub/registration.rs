@@ -225,6 +225,7 @@ impl Hub {
             return;
         };
         client.registered = true;
+        self.registered += 1;
         client.signed_on = Utc::now().timestamp();
         client.last_spoke = Instant::now();
         let hostmask = client.prefix().to_string();

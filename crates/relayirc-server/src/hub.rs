@@ -36,6 +36,7 @@ use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
 use crate::history::{History, MessageId};
+use crate::metrics::Metrics;
 use crate::registry::Registry;
 use crate::session::{Close, Peer};
 use history::{MAX_PAGE, RECEIPT_INTERVAL};
@@ -382,10 +383,13 @@ pub struct Hub {
     attempts: HashMap<String, accounts::Attempts>,
     /// Clients whose SendQ overflowed during the current event.
     overflowed: Vec<ClientId>,
+    /// How many of the clients are registered.
+    registered: usize,
+    metrics: Arc<Metrics>,
 }
 
 impl Hub {
-    pub fn new(config: Arc<Config>, accounts: Option<Accounts>) -> Self {
+    pub fn new(config: Arc<Config>, accounts: Option<Accounts>, metrics: Arc<Metrics>) -> Self {
         Self {
             config,
             started: Utc::now(),
@@ -398,6 +402,8 @@ impl Hub {
             last_message: 0,
             attempts: HashMap::new(),
             overflowed: Vec::new(),
+            registered: 0,
+            metrics,
         }
     }
 
@@ -426,6 +432,11 @@ impl Hub {
                 },
             }
             self.remove_overflowed();
+            self.metrics.queued_events.set(events.len());
+            self.metrics.registered.set(self.registered);
+            let registering = self.clients.len() - self.registered;
+            self.metrics.registering.set(registering);
+            self.metrics.channels.set(self.channels.len());
         }
     }
 
@@ -456,6 +467,7 @@ impl Hub {
             return;
         };
         let registered = client.registered;
+        self.metrics.commands.add(1);
         let command = message.command.to_ascii_uppercase();
         let args = &message.params;
         match command.as_str() {
@@ -514,6 +526,7 @@ impl Hub {
         if client.overflowed {
             return;
         }
+        self.metrics.deliveries.add(1);
         // `Closed` needs no action: the session is already ending and will say so.
         if let Err(TrySendError::Full(_)) = client.out.try_send(line) {
             client.overflowed = true;
@@ -723,6 +736,7 @@ impl Hub {
             return;
         };
         debug!(id, nick = client.nick(), reason, "client removed");
+        self.metrics.disconnected(reason);
         if let Some(nick) = &client.nick {
             self.nicks.remove(&irc_lower(nick));
         }
@@ -735,6 +749,7 @@ impl Hub {
             self.leave_channel(id, key);
         }
         if client.registered {
+            self.registered -= 1;
             let quit = Message::new("QUIT").from(client.prefix()).trailing(reason);
             self.broadcast(peers, &quit);
         }
