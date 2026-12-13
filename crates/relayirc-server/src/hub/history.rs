@@ -232,7 +232,7 @@ impl Hub {
     }
 
     /// How a client sees a channel or conversation.
-    fn view(&self, id: ClientId, key: &str) -> Option<View> {
+    pub(super) fn view(&self, id: ClientId, key: &str) -> Option<View> {
         if let Some(channel) = self.channels.get(key) {
             return Some(View {
                 name: channel.name.clone(),
@@ -308,7 +308,7 @@ impl Hub {
 }
 
 /// A channel, or a conversation as one of the two people sees it.
-struct View {
+pub(super) struct View {
     /// The channel, or the other person.
     name: String,
     /// In conversations, one's own account and nickname.
@@ -354,7 +354,7 @@ fn batch(
     encode(&messages)
 }
 
-fn encode(messages: &[Message]) -> String {
+pub(super) fn encode(messages: &[Message]) -> String {
     let mut lines = String::new();
     for message in messages {
         match message.encode() {
@@ -578,7 +578,7 @@ impl Hub {
     }
 }
 
-fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> Message {
+pub(super) fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> Message {
     let time = DateTime::from_timestamp_micros(entry.id).unwrap_or_default();
     let source = PrefixRef::parse(&entry.source);
     // Conversations go by the names that people have now, so that a client puts

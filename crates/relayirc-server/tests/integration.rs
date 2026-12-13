@@ -2359,6 +2359,96 @@ async fn edited_messages_in_the_history() {
 }
 
 #[tokio::test]
+async fn searching_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::keeper(&server, "alice").await;
+    let mut bob = Client::keeper(&server, "bob").await;
+    let mut eve = Client::keeper(&server, "eve").await;
+    assert_eq!(alice.ask("SEARCH text=x").await.command, "421");
+    for client in [&mut alice, &mut bob, &mut eve] {
+        let caps = "CAP REQ :batch message-tags server-time soju.im/search relayirc/edit";
+        client.ask(caps).await;
+    }
+    bob.send("JOIN #c").await;
+    bob.until("366").await;
+    bob.send("PRIVMSG #c :lunch before alice came").await;
+    bob.pending().await;
+    alice
+        .send("JOIN #c\r\nJOIN #secret\r\nMODE #secret +s")
+        .await;
+    for line in [
+        "PRIVMSG #c :When is Lunch, at ten?",
+        "PRIVMSG #c :\u{1}ACTION eats ÄPFEL for lunch\u{1}",
+        "NOTICE #c :no match",
+        "PRIVMSG #secret :secret lunch",
+        "PRIVMSG bob :private lunch",
+    ] {
+        alice.send(line).await;
+        alice.pending().await;
+    }
+    bob.send("PRIVMSG #c :lunch at noon").await;
+    bob.pending().await;
+    let seen = alice.pending().await;
+    let id = id_of(&seen);
+    let edit = format!("@+reply={id};+draft/react=lunch TAGMSG #c");
+    bob.send(&edit).await;
+    bob.send(&format!("@+draft/edit={id} PRIVMSG #c :lunch at one"))
+        .await;
+    bob.pending().await;
+    alice.pending().await;
+
+    let pause = || tokio::time::sleep(Duration::from_millis(1010));
+    let cases = [
+        (
+            "text=LUNCH",
+            vec!["When", "\u{1}ACTION", "secret", "private", "lunch at one"],
+        ),
+        ("text=lunch\\sat;from=bob;in=#C", vec!["lunch at one"]),
+        ("text=äpfel", vec!["\u{1}ACTION"]),
+        ("text=action", vec![]),
+        ("text=lunch;limit=2", vec!["private", "lunch at one"]),
+        (
+            "text=lunch;limit=1;after=2020-01-01T00:00:00.000Z",
+            vec!["When"],
+        ),
+        ("before=2020-01-01T00:00:00.000Z", vec![]),
+        ("from=BOB", vec!["lunch at one"]),
+        ("in=bob", vec!["private"]),
+    ];
+    for (query, expected) in cases {
+        pause().await;
+        alice.send(&format!("SEARCH {query}")).await;
+        let seen = alice.pending().await;
+        assert_eq!(seen[0].params[1], "soju.im/search", "{query}");
+        let found = texts(&seen[1..seen.len() - 1]);
+        assert_eq!(found.len(), expected.len(), "{query}: {found:?}");
+        for (text, start) in found.iter().zip(expected) {
+            assert!(text.starts_with(start), "{query}: {text}");
+        }
+    }
+    assert_eq!(alice.ask("SEARCH text=x").await.params[1], "INTERNAL_ERROR");
+
+    // Nothing of what others can read, nor that it is there.
+    eve.send("SEARCH text=lunch").await;
+    assert_eq!(eve.pending().await.len(), 2);
+    for bad in ["in=#secret", "in=#none", "limit=0", "after=x", "color=red"] {
+        pause().await;
+        let fail = eve.ask(&format!("SEARCH {bad}")).await;
+        assert_eq!(fail.params[..2], ["SEARCH", "INVALID_PARAMS"], "{bad}");
+    }
+    pause().await;
+    // Under a new name, with the old one, and without escapes.
+    bob.send("NICK robert").await;
+    bob.pending().await;
+    alice.pending().await;
+    alice.send("SEARCH :from=robert;text=lunch at").await;
+    let seen = alice.pending().await;
+    assert_eq!(texts(&seen), ["lunch at one"]);
+    assert!(tag(&seen[1], "msgid").is_some() && tag(&seen[1], "time").is_some());
+}
+
+#[tokio::test]
 async fn clients_can_ask_for_private_conversations() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;
