@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
         user,
         password: args.password.filter(|p| !p.is_empty()),
         login,
+        private,
         channels,
     };
     let app = App::new(&target.address.host, &identity);

@@ -21,7 +21,7 @@ const WANTED_CAPS: [&str; 4] = [
     "multi-prefix",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 15] = [
+const COMMANDS: [(&str, &str, &str); 16] = [
     ("/help", "", "show this list"),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
@@ -39,6 +39,11 @@ const COMMANDS: [(&str, &str, &str); 15] = [
     ),
     ("/quit", "[reason]", "disconnect and exit"),
     ("/reconnect", "", "connect again now"),
+    (
+        "/register",
+        "<password>",
+        "create an account for your nickname",
+    ),
     ("/topic", "[#channel] [text]", "show or change the topic"),
     ("/whois", "<nick>", "look someone up"),
 ];
@@ -211,6 +216,17 @@ impl Input {
         self.cursor = start;
     }
 
+    /// The text to display and the cursor's place in it, with any password hidden.
+    pub fn displayed(&self) -> (String, usize) {
+        let visible = secret_start(&self.text).unwrap_or(self.text.len());
+        let mask = |s: &str| -> String {
+            s.char_indices()
+                .map(|(i, c)| if i < visible { c } else { '*' })
+                .collect()
+        };
+        (mask(&self.text), mask(&self.text[..self.cursor]).len())
+    }
+
     /// Start of the word before the cursor, skipping spaces next to it.
     fn word_start(&self) -> usize {
         let before = self.text[..self.cursor].trim_end();
@@ -247,6 +263,8 @@ pub struct Identity {
     pub user: String,
     pub password: Option<String>,
     pub login: Option<Login>,
+    /// Whether passwords can be sent without being overheard.
+    pub private: bool,
     pub channels: Vec<String>,
 }
 
@@ -264,6 +282,9 @@ pub struct App {
     user: String,
     password: Option<String>,
     login: Option<Login>,
+    private: bool,
+    /// The password of an account being created.
+    registering: Option<String>,
     /// The account this session is logged in to.
     account: Option<String>,
     /// The nickname asked for at startup.
@@ -301,6 +322,8 @@ impl App {
             user: identity.user.clone(),
             password: identity.password.clone(),
             login: identity.login.clone(),
+            private: identity.private,
+            registering: None,
             account: None,
             first_nick: identity.nick.clone(),
             reclaim: None,
@@ -597,6 +620,21 @@ impl App {
             "INVITE" => {
                 let text = format!("{from} invited you to {0}. /join {0} to accept", arg(1));
                 self.info(self.active, text);
+            }
+            "REGISTER" if arg(0) == "SUCCESS" => {
+                let account = arg(1);
+                let text =
+                    format!("Account {account} created. Next time, start with --account {account}");
+                self.info(self.active, text);
+                // From now on, log in when reconnecting.
+                self.login = self.registering.take().map(|password| Login {
+                    account: account.into(),
+                    password,
+                });
+            }
+            "FAIL" => {
+                self.registering = None;
+                self.error(message.params.last().map_or("", String::as_str));
             }
             "ERROR" => {
                 // Another of our own clients has taken over. Coming back would
@@ -1049,7 +1087,7 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        if self.history.back() != Some(&text) {
+        if secret_start(&text).is_none() && self.history.back() != Some(&text) {
             self.history.push_back(text.clone());
             if self.history.len() > MAX_HISTORY {
                 self.history.pop_front();
@@ -1194,6 +1232,21 @@ impl App {
                 Some((channel, _)) => Message::new("NAMES").param(channel),
                 None => return self.usage("/names"),
             },
+            "/register" if !args.is_empty() => {
+                let offered = |cap| self.offered_caps.iter().any(|o| o == cap);
+                if !self.private {
+                    let text = "Connect with --tls first, or your password could be overheard";
+                    return self.error(text);
+                }
+                if !offered("draft/account-registration") {
+                    return self.error("This server does not offer accounts");
+                }
+                self.registering = Some(args.into());
+                Message::new("REGISTER")
+                    .param("*")
+                    .param("*")
+                    .trailing(args)
+            }
             "/whois" if !first.is_empty() => Message::new("WHOIS").param(first),
             "/list" => Message::new("LIST"),
             known if COMMANDS.iter().any(|c| c.0 == known) => return self.usage(known),
@@ -1271,6 +1324,14 @@ impl App {
         unread.sort_by_key(|(_, b)| Reverse(b.highlight));
         unread
     }
+}
+
+/// Where the password starts in a command that contains one.
+fn secret_start(text: &str) -> Option<usize> {
+    const COMMAND: &str = "/register ";
+    text.get(..COMMAND.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(COMMAND))
+        .then_some(COMMAND.len())
 }
 
 fn split_word(s: &str) -> (&str, &str) {
@@ -1391,6 +1452,7 @@ mod tests {
             user: "me".into(),
             password: None,
             login: None,
+            private: true,
             channels: vec!["#c".into()],
         };
         let mut app = App::new("irc.test", &identity);
@@ -1449,6 +1511,7 @@ mod tests {
             user: "u".into(),
             password: Some("pw".into()),
             login: None,
+            private: true,
             channels: vec!["#c".into()],
         };
         let mut app = App::new("irc.test", &identity);
@@ -1575,6 +1638,7 @@ mod tests {
                 account: "me".into(),
                 password: password.into(),
             }),
+            private: true,
             channels: vec![],
         };
         let mut app = App::new("irc.test", &identity);
@@ -1636,6 +1700,32 @@ mod tests {
         sent(&mut app);
         feed(&mut app, ":s 001 me_ :Welcome");
         assert_eq!(sent(&mut app), ["NICK me"]);
+    }
+
+    #[test]
+    fn registering_an_account() {
+        let mut app = joined();
+        enter(&mut app, "/register pass phrase");
+        assert!(last(&app, 1).text.contains("does not offer accounts"));
+        feed(&mut app, ":s CAP me LS :draft/account-registration");
+        sent(&mut app);
+        app.private = false;
+        assert!(enter(&mut app, "/register pass phrase").is_empty());
+        app.private = true;
+
+        typed(&mut app, "/register pass é");
+        assert_eq!(app.input.displayed(), ("/register ******".into(), 16));
+        ctrl(&mut app, 'u');
+        let line = "REGISTER * * :pass phrase";
+        assert_eq!(enter(&mut app, "/register pass phrase"), [line]);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input.text, "", "passwords stay out of the history");
+
+        feed(&mut app, ":s FAIL REGISTER WEAK_PASSWORD me :Too short");
+        assert_eq!(last(&app, 1).text, "Too short");
+        enter(&mut app, "/register pass phrase");
+        feed(&mut app, ":s REGISTER SUCCESS me :Account created");
+        assert_eq!(app.login.unwrap().password, "pass phrase");
     }
 
     #[test]
