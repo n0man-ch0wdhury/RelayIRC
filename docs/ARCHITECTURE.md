@@ -28,7 +28,7 @@ has a user, and an account's devices share one. The IDs have distinct types, so 
 mistaken for a person. There is at most one registered user per account, kept in an index.
 
 Handlers are grouped under `hub/`: `registration`, `accounts`, `devices`, `channels`, `history`, `messaging`, `operators`, `ownership`,
-`presence` and `queries`.
+`presence`, `private` and `queries`.
 
 ## Backpressure
 
@@ -157,9 +157,15 @@ and the client drops duplicates by ID.
 A client with `draft/chathistory` fetches messages itself, perhaps only some. The hub remembers which of the
 missed ones it has not fetched, and does not advance the position until there are none.
 
+A private conversation is stored like a channel with two readers. Its key is both accounts' names with a
+space between, which no channel or account can contain, and a client only ever names the other half, so it
+cannot ask for a conversation that it is not part of. The check that both accounts want this is made for
+each message. When one turns it off, its conversations are deleted as a whole: half of one would still tell
+what it was about.
+
 The writer thread encrypts each message with AES-256-GCM, bound to its ID and channel. This protects copies
-of the database, not a machine that holds the key as well. Channel names, times and the list of readers
-stay readable, as queries need them. A power failure can lose the last moments of writes.
+of the database, not a machine that holds the key as well. Channel names, times and the list of readers,
+and with them who has private conversations, stay readable, as queries need them. A power failure can lose the last moments of writes.
 
 The settings made with `+H` and `+D` are stored too, because falling back to a default could start keeping
 messages in a channel that had turned it off. For the same reason, a full table refuses new entries instead
