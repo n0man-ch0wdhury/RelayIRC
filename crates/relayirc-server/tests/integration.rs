@@ -847,16 +847,15 @@ async fn many_concurrent_clients_receive_every_message_in_order() {
     }
 }
 
-#[tokio::test]
-async fn tls_connections() {
-    let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
-    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-    let der = cert.cert.der().clone();
-    let tls = tls::server_config(vec![der.clone()], key).unwrap();
-    let server = start_with(config(), Some(tls)).await;
+type TlsClient = Client<tokio_rustls::client::TlsStream<TcpStream>>;
 
+/// Connects, trusting only the given certificate.
+async fn connect_tls(
+    server: &TestServer,
+    trusted: &rustls::pki_types::CertificateDer<'static>,
+) -> std::io::Result<TlsClient> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(der).unwrap();
+    roots.add(trusted.clone()).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let client_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -865,17 +864,40 @@ async fn tls_connections() {
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
     let tcp = TcpStream::connect(server.addr).await.unwrap();
-    let stream = connector
-        .connect("localhost".try_into().unwrap(), tcp)
-        .await
-        .unwrap();
-    let mut client = Client::over(stream);
+    let name = "localhost".try_into().unwrap();
+    Ok(Client::over(connector.connect(name, tcp).await?))
+}
+
+#[tokio::test]
+async fn tls_connections_survive_a_certificate_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    let renew = || {
+        let new = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        std::fs::write(&cert_file, new.cert.pem()).unwrap();
+        std::fs::write(&key_file, new.signing_key.serialize_pem()).unwrap();
+        new.cert.der().clone()
+    };
+    let old = renew();
+    let certificate = tls::Certificate::load(cert_file.clone(), key_file.clone()).unwrap();
+    let server = start_with(config(), Some(certificate.server_config().unwrap())).await;
+    let mut client = connect_tls(&server, &old).await.unwrap();
     client.send("NICK sec\r\nUSER sec 0 * :s").await;
     client.until("376").await;
+
+    std::fs::write(&key_file, "not a key").unwrap();
+    assert!(certificate.reload().is_err());
+    assert!(connect_tls(&server, &old).await.is_ok(), "still in use");
+
+    let new = renew();
+    certificate.reload().unwrap();
+    assert!(connect_tls(&server, &new).await.is_ok());
+    assert!(connect_tls(&server, &old).await.is_err());
+
     client.send("WHOIS sec").await;
     client.until("671").await;
-    client.send("QUIT :done").await;
     client.until("318").await;
+    client.send("QUIT :done").await;
     assert_eq!(client.rest().await, ["ERROR :Quit: done"]);
 }
 

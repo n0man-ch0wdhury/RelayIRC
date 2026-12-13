@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use relayirc_server::accounts::{AccountStore, password_problem};
 use relayirc_server::history::parse_retention;
-use relayirc_server::{Config, Server, database, tls};
+use relayirc_server::tls::Certificate;
+use relayirc_server::{Config, Server, database};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 /// RelayIRC server. Set RUST_LOG=debug for verbose logs.
@@ -199,18 +200,30 @@ fn set_password(db: &Path, account: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns on `SIGINT` or `SIGTERM`. Until then, `SIGHUP` reloads the certificate.
 #[cfg(unix)]
-async fn termination() -> std::io::Result<()> {
+async fn wait_for_termination(certificate: Option<&Certificate>) -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = terminate.recv() => Ok(()),
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut reload = signal(SignalKind::hangup())?;
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            _ = reload.recv() => match certificate.map(Certificate::reload) {
+                Some(Ok(())) => info!("certificate reloaded"),
+                Some(Err(error)) => {
+                    error!("cannot reload the certificate, keeping the old one: {error:#}");
+                }
+                None => info!("nothing to reload without a certificate"),
+            },
+        }
     }
 }
 
 #[cfg(not(unix))]
-async fn termination() -> std::io::Result<()> {
+async fn wait_for_termination(_: Option<&Certificate>) -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
@@ -236,16 +249,21 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("cannot listen on {}", args.bind))?;
     }
-    if let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) {
+    let mut certificate = None;
+    if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
+        let loaded = Certificate::load(cert, key)?;
+        let tls = certificate.insert(loaded).server_config()?;
         server
-            .listen(args.tls_bind, Some(tls::load(cert, key)?))
+            .listen(args.tls_bind, Some(tls))
             .await
             .with_context(|| format!("cannot listen on {}", args.tls_bind))?;
     }
 
     let shutdown = CancellationToken::new();
     let running = tokio::spawn(server.run(shutdown.clone()));
-    termination().await.context("cannot listen for signals")?;
+    wait_for_termination(certificate.as_deref())
+        .await
+        .context("cannot listen for signals")?;
     info!("shutting down");
     shutdown.cancel();
     running.await.context("server task failed")
