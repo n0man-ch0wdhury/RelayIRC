@@ -200,34 +200,64 @@ function draw() {
   drawLog();
 }
 
+/**
+ * Shows these items in a list. Those that stay are not touched: a button that
+ * is replaced while it is being pressed gets no click.
+ */
+function arrange(list, items) {
+  const wanted = new Set(items);
+  for (const old of [...list.children]) if (!wanted.has(old)) old.remove();
+  items.forEach((item, i) => {
+    if (list.children[i] !== item) list.insertBefore(item, list.children[i] ?? null);
+  });
+}
+
+/** The list item of each buffer. */
+const bufferItems = new WeakMap();
+
+function bufferItem(buffer) {
+  if (!bufferItems.has(buffer)) {
+    const button = element('button', '', element('span'));
+    button.type = 'button';
+    button.addEventListener('click', () => show(buffer));
+    bufferItems.set(buffer, element('li', '', button));
+  }
+  return bufferItems.get(buffer);
+}
+
 function drawBuffers() {
   let mentions = 0;
   const focused = document.activeElement?.closest('#buffers li');
   const position = focused ? [...$('buffers').children].indexOf(focused) : -1;
-  $('buffers').replaceChildren(...client.buffers.map((buffer) => {
+  arrange($('buffers'), client.buffers.map((buffer) => {
     const current = buffer === client.active;
-    const button = element('button', '', element('span', '', buffer.name));
-    button.type = 'button';
+    const item = bufferItem(buffer);
+    const button = item.firstChild;
+    const name = button.firstChild;
+    if (name.textContent !== buffer.name) name.textContent = buffer.name;
     button.classList.toggle('current', current);
     button.classList.toggle('unread', buffer.unread > 0);
     button.classList.toggle('gone', buffer.kind === 'channel' && !buffer.joined);
     if (current) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+    button.querySelector('.badge')?.remove();
     if (buffer.unread) {
       const badge = element('span', `badge${buffer.highlight ? ' highlight' : ''}`, String(buffer.unread));
       badge.setAttribute('aria-label', `${buffer.unread} unread`);
       button.append(badge);
     }
     if (buffer.highlight) mentions += 1;
-    button.addEventListener('click', () => show(buffer));
-    return element('li', '', button);
+    return item;
   }));
-  $('buffers').children[position]?.firstChild.focus();
+  if (focused && !focused.isConnected) $('buffers').children[position]?.firstChild.focus();
   $('elsewhere').hidden = !client.buffers.some((b) => b !== client.active && b.unread);
   const count = mentions ? `(${mentions}) ` : '';
   document.title = `${count}${client.active.name} – RelayIRC`;
 }
 
 let membersDrawn = '';
+/** The list items of the members shown, by nickname. */
+let memberItems = new Map();
 function drawMembers() {
   const isChannel = client.active.kind === 'channel';
   $('chat').classList.toggle('alone', !isChannel);
@@ -237,13 +267,24 @@ function drawMembers() {
   const state = JSON.stringify(members);
   if (state === membersDrawn) return;
   membersDrawn = state;
-  $('member-list').replaceChildren(...members.map(({ nick, status, absent }) => {
-    const button = element('button', absent ? '' : colour(nick), nick);
-    button.type = 'button';
+  const before = memberItems;
+  memberItems = new Map(members.map(({ nick, status, absent }) => {
+    const item = before.get(nick) ?? memberItem(nick);
+    const [symbol, button] = item.children;
+    item.className = absent ? 'absent' : '';
+    symbol.textContent = status[0] ?? '';
+    button.className = absent ? '' : colour(nick);
     button.title = absent ? `${nick} is away` : `Talk to ${nick}`;
-    button.addEventListener('click', () => show(client.open(nick)));
-    return element('li', absent ? 'absent' : '', element('span', 'symbol', status[0] ?? ''), button);
+    return [nick, item];
   }));
+  arrange($('member-list'), [...memberItems.values()]);
+}
+
+function memberItem(nick) {
+  const button = element('button', '', nick);
+  button.type = 'button';
+  button.addEventListener('click', () => show(client.open(nick)));
+  return element('li', '', element('span', 'symbol'), button);
 }
 
 function drawLink() {

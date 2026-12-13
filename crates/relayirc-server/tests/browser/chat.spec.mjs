@@ -92,6 +92,33 @@ test('an account on two devices', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('alice quit');
 });
 
+test('clicks count while messages arrive', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice', { channels: '#lobby #other' });
+  await bob.join('bob', { channels: '#lobby #other' });
+  await bob.conversation('#lobby').click();
+  const press = async (button, meanwhile) => {
+    await button.hover();
+    await alice.page.mouse.down();
+    await meanwhile();
+    await alice.page.mouse.up();
+  };
+
+  await alice.conversation('#other').click();
+  await press(alice.conversation('#lobby'), async () => {
+    await bob.say('news');
+    await expect(alice.page.getByLabel('1 unread')).toBeVisible();
+  });
+  await expect(alice.page.locator('#name')).toHaveText('#lobby');
+
+  const members = alice.page.locator('#member-list li');
+  await press(members.getByRole('button', { name: 'bob' }), async () => {
+    await (await visitor()).join('zoe');
+    await expect(members).toHaveCount(3);
+  });
+  await expect(alice.page.locator('#name')).toHaveText('bob');
+});
+
 test('replies and reactions', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   await alice.join('alice');
