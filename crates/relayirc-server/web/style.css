@@ -80,6 +80,8 @@ a { color: var(--accent); }
 .error { color: var(--alert); }
 .action .text { font-style: italic; }
 .notice .text { color: var(--quiet); }
+.deleted .text { color: var(--quiet); font-style: italic; }
+.edited { color: var(--quiet); font-size: .8rem; }
 .highlight { background: var(--mark); }
 .day { text-align: center; color: var(--quiet); font-size: .85rem; padding: .6rem 0; }
 #earlier { display: block; margin: 0 auto .5rem; }

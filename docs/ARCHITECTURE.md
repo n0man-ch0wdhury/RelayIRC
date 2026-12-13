@@ -27,7 +27,7 @@ A `User` is what others see: a nickname, an account, channels. A `Client` is one
 has a user, and an account's devices share one. The IDs have distinct types, so that a connection cannot be
 mistaken for a person. There is at most one registered user per account, kept in an index.
 
-Handlers are grouped under `hub/`: `registration`, `accounts`, `devices`, `channels`, `history`, `messaging`, `operators`, `ownership`,
+Handlers are grouped under `hub/`: `registration`, `accounts`, `devices`, `channels`, `history`, `messaging`, `changes` (editing and deleting), `operators`, `ownership`,
 `presence`, `private` and `queries`.
 
 ## Backpressure

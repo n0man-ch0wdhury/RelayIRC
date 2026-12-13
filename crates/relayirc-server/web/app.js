@@ -382,7 +382,10 @@ function row(line) {
   }
   if (line.replyTo) content.prepend(quote(client.active, line));
   content.append(element('span', 'text', ...linked(line.text)));
-  const node = element('div', `row ${line.kind}${line.highlight ? ' highlight' : ''}`, time, content);
+  if (line.edited && !line.deleted) content.append(' ', element('span', 'edited', '(edited)'));
+  const node = element('div', `row ${line.kind}`, time, content);
+  node.classList.toggle('highlight', line.highlight);
+  node.classList.toggle('deleted', line.deleted);
   node.dataset.id = line.id;
   if (line.msgid) {
     node.dataset.msgid = line.msgid;
@@ -428,6 +431,8 @@ function showTools(event) {
   const line = node && client.active.lines.find(({ id }) => String(id) === node.dataset.id);
   if (!client.canAnswer(client.active, line)) return hideTools();
   chosen = line;
+  $('edit').hidden = !client.canEdit(client.active, line);
+  $('delete').hidden = !client.canDelete(client.active, line);
   tools.hidden = false;
   const top = node.getBoundingClientRect().top - $('conversation').getBoundingClientRect().top;
   tools.style.top = `${Math.max(log.offsetTop, top - tools.offsetHeight * 0.6)}px`;
@@ -453,8 +458,20 @@ tools.append(...EMOJI.map((emoji) => {
   return button;
 }));
 $('reply').addEventListener('click', () => {
-  answer((buffer, line) => { buffer.replying = line; });
+  answer((buffer, line) => {
+    buffer.editing = null;
+    buffer.replying = line;
+  });
   $('line').focus();
+});
+$('edit').addEventListener('click', () => {
+  answer(startEditing);
+  $('line').focus();
+});
+$('delete').addEventListener('click', () => {
+  answer((buffer, line) => {
+    if (confirm(`Delete this message for everyone?\n\n${line.from}: ${line.text}`)) client.delete(buffer, line);
+  });
 });
 rows.addEventListener('pointerover', (event) => { if (event.pointerType === 'mouse') showTools(event); });
 rows.addEventListener('click', (event) => {
@@ -464,9 +481,30 @@ rows.addEventListener('click', (event) => {
 $('conversation').addEventListener('pointerleave', (event) => { if (event.pointerType === 'mouse') hideTools(); });
 
 function drawReplying() {
-  const { replying } = client.active;
-  $('replying').hidden = !replying;
+  // Someone may have deleted the message.
+  endEditing();
+  const { replying, editing } = client.active;
+  $('replying').hidden = !replying && !editing;
   if (replying) $('replying-to').textContent = `Replying to ${replying.from}: ${replying.text}`;
+  if (editing) $('replying-to').textContent = `Editing: ${editing.text}`;
+}
+
+/** What was being written in a conversation when the user began to edit a message. */
+const unsent = new WeakMap();
+
+function startEditing(buffer, message) {
+  if (!unsent.has(buffer)) unsent.set(buffer, line.value);
+  buffer.replying = null;
+  buffer.editing = message;
+  line.value = message.text.replace(/^\//, '//');
+}
+
+/** Once a message is no longer being edited, goes back to what was there before. */
+function endEditing() {
+  const buffer = client.active;
+  if (buffer.editing || !unsent.has(buffer)) return;
+  line.value = unsent.get(buffer);
+  unsent.delete(buffer);
 }
 
 let typingTimer = 0;
@@ -523,6 +561,8 @@ $('notify').addEventListener('click', async () => {
 
 function cancelReply() {
   client.active.replying = null;
+  client.active.editing = null;
+  endEditing();
   changed();
   $('line').focus();
 }
@@ -576,7 +616,11 @@ $('compose').addEventListener('submit', (event) => {
   completion = null;
   // A message that could not be sent is not lost.
   if (client.registered || text.startsWith('/')) line.value = '';
+  const { active } = client;
   switching(() => client.input(text));
+  // It was too long, for example.
+  if (active.editing && client.active === active && !/^\/[^/ ]/.test(text)) line.value = text;
+  endEditing();
   log.scrollTop = log.scrollHeight;
   if (client.refused === 'You have left') {
     if (socket) setTimeout(lost, 300, socket);

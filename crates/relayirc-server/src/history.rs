@@ -42,6 +42,11 @@ const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
 
+/// On a new text for a message: the ID of that message.
+pub const EDIT: &str = "+draft/edit";
+/// On a message with a new text: the ID of the last change.
+const EDITED: &str = "relayirc/edited";
+
 /// A message's identity and time in one: microseconds since the Unix epoch,
 /// adjusted to be unique and increasing.
 pub type MessageId = i64;
@@ -100,11 +105,12 @@ pub fn other_party<'a>(key: &'a str, account: &str) -> Option<&'a str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: MessageId,
-    /// In private conversations, the sender's account.
+    /// The sender's account. Not known for old messages in channels.
     pub account: Option<String>,
     /// The sender's `nick!user@host`.
     pub source: String,
-    /// `PRIVMSG`, `NOTICE`, or `TAGMSG` for reactions.
+    /// `PRIVMSG`, `NOTICE`, `TAGMSG` for reactions, or `REDACT` for deletions.
+    /// The text of the last is the message's ID, a space and a reason.
     pub command: String,
     /// What the message replies or reacts to, and how.
     pub tags: Vec<Tag>,
@@ -116,9 +122,41 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Only for clients that know what to do with it.
-    fn is_reaction(&self) -> bool {
-        self.command == "TAGMSG"
+    /// Whether it stands for itself, rather than for something done to a message.
+    fn is_message(&self) -> bool {
+        !matches!(&*self.command, "TAGMSG" | "REDACT") && self.edits().is_none()
+    }
+
+    /// The message that this is a new text for.
+    pub fn edits(&self) -> Option<MessageId> {
+        let tag = self.tags.iter().find(|tag| tag.key == EDIT)?;
+        tag.value.parse().ok()
+    }
+
+    /// Whether it makes no sense without a message.
+    fn belongs_to(&self, id: &str) -> bool {
+        let is_reply = |tag: &Tag| tag.key.ends_with("reply") && tag.value == id;
+        let reacts = self.command == "TAGMSG" && self.tags.iter().any(is_reply);
+        reacts || self.edits().is_some_and(|edited| edited.to_string() == id)
+    }
+}
+
+/// What a client understands besides messages.
+#[derive(Debug, Clone, Copy)]
+pub struct Extras {
+    pub reactions: bool,
+    pub deletions: bool,
+    pub edits: bool,
+}
+
+impl Extras {
+    fn include(self, entry: &Entry) -> bool {
+        match &*entry.command {
+            "TAGMSG" => self.reactions,
+            "REDACT" => self.deletions,
+            // The message itself has the new text as well.
+            _ => self.edits || entry.edits().is_none(),
+        }
     }
 }
 
@@ -600,8 +638,74 @@ impl History {
         newest.map_or(0, |entry| entry.id)
     }
 
+    /// Whether something is still kept.
+    pub fn contains(&self, channel: &str, id: MessageId) -> bool {
+        self.entry(channel, id).is_some()
+    }
+
+    /// A message, if it is still kept.
+    pub fn message(&self, channel: &str, id: MessageId) -> Option<&Entry> {
+        self.entry(channel, id).filter(|entry| entry.is_message())
+    }
+
+    fn entry(&self, channel: &str, id: MessageId) -> Option<&Entry> {
+        let entries = &self.rooms.get(channel)?.entries;
+        let index = entries.binary_search_by_key(&id, |entry| entry.id).ok()?;
+        entries.get(index)
+    }
+
+    /// Deletes a message, and the reactions to it.
+    pub fn delete(&mut self, channel: &str, id: MessageId) {
+        let Some(room) = self.rooms.get_mut(channel) else {
+            return;
+        };
+        let name = id.to_string();
+        let mut deleted = Vec::new();
+        room.entries.retain(|entry| {
+            let keep = entry.id != id && !entry.belongs_to(&name);
+            if !keep {
+                deleted.push(entry.id);
+            }
+            keep
+        });
+        if !deleted.is_empty() {
+            self.save(Save::Delete(deleted));
+        }
+    }
+
+    /// Gives a message a new text. Earlier ones are deleted.
+    pub fn edit(&mut self, channel: &str, id: MessageId, text: &str, change: MessageId) {
+        let Some(room) = self.rooms.get_mut(channel) else {
+            return;
+        };
+        let mut deleted = Vec::new();
+        room.entries.retain(|entry| {
+            let keep = entry.edits() != Some(id);
+            if !keep {
+                deleted.push(entry.id);
+            }
+            keep
+        });
+        let mut edited = None;
+        if let Some(entry) = room.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.text = text.into();
+            entry.tags.retain(|tag| tag.key != EDITED);
+            entry.tags.push(Tag::new(EDITED, change.to_string()));
+            edited = Some(entry.clone());
+        }
+        if !deleted.is_empty() {
+            self.save(Save::Delete(deleted));
+        }
+        if let Some(entry) = edited {
+            self.save(Save::Message {
+                channel: channel.into(),
+                entry,
+            });
+        }
+    }
+
     /// What an account has not received yet, oldest first.
-    pub fn missed(&self, channel: &str, account: &str, reactions: bool, now: i64) -> Vec<&Entry> {
+    pub fn missed(&self, channel: &str, account: &str, extras: Extras, now: i64) -> Vec<&Entry> {
         let Some(room) = self.rooms.get(channel) else {
             return Vec::new();
         };
@@ -611,7 +715,11 @@ impl History {
         room.entries
             .iter()
             .filter(|entry| entry.id > seen && entry.expires > now)
-            .filter(|entry| reactions || !entry.is_reaction())
+            .filter(|entry| {
+                // Others are only told what is new to them.
+                let known = entry.edits().is_some_and(|id| id <= seen);
+                extras.include(entry) || known
+            })
             .collect()
     }
 
@@ -623,7 +731,7 @@ impl History {
         account: &str,
         selection: Selection,
         limit: usize,
-        reactions: bool,
+        extras: Extras,
         now: i64,
     ) -> Option<Page<'_>> {
         let room = self.rooms.get(channel)?;
@@ -632,7 +740,7 @@ impl History {
             .entries
             .iter()
             .filter(|entry| entry.id > since && entry.expires > now)
-            .filter(|entry| reactions || !entry.is_reaction())
+            .filter(|entry| extras.include(entry))
             .collect();
         let before = |at: Position| visible.partition_point(|entry| entry.id < at.first);
         let after = |at: Position| visible.partition_point(|entry| entry.id <= at.last);
@@ -805,7 +913,7 @@ fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) 
     let content = [&*source, &*command, &*entry.text].join("\0");
     let content = vault.seal(&seal_context(channel, entry.id), &content)?;
     tx.prepare_cached(
-        "INSERT INTO messages (id, channel, expires, until_seen, content)
+        "REPLACE INTO messages (id, channel, expires, until_seen, content)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![
@@ -866,6 +974,12 @@ mod tests {
     use super::*;
     use crate::vault::test_vault;
 
+    const ALL: Extras = Extras {
+        reactions: true,
+        deletions: true,
+        edits: true,
+    };
+
     fn entry(id: MessageId, expires: i64, until_seen: bool) -> Entry {
         Entry {
             id,
@@ -880,7 +994,7 @@ mod tests {
     }
 
     fn missed(history: &History, account: &str, now: i64) -> Vec<MessageId> {
-        let entries = history.missed("#c", account, true, now);
+        let entries = history.missed("#c", account, ALL, now);
         entries.iter().map(|entry| entry.id).collect()
     }
 
@@ -955,7 +1069,7 @@ mod tests {
             ..entry(id, 100, false)
         };
         let missed = |history: &History, account: &str| -> Vec<MessageId> {
-            let entries = history.missed("alice bob", account, true, 10);
+            let entries = history.missed("alice bob", account, ALL, 10);
             entries.iter().map(|entry| entry.id).collect()
         };
         assert!(history.record_private("alice", "bob", private(2, "alice")));
@@ -969,7 +1083,7 @@ mod tests {
         let (mut history, _writer, _) = History::start(open(), test_vault(), 10).unwrap();
         assert_eq!(history.between("bob", "alice"), kept);
         assert_eq!(missed(&history, "bob"), [2, 3, 4]);
-        let first = history.missed("alice bob", "bob", true, 10)[0].clone();
+        let first = history.missed("alice bob", "bob", ALL, 10)[0].clone();
         assert_eq!(first, private(2, "alice"));
         assert_eq!(history.conversations("bob"), ["alice bob"]);
         history.drop_conversations("bob");
@@ -1006,7 +1120,7 @@ mod tests {
             );
         }
         let page = |account, selection, limit| {
-            let page = history.page("#c", account, selection, limit, true, 10)?;
+            let page = history.page("#c", account, selection, limit, ALL, 10)?;
             let ids: Vec<i64> = page.entries.iter().map(|entry| entry.id).collect();
             Some((ids, page.end))
         };
@@ -1149,7 +1263,7 @@ mod tests {
         assert_eq!(missed(&history, "bob", 20), [1, 3]);
         assert_eq!(history.rooms["#c"].readers["alice"].since, 0);
         assert_eq!(
-            history.missed("#c", "bob", true, 20)[1],
+            history.missed("#c", "bob", ALL, 20)[1],
             &entry(3, 100, true)
         );
         assert!(!history.rooms.contains_key("#gone"));
@@ -1176,7 +1290,7 @@ mod tests {
                 tags: Vec::new(),
                 ..entry(1, 100, false)
             };
-            assert_eq!(history.missed("#c", "alice", true, 0)[0], &old);
+            assert_eq!(history.missed("#c", "alice", ALL, 0)[0], &old);
             history.record("#c", entry(id, 100, false));
             drop(history);
             writer.await.unwrap();

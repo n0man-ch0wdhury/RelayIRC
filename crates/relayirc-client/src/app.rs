@@ -21,7 +21,7 @@ const MAX_IDS: usize = 5000;
 const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Graphemes of a message shown where another refers to it.
 const QUOTE_LEN: usize = 30;
-const WANTED_CAPS: [&str; 10] = [
+const WANTED_CAPS: [&str; 12] = [
     "message-tags",
     "server-time",
     "echo-message",
@@ -32,15 +32,23 @@ const WANTED_CAPS: [&str; 10] = [
     "extended-join",
     "invite-notify",
     "setname",
+    "draft/message-redaction",
+    "relayirc/edit",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 31] = [
+const COMMANDS: [(&str, &str, &str); 33] = [
     (
         "/bell",
         "<on|off>",
         "ring for mentions and private messages",
     ),
     ("/away", "[reason]", "mark yourself as away, or as back"),
+    (
+        "/delete",
+        "[nick]",
+        "delete your latest message, or as an operator that of someone else",
+    ),
+    ("/edit", "<text>", "change your latest message"),
     ("/help", "", "show this list"),
     (
         "/history",
@@ -138,6 +146,23 @@ pub struct Line {
     pub highlight: bool,
     /// The message ID, if it has one.
     id: String,
+    /// It is from the user, perhaps under an earlier name.
+    own: bool,
+    /// How much of the text is about the message it answers, in bytes.
+    quote: usize,
+    /// The ID of the last change, or 0.
+    edited: i64,
+    pub deleted: bool,
+}
+
+impl Line {
+    pub fn is_edited(&self) -> bool {
+        self.edited > 0 && !self.deleted
+    }
+
+    fn is_text(&self) -> bool {
+        !self.id.is_empty() && !self.deleted
+    }
 }
 
 /// A message as it arrives.
@@ -149,6 +174,8 @@ struct Incoming<'a> {
     id: &'a str,
     /// The ID of the message it answers.
     reply: &'a str,
+    /// The ID of the last change to it, or 0.
+    edited: i64,
     /// Not from the server's history.
     live: bool,
 }
@@ -231,13 +258,24 @@ impl Buffer {
             } else {
                 irc_eq(&line.from, nick)
             };
-            fits && !line.id.is_empty()
+            fits && line.is_text()
         })
+    }
+
+    fn line_mut(&mut self, id: &str) -> Option<&mut Line> {
+        let mut lines = self.lines.iter_mut().rev();
+        lines.find(|line| !id.is_empty() && line.id == id)
     }
 
     fn line(&self, id: &str) -> Option<&Line> {
         let mut lines = self.lines.iter().rev();
         lines.find(|line| !id.is_empty() && line.id == id)
+    }
+
+    /// The latest message that the user can change.
+    fn latest_own(&self) -> Option<&Line> {
+        let mut lines = self.lines.iter().rev();
+        lines.find(|line| line.own && line.is_text() && line.kind != LineKind::Notice)
     }
 
     pub fn has_members(&self) -> bool {
@@ -372,6 +410,21 @@ impl std::fmt::Debug for Login {
     }
 }
 
+/// The content of a message with this text.
+fn body(text: &str, action: bool) -> String {
+    if action {
+        format!("\u{1}ACTION {text}\u{1}")
+    } else {
+        text.into()
+    }
+}
+
+/// The inverse for actions.
+fn action(body: &str) -> Option<&str> {
+    let text = body.strip_prefix("\u{1}ACTION ")?;
+    Some(text.trim_end_matches('\u{1}'))
+}
+
 /// The start of a message, to show what another one is about.
 fn shorten(text: &str) -> String {
     let start: String = text.graphemes(true).take(QUOTE_LEN).collect();
@@ -442,6 +495,8 @@ pub struct App {
     echo: bool,
     /// The server passes on client-only tags.
     tags: bool,
+    /// The server lets people change messages, and checks who does.
+    edits: bool,
     /// Our reactions, as message ID and emoji, to take them back.
     reactions: HashSet<(String, String)>,
     pub tell_typing: bool,
@@ -507,6 +562,7 @@ impl App {
             replaying: None,
             echo: false,
             tags: false,
+            edits: false,
             reactions: HashSet::new(),
             tell_typing: true,
             bell: false,
@@ -631,6 +687,10 @@ impl App {
             text: sanitize(text.as_ref()),
             highlight: false,
             id: String::new(),
+            own: false,
+            quote: 0,
+            edited: 0,
+            deleted: false,
         };
         self.push(index, line);
     }
@@ -682,6 +742,7 @@ impl App {
         self.refused = false;
         self.echo = false;
         self.tags = false;
+        self.edits = false;
         self.away_notify = false;
         self.absent.clear();
         self.aliases.clear();
@@ -884,6 +945,7 @@ impl App {
             "PING" => self.send(Message::new("PONG").trailing(arg(0))),
             "PONG" => {}
             "TAGMSG" => self.on_tags(message),
+            "REDACT" => self.on_deleted(from, message),
             "BATCH" if arg(0).starts_with('-') => {
                 if let Some(index) = self.replaying.take().filter(|&i| i < self.buffers.len()) {
                     self.event(index, "End of earlier messages");
@@ -1048,7 +1110,9 @@ impl App {
                 self.info(self.active, text);
             }
             "FAIL" => {
-                self.new_password = None;
+                if matches!(arg(0), "REGISTER" | "PASSWD") {
+                    self.new_password = None;
+                }
                 self.error(message.params.last().map_or("", String::as_str));
             }
             "ERROR" => {
@@ -1110,6 +1174,7 @@ impl App {
                 let granted = |cap| verdict == "ACK" && arg(2).split_whitespace().any(|c| c == cap);
                 self.echo |= granted("echo-message");
                 self.tags |= granted("message-tags");
+                self.edits |= granted("relayirc/edit");
                 self.away_notify |= granted("away-notify");
                 if granted("sasl") {
                     self.send(Message::new("AUTHENTICATE").param("PLAIN"));
@@ -1176,6 +1241,25 @@ impl App {
             return;
         }
 
+        let changed = tag("+draft/edit").filter(|_| self.edits);
+        let live = tag("batch").is_none();
+        let mut edited = tag("relayirc/edited").and_then(|id| id.parse().ok());
+        if let Some(id) = changed {
+            let change = tag("msgid").and_then(|id| id.parse().ok()).unwrap_or(1);
+            let talk = if is_me || target.starts_with(['#', '&']) {
+                target
+            } else {
+                &from
+            };
+            let index = self.find(talk);
+            // If the user has been told the old text before this program was
+            // started, the new one is shown like a message.
+            if index.is_some_and(|index| self.edit_line(index, id, text, change)) || live {
+                return;
+            }
+            edited = Some(change);
+        }
+
         let index = if target.starts_with(['#', '&']) {
             self.open(target, BufferKind::Channel)
         } else if notice && from_server {
@@ -1198,12 +1282,56 @@ impl App {
             from: &from,
             text,
             notice,
-            id: tag("msgid").unwrap_or_default(),
+            id: changed.or(tag("msgid")).unwrap_or_default(),
             // The second is the name from before the standard was final.
             reply: tag("+reply").or(tag("+draft/reply")).unwrap_or_default(),
-            live: tag("batch").is_none(),
+            edited: edited.unwrap_or(0),
+            live,
         };
         self.show_text(index, &incoming);
+    }
+
+    /// Gives a message a new text. False if it is not here.
+    fn edit_line(&mut self, index: usize, id: &str, text: &str, change: i64) -> bool {
+        let Some(line) = self.buffers[index].line_mut(id) else {
+            return false;
+        };
+        // Stored changes may arrive after newer ones.
+        if !line.deleted && line.edited < change {
+            let action = action(text);
+            line.kind = match action {
+                Some(_) => LineKind::Action,
+                None => LineKind::Message,
+            };
+            line.text.truncate(line.quote);
+            line.text.push_str(&sanitize(action.unwrap_or(text)));
+            line.edited = change;
+        }
+        true
+    }
+
+    fn on_deleted(&mut self, from: &str, message: &Message) {
+        let arg = |i| message.arg(i).unwrap_or_default();
+        let target = arg(0);
+        let name = if irc_eq(from, &self.nick) || target.starts_with(['#', '&']) {
+            target
+        } else {
+            from
+        };
+        let Some(index) = self.find(name) else {
+            return;
+        };
+        if let Some(line) = self.buffers[index].line_mut(arg(1)) {
+            let by = if irc_eq(from, &line.from) {
+                String::new()
+            } else {
+                format!(" by {from}")
+            };
+            line.text = sanitize(&format!("Deleted{by}{}", parenthesized(arg(2))));
+            line.quote = 0;
+            line.highlight = false;
+            line.deleted = true;
+        }
     }
 
     /// Handles a message without text: a reaction, or that someone is typing.
@@ -1327,6 +1455,39 @@ impl App {
         }
     }
 
+    /// Gives the user's latest message in view a new text.
+    fn edit(&mut self, text: &str) {
+        let buffer = self.active_buffer();
+        let Some(line) = buffer.latest_own().filter(|_| self.edits) else {
+            return self.error("There is no message that you can change");
+        };
+        let action = line.kind == LineKind::Action;
+        if split_text(text, self.room(&buffer.name, action)).len() != 1 {
+            return self.error("The new text is too long for one message");
+        }
+        let mut message = Message::new("PRIVMSG").param(buffer.name.clone());
+        message.tags.push(Tag::new("+draft/edit", line.id.clone()));
+        self.send(message.trailing(body(text, action)));
+    }
+
+    /// Deletes the latest message in view of the user, or of someone else if the
+    /// server allows that.
+    fn delete(&mut self, nick: &str) {
+        let buffer = self.active_buffer();
+        let line = if nick.is_empty() {
+            buffer.latest_own()
+        } else {
+            buffer.latest(nick, &self.nick)
+        };
+        let deletes = |cap: &String| cap == "draft/message-redaction";
+        let Some(line) = line.filter(|_| self.offered_caps.iter().any(deletes)) else {
+            return self.error("There is no message that you can delete");
+        };
+        let message = Message::new("REDACT").param(buffer.name.clone());
+        let message = message.param(line.id.clone());
+        self.send(message);
+    }
+
     /// Remembers a message ID. False if it was known already.
     fn is_new(&mut self, id: &str) -> bool {
         if !self.ids.insert(id.into()) {
@@ -1351,13 +1512,11 @@ impl App {
             notice,
             id,
             reply,
+            edited,
             live,
         }: &Incoming,
     ) {
-        let action = text
-            .strip_prefix("\u{1}ACTION ")
-            .map(|rest| rest.trim_end_matches('\u{1}'));
-        let (kind, text) = match action {
+        let (kind, text) = match action(text) {
             Some(text) => (LineKind::Action, text),
             None if notice => (LineKind::Notice, text),
             None => (LineKind::Message, text),
@@ -1383,9 +1542,13 @@ impl App {
             time,
             kind,
             from: sanitize(from),
+            quote: about.len(),
             text: about + &sanitize(text),
             highlight,
             id: id.into(),
+            own: irc_eq(from, &self.nick),
+            edited,
+            deleted: false,
         };
         self.push(index, line);
     }
@@ -2018,6 +2181,8 @@ impl App {
             "/monitor" => return self.change_monitored(first, true),
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
+            "/edit" if !args.is_empty() => return self.edit(args),
+            "/delete" => return self.delete(first),
             "/react" if !first.is_empty() => return self.react(first, after_first),
             "/reply" if !after_first.is_empty() => return self.reply(first, after_first),
             "/history" => {
@@ -2064,23 +2229,23 @@ impl App {
         }
     }
 
+    /// How many bytes of text fit a message.
+    fn room(&self, target: &str, action: bool) -> usize {
+        // The relayed line gains ":nick!user@host ", of which we know only the
+        // nickname, so allow for the longest usual user and host.
+        let overhead = ":!@ PRIVMSG  :\r\n".len() + self.nick.len() + 11 + 63 + target.len();
+        let framing = if action { body("", true).len() } else { 0 };
+        512_usize.saturating_sub(overhead + framing).max(64)
+    }
+
     /// Sends text, split so that no part is cut off when the server relays it.
     fn say(&mut self, target: &str, text: &str, action: bool, mut reply: &str) {
         if let Some(index) = self.find(target) {
             // The message itself says that we are done.
             self.buffers[index].told_typing = None;
         }
-        // The relayed line gains ":nick!user@host ", of which we know only the
-        // nickname, so allow for the longest usual user and host.
-        let overhead = ":!@ PRIVMSG  :\r\n".len() + self.nick.len() + 11 + 63 + target.len();
-        let framing = if action { "\u{1}ACTION \u{1}".len() } else { 0 };
-        let room = 512_usize.saturating_sub(overhead + framing).max(64);
-        for part in split_text(text, room) {
-            let body = if action {
-                format!("\u{1}ACTION {part}\u{1}")
-            } else {
-                part.to_owned()
-            };
+        for part in split_text(text, self.room(target, action)) {
+            let body = body(part, action);
             let mut message = Message::new("PRIVMSG").param(target).trailing(&body);
             // Only the first part is the answer.
             let reply = std::mem::take(&mut reply);
@@ -2103,6 +2268,7 @@ impl App {
                     notice: false,
                     id: "",
                     reply,
+                    edited: 0,
                     live: true,
                 };
                 self.show_text(index, &incoming);
@@ -2713,6 +2879,79 @@ mod tests {
         feed(&mut app, "@+typing=done :alice!u@h TAGMSG #c");
         feed(&mut app, ":vic!u@h PRIVMSG #c :done");
         assert!(app.typing().is_empty());
+    }
+
+    #[test]
+    fn editing_and_deleting() {
+        let mut app = joined();
+        app.tags = true;
+        app.echo = true;
+        let say = |app: &mut App, tags: &str, nick: &str, text: &str| {
+            feed(app, &format!("@{tags} :{nick}!u@h PRIVMSG #c :{text}"));
+        };
+        let shown = |app: &App| -> Vec<(String, bool)> {
+            let lines = app.buffers[1].lines.iter().filter(|l| !l.id.is_empty());
+            lines.map(|l| (l.text.clone(), l.is_edited())).collect()
+        };
+        let line = |text: &str, edited| (text.to_owned(), edited);
+        say(&mut app, "msgid=1", "alice", "helo");
+        say(&mut app, "msgid=2;+reply=1", "me", "frist");
+        say(&mut app, "msgid=3;+draft/edit=1", "vic", "unchecked");
+        assert_eq!(last(&app, 1).text, "unchecked");
+        assert!(enter(&mut app, "/edit x").is_empty());
+        assert!(enter(&mut app, "/delete").is_empty());
+
+        app.edits = true;
+        app.offered_caps.push("draft/message-redaction".into());
+        feed(&mut app, ":me!u@h NICK myself");
+        let edit = "@+draft/edit=2 PRIVMSG #c :first one";
+        assert_eq!(enter(&mut app, "/edit first one"), [edit]);
+        assert!(enter(&mut app, &format!("/edit {}", "x".repeat(500))).is_empty());
+        assert_eq!(enter(&mut app, "/delete"), ["REDACT #c 2"]);
+        assert_eq!(enter(&mut app, "/delete alice"), ["REDACT #c 1"]);
+        assert!(enter(&mut app, "/delete nobody").is_empty());
+
+        say(&mut app, "msgid=9;+draft/edit=2", "myself", "first");
+        say(&mut app, "msgid=8;+draft/edit=2", "myself", "older");
+        say(&mut app, "msgid=10;+draft/edit=77", "vic", "unknown");
+        assert_eq!(shown(&app)[1], line("[re alice: helo] first", true));
+        assert_eq!(shown(&app).len(), 3);
+        feed(&mut app, ":op!u@h REDACT #c 2 :off topic");
+        feed(&mut app, ":alice!u@h REDACT #c 1");
+        feed(&mut app, ":alice!u@h REDACT #c 55");
+        say(&mut app, "msgid=11;+draft/edit=1", "alice", "back");
+        assert_eq!(shown(&app)[0], line("Deleted", false));
+        assert_eq!(shown(&app)[1], line("Deleted by op (off topic)", false));
+        assert!(enter(&mut app, "/edit x").is_empty());
+
+        // Missed changes, to a message that was shown and to one that was not.
+        say(&mut app, "batch=h;msgid=12;+draft/edit=3", "vic", "known");
+        say(
+            &mut app,
+            "batch=h;msgid=13;+draft/edit=4",
+            "vic",
+            "new to us",
+        );
+        assert_eq!(
+            shown(&app)[2..],
+            [line("known", true), line("new to us", true)]
+        );
+        say(&mut app, "batch=h;msgid=5;relayirc/edited=14", "vic", "x");
+        assert!(last(&app, 1).is_edited());
+        feed(
+            &mut app,
+            "@msgid=20 :myself!u@h PRIVMSG #c :\u{1}ACTION waves\u{1}",
+        );
+        let waves = "@+draft/edit=20 PRIVMSG #c :\u{1}ACTION nods\u{1}";
+        assert_eq!(enter(&mut app, "/edit nods"), [waves]);
+        feed(
+            &mut app,
+            &waves.replace(" PRIV", ";msgid=21 :myself!u@h PRIV"),
+        );
+        assert_eq!(
+            (last(&app, 1).kind, &*last(&app, 1).text),
+            (LineKind::Action, "nods")
+        );
     }
 
     #[test]

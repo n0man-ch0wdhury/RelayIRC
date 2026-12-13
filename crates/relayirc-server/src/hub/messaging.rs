@@ -1,6 +1,8 @@
 //! `PRIVMSG`, `NOTICE` and `TAGMSG`.
 
+use super::changes::Place;
 use super::*;
+use crate::history::EDIT;
 
 /// Targets allowed in one command.
 pub const MAX_TARGETS: usize = 4;
@@ -44,10 +46,13 @@ impl Hub {
         if text.is_none() && !tag_only {
             return fail(self, ERR_NOTEXTTOSEND, &[], "No text to send");
         }
+        // Checked, and added again for each target.
+        let edited = message.tags.iter().rfind(|tag| tag.key == EDIT);
+        let edited = edited.filter(|_| loud).map(|tag| tag.value.as_str());
         let client_tags: Vec<Tag> = message
             .tags
             .iter()
-            .filter(|tag| tag.key.starts_with('+'))
+            .filter(|tag| tag.key.starts_with('+') && tag.key != EDIT)
             .cloned()
             .collect();
         let stored_tags = tags_to_store(&client_tags);
@@ -73,7 +78,7 @@ impl Hub {
                 .filter(|_| !target.starts_with('#'))
                 .and_then(|_| self.stored_for(id, target));
             let mut offline = false;
-            let (name, mut recipients) = if target.starts_with('#') {
+            let (name, mut recipients, place) = if target.starts_with('#') {
                 let Some(channel) = self.channels.get(&irc_lower(target)) else {
                     fail(self, ERR_NOSUCHCHANNEL, &[target], "No such channel");
                     continue;
@@ -92,27 +97,47 @@ impl Hub {
                     continue;
                 }
                 let others = channel.members.keys().filter(|&&user| user != sender);
-                (channel.name.clone(), self.devices(others))
+                let place = Place::Channel(irc_lower(target));
+                (channel.name.clone(), self.devices(others), place)
             } else if let Some(recipient) = self.find_user(target) {
-                let (nick, away) = {
+                let (nick, away, account) = {
                     let user = &self.users[&recipient];
-                    (user.nick().to_owned(), user.away.clone())
+                    let account = user.account.as_deref().map(irc_lower);
+                    (user.nick().to_owned(), user.away.clone(), account)
                 };
                 if let Some(reason) = away.filter(|_| loud) {
                     self.error(id, RPL_AWAY, &[&nick], &reason);
                 }
-                (nick, self.devices([&recipient]))
+                let user = Some(recipient);
+                let place = Place::Person { user, account };
+                (nick, self.devices([&recipient]), place)
             } else if let Some(account) = &stored_for {
                 // Perhaps online, but under another name.
                 let user = self.online_as(account);
                 offline = user.is_none();
                 let name = user.and_then(|user| self.users.get(&user)).map(User::nick);
                 let name = name.unwrap_or(target).to_owned();
-                (name, self.devices(user.as_ref()))
+                let place = Place::Person {
+                    user,
+                    account: Some(account.clone()),
+                };
+                (name, self.devices(user.as_ref()), place)
             } else {
                 fail(self, ERR_NOSUCHNICK, &[target], "No such nick/channel");
                 continue;
             };
+            let edited = match edited.map(|message| self.message_to_edit(id, &place, message)) {
+                None => None,
+                Some(Ok(message)) => Some(message),
+                Some(Err((code, text))) => {
+                    let context = [target, edited.unwrap_or_default()];
+                    self.fail(id, command, code, &context, text);
+                    continue;
+                }
+            };
+            let mark = edited.map(Self::edit_tag);
+            let with_mark = |tags: &[Tag]| mark.iter().chain(tags).cloned().collect::<Vec<_>>();
+            let (client_tags, stored_tags) = (with_mark(&client_tags), with_mark(&stored_tags));
             // The sender's other devices show it as well, unless they have just
             // been found to be recipients.
             for device in self.devices([&sender]) {
@@ -132,6 +157,9 @@ impl Hub {
             }
 
             let id_of_message = self.next_message_id();
+            if let Some((message, text)) = edited.zip(text) {
+                self.edit_stored(id, &place, message, text, id_of_message);
+            }
             let stored = content.zip(stored_for).is_some_and(|(text, account)| {
                 let tags = stored_tags.clone();
                 self.record_private(id, &account, id_of_message, command, tags, text)
@@ -147,6 +175,7 @@ impl Hub {
             }
             if !tag_only {
                 self.metrics.messages.add(1);
+                self.remember_sent(id, id_of_message, place, edited);
             }
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
             if let Some(text) = text {
