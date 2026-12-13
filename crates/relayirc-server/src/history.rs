@@ -7,8 +7,11 @@
 //! Messages are kept only for *readers*: accounts that joined a channel and
 //! have not left it on purpose. A channel without readers has no history, as
 //! there would be nobody to show it to.
+//!
+//! A private conversation is kept in the same way, with both accounts as its
+//! readers, if both have asked for that.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -27,7 +30,9 @@ pub const MAX_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_ENTRIES: usize = 500;
 /// Channels remembered per account.
 const MAX_CHANNELS_PER_READER: usize = 100;
-/// Channels whose settings are remembered.
+/// Private conversations kept per account.
+const MAX_CONVERSATIONS: usize = 100;
+/// Channels whose settings are remembered, and as many accounts.
 const MAX_SETTINGS: usize = 10_000;
 /// Accounts not seen in a channel for this long are no longer its readers, and
 /// the settings of a channel unused for this long are forgotten.
@@ -74,9 +79,28 @@ pub fn format_retention(retention: Duration) -> String {
     }
 }
 
+/// The key of the conversation between two accounts, in place of a channel's.
+/// Neither names of accounts nor of channels contain spaces.
+pub fn conversation(a: &str, b: &str) -> String {
+    format!("{} {}", a.min(b), a.max(b))
+}
+
+/// The accounts in a conversation, or `None` if the key is a channel's.
+fn parties(key: &str) -> Option<(&str, &str)> {
+    key.split_once(' ')
+}
+
+/// Whom an account is talking to in a conversation.
+pub fn other_party<'a>(key: &'a str, account: &str) -> Option<&'a str> {
+    let (a, b) = parties(key)?;
+    Some(if a == account { b } else { a })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: MessageId,
+    /// In private conversations, the sender's account.
+    pub account: Option<String>,
     /// The sender's `nick!user@host`.
     pub source: String,
     /// `PRIVMSG` or `NOTICE`.
@@ -165,7 +189,8 @@ pub struct Page<'a> {
     pub end: bool,
 }
 
-/// What channel operators have chosen with `+H` and `+D`.
+/// What channel operators have chosen with `+H` and `+D`, or an account for its
+/// private messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub retention: Option<Duration>,
@@ -199,7 +224,9 @@ enum Save {
 pub struct History {
     /// By case-folded channel name.
     rooms: HashMap<String, Room>,
-    /// Settings and when they were last in use, also by channel.
+    /// The keys of each account's conversations.
+    conversations: HashMap<String, HashSet<String>>,
+    /// Settings and when they were last in use, by channel or account.
     settings: HashMap<String, (Settings, i64)>,
     saves: mpsc::Sender<Save>,
 }
@@ -245,8 +272,14 @@ impl History {
             let id = row.get(1)?;
             let entry = unseal(&vault, &channel, id, row.get(4)?)
                 .map(|(source, command, text)| {
+                    // As written by `write_message`.
+                    let (account, source) = match source.split_once(' ') {
+                        Some((account, source)) => (Some(account.into()), source.into()),
+                        None => (None, source),
+                    };
                     Ok::<_, rusqlite::Error>(Entry {
                         id,
+                        account,
                         source,
                         command,
                         text,
@@ -279,8 +312,16 @@ impl History {
 
         let (saves, writer) =
             database::start_writer(db, SAVE_QUEUE, move |tx, save| write(tx, &vault, save));
+        let mut conversations: HashMap<String, HashSet<String>> = HashMap::new();
+        for key in rooms.keys() {
+            for account in parties(key).into_iter().flat_map(|(a, b)| [a, b]) {
+                let keys = conversations.entry(account.into()).or_default();
+                keys.insert(key.clone());
+            }
+        }
         let history = Self {
             rooms,
+            conversations,
             settings,
             saves,
         };
@@ -312,7 +353,17 @@ impl History {
     /// Remembers what was chosen for a channel. False if there is no room,
     /// since dropping another channel's choice could undo its `-H`.
     pub fn set_settings(&mut self, channel: &str, settings: Settings, now: i64) -> bool {
-        if self.settings.len() >= MAX_SETTINGS && !self.settings.contains_key(channel) {
+        // Counted separately, so that accounts cannot use up the room.
+        let is_channel = |key: &str| key.starts_with('#');
+        let kind = is_channel(channel);
+        if !self.settings.contains_key(channel)
+            && self
+                .settings
+                .keys()
+                .filter(|k| is_channel(k) == kind)
+                .count()
+                >= MAX_SETTINGS
+        {
             return false;
         }
         self.settings.insert(channel.into(), (settings, now));
@@ -350,6 +401,76 @@ impl History {
         }
     }
 
+    /// How an account wants its private messages to be kept, if at all.
+    pub fn private(&self, account: &str) -> Option<(Duration, bool)> {
+        let settings = self.settings(account)?;
+        Some((settings.retention?, settings.until_seen))
+    }
+
+    /// How messages between two accounts are kept: only if both want that, and
+    /// in the way that leaves less.
+    pub fn between(&self, a: &str, b: &str) -> Option<(Duration, bool)> {
+        let ((time_a, seen_a), (time_b, seen_b)) = (self.private(a)?, self.private(b)?);
+        Some((time_a.min(time_b), seen_a || seen_b))
+    }
+
+    /// The keys of an account's conversations, in order.
+    pub fn conversations(&self, account: &str) -> Vec<String> {
+        let keys = self.conversations.get(account);
+        let mut keys: Vec<String> = keys.into_iter().flatten().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Keeps a private message, whose `account` is the sender. False if either
+    /// account has too many conversations.
+    pub fn record_private(&mut self, from: &str, to: &str, entry: Entry) -> bool {
+        let key = conversation(from, to);
+        let before = entry.id - 1;
+        if !self.rooms.contains_key(&key) {
+            let full = |account| {
+                let keys = self.conversations.get(account);
+                keys.is_some_and(|keys| keys.len() >= MAX_CONVERSATIONS)
+            };
+            if full(from) || full(to) {
+                return false;
+            }
+            for account in [from, to] {
+                let keys = self.conversations.entry(account.into()).or_default();
+                keys.insert(key.clone());
+                self.insert_reader(&key, account, before);
+            }
+        }
+        // Senders know what they wrote, unless they have missed an answer.
+        let newest = self.newest(&key);
+        let up_to_date = self.rooms.get(&key).and_then(|room| room.readers.get(from));
+        if up_to_date.is_some_and(|reader| reader.seen >= newest) {
+            self.mark_seen(&key, from, entry.id);
+        }
+        self.record(&key, entry);
+        true
+    }
+
+    /// Deletes a conversation.
+    fn drop_conversation(&mut self, key: &str) {
+        for account in parties(key).into_iter().flat_map(|(a, b)| [a, b]) {
+            if let Some(keys) = self.conversations.get_mut(account) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.conversations.remove(account);
+                }
+            }
+            self.remove_reader(key, account);
+        }
+    }
+
+    /// Deletes all of an account's conversations.
+    pub fn drop_conversations(&mut self, account: &str) {
+        for key in self.conversations(account) {
+            self.drop_conversation(&key);
+        }
+    }
+
     /// Keeps a message, if the channel has anyone to keep it for.
     pub fn record(&mut self, channel: &str, entry: Entry) {
         let Some(room) = self.rooms.get_mut(channel) else {
@@ -374,10 +495,19 @@ impl History {
     pub fn add_reader(&mut self, channel: &str, account: &str, now: MessageId) {
         let known = |room: &Room| room.readers.contains_key(account);
         if self.rooms.get(channel).is_some_and(known)
-            || self.rooms.values().filter(|room| known(room)).count() >= MAX_CHANNELS_PER_READER
+            || self
+                .rooms
+                .iter()
+                .filter(|(key, room)| parties(key).is_none() && known(room))
+                .count()
+                >= MAX_CHANNELS_PER_READER
         {
             return;
         }
+        self.insert_reader(channel, account, now);
+    }
+
+    fn insert_reader(&mut self, channel: &str, account: &str, now: MessageId) {
         let room = self.rooms.entry(channel.into()).or_default();
         let reader = Reader {
             since: now,
@@ -524,10 +654,12 @@ impl History {
         let mut deleted = Vec::new();
         let mut gone = Vec::new();
         let mut emptied = Vec::new();
+        let mut over = Vec::new();
         for (channel, room) in &mut self.rooms {
             let forgotten = now.saturating_sub(micros(LIFETIME));
+            let private = parties(channel).is_some();
             room.readers.retain(|account, reader| {
-                let keep = reader.seen > forgotten;
+                let keep = private || reader.seen > forgotten;
                 if !keep {
                     gone.push((channel.clone(), account.clone()));
                 }
@@ -542,7 +674,9 @@ impl History {
                 }
                 keep
             });
-            if room.readers.is_empty() {
+            if private && room.entries.is_empty() {
+                over.push(channel.clone());
+            } else if room.readers.is_empty() {
                 emptied.push(channel.clone());
             }
         }
@@ -551,6 +685,9 @@ impl History {
         }
         for channel in emptied {
             self.drop_if_unread(&channel);
+        }
+        for key in over {
+            self.drop_conversation(&key);
         }
         if !deleted.is_empty() {
             self.save(Save::Delete(deleted));
@@ -586,6 +723,7 @@ fn encrypt_old(db: &mut Connection, vault: &Vault) -> Result<()> {
         let channel: String = row.get(0)?;
         let entry = Entry {
             id: row.get(1)?,
+            account: None,
             source: row.get(2)?,
             command: row.get(3)?,
             text: row.get(4)?,
@@ -628,7 +766,12 @@ fn unseal(
 }
 
 fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) -> Result<()> {
-    let content = [&*entry.source, &*entry.command, &*entry.text].join("\0");
+    // The account goes in front of the source, as neither contains a space.
+    let source = match &entry.account {
+        Some(account) => format!("{account} {}", entry.source),
+        None => entry.source.clone(),
+    };
+    let content = [&*source, &*entry.command, &*entry.text].join("\0");
     let content = vault.seal(&seal_context(channel, entry.id), &content)?;
     tx.prepare_cached(
         "INSERT INTO messages (id, channel, expires, until_seen, content)
@@ -695,6 +838,7 @@ mod tests {
     fn entry(id: MessageId, expires: i64, until_seen: bool) -> Entry {
         Entry {
             id,
+            account: None,
             source: "a!b@c".into(),
             command: "PRIVMSG".into(),
             text: format!("message {id}"),
@@ -752,6 +896,69 @@ mod tests {
         history.remove_reader("#c", "alice");
         history.add_reader("#c", "alice", 3);
         assert!(missed(&history, "alice", 10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn conversations_are_kept_if_both_want_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || database::open(&dir.path().join("test.db")).unwrap();
+        let (mut history, writer, _) = History::start(open(), test_vault(), 0).unwrap();
+        let choose = |history: &mut History, account: &str, minutes: Option<u64>, until_seen| {
+            let retention = minutes.map(|m| Duration::from_secs(m * 60));
+            let settings = Settings {
+                retention,
+                until_seen,
+            };
+            assert!(history.set_settings(account, settings, 1));
+        };
+        assert_eq!(history.between("alice", "bob"), None);
+        choose(&mut history, "alice", Some(10), false);
+        assert_eq!(history.between("alice", "bob"), None);
+        choose(&mut history, "bob", Some(5), true);
+        let kept = Some((Duration::from_secs(300), true));
+        assert_eq!(history.between("bob", "alice"), kept);
+
+        let private = |id, from: &str| Entry {
+            account: Some(from.into()),
+            ..entry(id, 100, false)
+        };
+        let missed = |history: &History, account: &str| -> Vec<MessageId> {
+            let entries = history.missed("alice bob", account, 10);
+            entries.iter().map(|entry| entry.id).collect()
+        };
+        assert!(history.record_private("alice", "bob", private(2, "alice")));
+        assert!(history.record_private("bob", "alice", private(3, "bob")));
+        assert!(history.record_private("alice", "bob", private(4, "alice")));
+        assert_eq!(missed(&history, "alice"), [3, 4], "an answer is missing");
+        assert_eq!(missed(&history, "bob"), [2, 3, 4]);
+        drop(history);
+        writer.await.unwrap();
+
+        let (mut history, _writer, _) = History::start(open(), test_vault(), 10).unwrap();
+        assert_eq!(history.between("bob", "alice"), kept);
+        assert_eq!(missed(&history, "bob"), [2, 3, 4]);
+        let first = history.missed("alice bob", "bob", 10)[0].clone();
+        assert_eq!(first, private(2, "alice"));
+        assert_eq!(history.conversations("bob"), ["alice bob"]);
+        history.drop_conversations("bob");
+        assert!(history.is_empty() && history.conversations("alice").is_empty());
+
+        // Nothing is left of a conversation whose messages have expired.
+        history.record_private("bob", "alice", private(5, "bob"));
+        history.sweep(99, |_| true);
+        assert_eq!(history.conversations("bob").len(), 1);
+        history.sweep(100, |_| true);
+        assert!(history.conversations("bob").is_empty() && history.rooms.is_empty());
+
+        for n in 0..MAX_CONVERSATIONS {
+            assert!(history.record_private("bob", &format!("p{n}"), private(200, "bob")));
+        }
+        assert!(!history.record_private("carol", "bob", private(300, "carol")));
+        history.add_reader("#c", "bob", 1);
+        assert!(
+            history.rooms.contains_key("#c"),
+            "channels count separately"
+        );
     }
 
     #[tokio::test]

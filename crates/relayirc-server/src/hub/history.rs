@@ -71,6 +71,7 @@ impl Hub {
         if let Some(retention) = channel.retention {
             let entry = Entry {
                 id,
+                account: None,
                 source,
                 command: command.into(),
                 text: text.into(),
