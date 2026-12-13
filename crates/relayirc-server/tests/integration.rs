@@ -615,6 +615,63 @@ async fn smaller_capabilities() {
 }
 
 #[tokio::test]
+async fn monitoring_people() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut eve = Client::register(&server, "eve").await;
+    let bob = Client::register(&server, "bob").await;
+    eve.ask("CAP REQ :extended-monitor away-notify account-notify")
+        .await;
+    assert_eq!(eve.ask("MONITOR").await.command, "461");
+    eve.send("MONITOR + Bob,alice,bob,not*valid").await;
+    let seen = eve.pending().await;
+    assert_eq!(
+        summary(&seen),
+        ["730 eve bob!~bob@127.0.0.1", "731 eve alice"]
+    );
+    bob.quit().await;
+    assert_eq!(summary(&[eve.recv().await]), ["731 eve bob"]);
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    for expected in ["730 eve alice!~alice@127.0.0.1", "ACCOUNT alice"] {
+        assert_eq!(summary(&[eve.recv().await]), [expected]);
+    }
+    alice.ask("AWAY :lunch").await;
+    assert_eq!(summary(&[eve.recv().await]), ["AWAY lunch"]);
+    // Another device changes nothing, and neither does the case.
+    let phone = Client::device(&server, "alice", "alice").await;
+    eve.until("AWAY").await;
+    phone.quit().await;
+    eve.until("AWAY").await;
+    alice.send("NICK ALICE\r\nNICK bob").await;
+    alice.until("NICK").await;
+    alice.until("NICK").await;
+    let seen = eve.pending().await;
+    assert_eq!(
+        summary(&seen),
+        ["731 eve ALICE", "730 eve bob!~alice@127.0.0.1"]
+    );
+
+    eve.send("MONITOR - BOB\r\nMONITOR L").await;
+    assert_eq!(
+        summary(&eve.pending().await),
+        ["732 eve alice", "733 eve End of MONITOR list"]
+    );
+    eve.send("MONITOR C\r\nMONITOR S").await;
+    assert!(eve.pending().await.is_empty());
+    let many: Vec<String> = (0..101).map(|n| format!("someone{n}")).collect();
+    for names in many.chunks(40) {
+        eve.send(&format!("MONITOR + {}", names.join(","))).await;
+    }
+    let seen = eve.pending().await;
+    assert_eq!(seen.last().unwrap().command, "734");
+    assert_eq!(seen.last().unwrap().params[1..3], ["100", "someone100"]);
+    let offline = seen.iter().filter(|m| m.command == "731");
+    let offline: usize = offline.map(|m| m.params[1].split(',').count()).sum();
+    assert_eq!(offline, 100);
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

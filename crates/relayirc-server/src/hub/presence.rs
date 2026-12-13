@@ -55,13 +55,14 @@ impl Hub {
         {
             user.away = away;
             if user.registered {
-                self.notify_away(id, &self.peers(id));
+                let audience = self.with_monitors(id, self.devices(&self.peers(id)));
+                self.notify_away(id, audience);
             }
         }
     }
 
     /// Tells those who asked for it whether a user is away.
-    fn notify_away<'a>(&mut self, id: UserId, audience: impl IntoIterator<Item = &'a UserId>) {
+    fn notify_away(&mut self, id: UserId, audience: Vec<ClientId>) {
         let Some(user) = self.users.get(&id) else {
             return;
         };
@@ -69,7 +70,7 @@ impl Hub {
         if let Some(reason) = &user.away {
             notice = notice.trailing(reason);
         }
-        let audience = self.with_cap(self.devices(audience), |caps| caps.away_notify);
+        let audience = self.with_cap(audience, |caps| caps.away_notify);
         self.broadcast(audience, &notice);
     }
 
@@ -79,7 +80,8 @@ impl Hub {
             && let Some(channel) = self.channels.get(key)
         {
             let others: Vec<UserId> = channel.members.keys().copied().collect();
-            self.notify_away(id, others.iter().filter(|&&member| member != id));
+            let others = others.iter().filter(|&&member| member != id);
+            self.notify_away(id, self.devices(others));
         }
     }
 
@@ -119,7 +121,8 @@ impl Hub {
         let notice = Message::new("ACCOUNT").from(user.prefix()).param(account);
         let mut audience = self.peers(id);
         audience.insert(id);
-        let audience = self.with_cap(self.devices(&audience), |caps| caps.account_notify);
+        let audience = self.with_monitors(id, self.devices(&audience));
+        let audience = self.with_cap(audience, |caps| caps.account_notify);
         self.broadcast(audience, &notice);
     }
 
@@ -148,7 +151,8 @@ impl Hub {
         let notice = Message::new("SETNAME").from(user.prefix()).trailing(name);
         let mut audience = self.peers(own);
         audience.insert(own);
-        let audience = self.with_cap(self.devices(&audience), |caps| caps.setname);
+        let audience = self.with_monitors(own, self.devices(&audience));
+        let audience = self.with_cap(audience, |caps| caps.setname);
         self.broadcast(audience, &notice);
     }
 

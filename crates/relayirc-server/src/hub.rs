@@ -12,6 +12,7 @@ mod channels;
 mod devices;
 mod history;
 mod messaging;
+mod monitor;
 mod operators;
 mod ownership;
 mod presence;
@@ -19,7 +20,7 @@ mod private;
 mod queries;
 mod registration;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -112,10 +113,11 @@ struct Caps {
     setname: bool,
     standard_replies: bool,
     cap_notify: bool,
+    extended_monitor: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 20] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -135,6 +137,7 @@ impl Caps {
         "setname",
         "standard-replies",
         "cap-notify",
+        "extended-monitor",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -166,6 +169,7 @@ impl Caps {
             "setname" => Some(&mut self.setname),
             "standard-replies" => Some(&mut self.standard_replies),
             "cap-notify" => Some(&mut self.cap_notify),
+            "extended-monitor" => Some(&mut self.extended_monitor),
             _ => None,
         }
     }
@@ -275,6 +279,8 @@ struct Client {
     /// Missed messages that a client using `CHATHISTORY` has yet to ask for, by
     /// channel. Meanwhile, the entry in `replayed` cannot be confirmed.
     unfetched: HashMap<String, HashSet<MessageId>>,
+    /// Nicknames this client wants to hear about, by key.
+    monitoring: BTreeMap<String, String>,
     connected: Instant,
     out: mpsc::Sender<Bytes>,
     close: watch::Sender<Option<Close>>,
@@ -300,6 +306,7 @@ impl Client {
             asked: 0,
             replayed: HashMap::new(),
             unfetched: HashMap::new(),
+            monitoring: BTreeMap::new(),
             connected: Instant::now(),
             out: new.out,
             close: new.close,
@@ -435,6 +442,8 @@ pub struct Hub {
     online: HashMap<String, UserId>,
     /// Case-folded name to channel. Every channel has at least one member.
     channels: HashMap<String, Channel>,
+    /// Who monitors a nickname, by its key.
+    monitors: HashMap<String, HashSet<ClientId>>,
     /// `None` if the server runs without a database.
     accounts: Option<Accounts>,
     history: Option<History>,
@@ -461,6 +470,7 @@ impl Hub {
             nicks: HashMap::new(),
             online: HashMap::new(),
             channels: HashMap::new(),
+            monitors: HashMap::new(),
             accounts,
             history: None,
             registry: None,
@@ -570,6 +580,7 @@ impl Hub {
             "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
             "AWAY" => self.away(id, args),
+            "MONITOR" => self.monitor(id, args),
             "SETNAME" => self.set_name(id, args),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
@@ -832,6 +843,7 @@ impl Hub {
     /// Closes a connection. With a user's last one, the user is gone.
     fn remove(&mut self, id: ClientId, reason: &str, drain: bool) {
         self.save_position(id);
+        self.clear_monitoring(id);
         let Some(client) = self.clients.remove(&id) else {
             return;
         };
@@ -877,6 +889,7 @@ impl Hub {
         if user.registered {
             let quit = Message::new("QUIT").from(user.prefix()).trailing(reason);
             self.broadcast(self.devices(&peers), &quit);
+            self.notify_monitors(user.nick(), None);
         }
     }
 

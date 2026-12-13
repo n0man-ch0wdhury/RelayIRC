@@ -4,6 +4,7 @@ use super::*;
 use crate::channel::{MAX_BANS, MAX_KEY_LEN, MAX_MASK_LEN};
 use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
 use crate::hub::messaging::MAX_TARGETS;
+use crate::hub::monitor::MAX_MONITORED;
 use crate::hub::presence::MAX_AWAY_LEN;
 use relayirc_proto::names::{MAX_CHANNEL_LEN, MAX_NICK_LEN};
 use relayirc_proto::{is_valid_nick, truncate_utf8};
@@ -167,6 +168,7 @@ impl Hub {
             return;
         }
         let old_prefix = user.prefix();
+        let renamed = irc_lower(user.nick()) != key;
         let registered = user.registered;
         if let Some(old) = user.nick.replace(nick.clone()) {
             self.release_nick(own, &old);
@@ -176,7 +178,13 @@ impl Hub {
             let mut audience = self.peers(own);
             audience.insert(own);
             let change = Message::new("NICK").from(old_prefix).trailing(nick);
+            let old = change.prefix.as_ref().map_or("", |prefix| &prefix.name);
             self.broadcast(self.devices(&audience), &change);
+            if renamed {
+                self.notify_monitors(old, None);
+                let prefix = self.prefix(id);
+                self.notify_monitors(nick, Some(&prefix));
+            }
         } else {
             self.try_register(id);
         }
@@ -254,7 +262,9 @@ impl Hub {
         user.signed_on = Utc::now().timestamp();
         user.last_spoke = Instant::now();
         self.registered += 1;
-        info!(id, client = user.prefix().to_string(), "registered");
+        let prefix = user.prefix();
+        info!(id, client = prefix.to_string(), "registered");
+        self.notify_monitors(&nick, Some(&prefix));
         self.welcome(id);
         self.send_motd(id);
         self.replay_private(id, false);
@@ -312,6 +322,7 @@ impl Hub {
                 format!("NAMELEN={MAX_REALNAME_LEN}"),
                 format!("AWAYLEN={MAX_AWAY_LEN}"),
                 format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),
+                format!("MONITOR={MAX_MONITORED}"),
                 "UTF8ONLY".into(),
                 "WHOX".into(),
             ],
