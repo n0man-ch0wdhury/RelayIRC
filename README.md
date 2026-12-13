@@ -52,7 +52,16 @@ with `--account <name>` and it asks for the password. Other clients can use SASL
 `/quote REGISTER * * <password>` to create an account.
 
 Accounts are only offered over TLS, or to clients on the same machine, so that passwords cannot be
-overheard. Keep a copy of the database file: there is no password reset yet.
+overheard. Keep a copy of the database file.
+
+`/passwd <new password>` changes your password and disconnects your other sessions. If someone has
+forgotten theirs, reset it on the server, which can keep running:
+
+```sh
+./target/release/relayirc-server --db irc.db set-password alice
+```
+
+A reset does not disconnect sessions that are already logged in.
 
 ### TLS with a self-signed certificate
 
@@ -79,7 +88,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
 | `/list`, `/names [#channel]` | List channels; refresh members |
-| `/register <password>` | Create an account for your nickname |
+| `/register <password>`, `/passwd <new password>` | Create an account for your nickname; change its password |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
 | `/quit [reason]`, `/help` | Exit; show commands |
 
@@ -159,7 +168,7 @@ is forbidden.
 
 ## Not included
 
-Message history, password changes and resets, server-to-server links, and server operators.
+Message history, server-to-server links, and server operators.
 
 ## License
 

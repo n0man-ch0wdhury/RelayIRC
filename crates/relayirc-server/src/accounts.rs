@@ -21,6 +21,26 @@ use crate::hub::{ClientId, HubEvent};
 
 /// Bumped whenever the tables change.
 const SCHEMA_VERSION: i64 = 1;
+const MIN_PASSWORD_LEN: usize = 8;
+pub const MAX_PASSWORD_LEN: usize = 300;
+
+/// Why a new password is not acceptable, as an IRCv3 code and an explanation.
+pub fn password_problem(password: &str) -> Option<(&'static str, &'static str)> {
+    if password.len() < MIN_PASSWORD_LEN {
+        Some(("WEAK_PASSWORD", "Use at least 8 characters"))
+    } else if password.len() > MAX_PASSWORD_LEN {
+        Some(("UNACCEPTABLE_PASSWORD", "Use at most 300 bytes"))
+    } else {
+        None
+    }
+}
+
+fn hash(password: &str) -> Result<String> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|error| anyhow!("cannot hash password: {error}"))
+}
 
 pub struct AccountStore {
     db: Connection,
@@ -74,16 +94,26 @@ impl AccountStore {
 
     /// Creates an account. Returns false if the name is taken.
     pub fn register(&self, name: &str, password: &str) -> Result<bool> {
-        let hash = Argon2::default()
-            .hash_password(password.as_bytes())
-            .map_err(|error| anyhow!("cannot hash password: {error}"))?
-            .to_string();
         let inserted = self.db.execute(
             "INSERT INTO accounts (key, name, password_hash, created_at)
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key) DO NOTHING",
-            params![irc_lower(name), name, hash, Utc::now().timestamp()],
+            params![
+                irc_lower(name),
+                name,
+                hash(password)?,
+                Utc::now().timestamp()
+            ],
         )?;
         Ok(inserted == 1)
+    }
+
+    /// Replaces a password. Returns false if there is no such account.
+    pub fn set_password(&self, name: &str, password: &str) -> Result<bool> {
+        let updated = self.db.execute(
+            "UPDATE accounts SET password_hash = ?2 WHERE key = ?1",
+            params![irc_lower(name), hash(password)?],
+        )?;
+        Ok(updated == 1)
     }
 
     /// Checks a password, returning the account's name if it is right.
@@ -123,6 +153,7 @@ pub struct Job {
 pub enum Action {
     Login,
     Register,
+    ChangePassword,
 }
 
 #[derive(Debug)]
@@ -135,6 +166,8 @@ pub enum Outcome {
     /// Something went wrong on our side.
     LoginFailed,
     RegisterFailed(String),
+    PasswordChanged(String),
+    PasswordChangeFailed(String),
 }
 
 /// The hub's view of the accounts.
@@ -180,6 +213,14 @@ impl AccountStore {
                     Outcome::LoginFailed
                 }
             },
+            Action::ChangePassword => match self.set_password(&name, &password) {
+                Ok(true) => Outcome::PasswordChanged(name),
+                Ok(false) => Outcome::PasswordChangeFailed(name),
+                Err(error) => {
+                    error!(%error, "password change failed");
+                    Outcome::PasswordChangeFailed(name)
+                }
+            },
             Action::Register => match self.register(&name, &password) {
                 Ok(true) => Outcome::Registered(name),
                 Ok(false) => Outcome::NameTaken(name),
@@ -214,6 +255,16 @@ mod tests {
             store.keys().unwrap(),
             HashSet::from(["alice{1}".to_owned()])
         );
+    }
+
+    #[test]
+    fn changing_a_password() {
+        let store = store();
+        assert!(!store.set_password("alice", "new password").unwrap());
+        store.register("Alice", "old password").unwrap();
+        assert!(store.set_password("ALICE", "new password").unwrap());
+        assert!(store.verify("alice", "old password").unwrap().is_none());
+        assert!(store.verify("alice", "new password").unwrap().is_some());
     }
 
     #[test]

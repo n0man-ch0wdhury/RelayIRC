@@ -51,6 +51,7 @@ The last two are offered only if the server has a database and the client uses T
 | `USER <user> <mode> <unused> <realname>` | Shown as `~user`, since it is not verified |
 | `AUTHENTICATE <mechanism or data>` | Before or after registration |
 | `REGISTER <account> <email> <password>` | The account is `*` or the current nickname; the email is ignored |
+| `PASSWD <new password>` | Changes the password of the account one is logged in to. Specific to RelayIRC |
 | `PING <token>`, `PONG` | |
 | `QUIT [reason]` | |
 | `JOIN <#a[,#b]>` | `JOIN 0` leaves every channel. The creator becomes operator |
@@ -86,11 +87,15 @@ Creating an account is answered with `REGISTER SUCCESS <account> <text>` and `90
 `ALREADY_AUTHENTICATED`, `ACCOUNT_NAME_MUST_BE_NICK`, `ACCOUNT_EXISTS`, `WEAK_PASSWORD` (under 8 bytes),
 `UNACCEPTABLE_PASSWORD` (over 300) and `TEMPORARILY_UNAVAILABLE`.
 
+`PASSWD` is answered in the same two forms, with `PASSWD` in place of `REGISTER` and the additional code
+`NOT_LOGGED_IN`. It does not ask for the current password, so a logged-in session is enough to change it.
+All other sessions of the account are disconnected.
+
 A nickname that belongs to an account gives `433` to everyone else. The owner, once logged in, can take it
 with `NICK` even if it is in use; the other session is disconnected.
 
-Three failed logins end the connection. Each address, or /64 network for IPv6, has ten failed logins and
-registrations per ten minutes.
+Three failed logins end the connection. Each address, or /64 network for IPv6, has ten failed logins,
+registrations and password changes per ten minutes.
 
 ## Channel modes
 
@@ -165,4 +170,5 @@ A channel ceases to exist when its last member leaves. Operator status is not pa
 ## Disconnection
 
 The server's last line is `ERROR :<reason>`: `Quit: ...`, `Ping timeout`, `Max SendQ exceeded`,
-`Registration timeout`, `Bad password`, `Too many failed logins`, `Replaced by the account owner`, `Line too long`, `Server full` or `Server shutting down`.
+`Registration timeout`, `Bad password`, `Too many failed logins`, `Replaced by the account owner`,
+`Password changed`, `Line too long`, `Server full` or `Server shutting down`.

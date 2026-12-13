@@ -381,6 +381,7 @@ impl Hub {
             "USER" => self.user(id, args),
             "AUTHENTICATE" => self.authenticate(id, args),
             "REGISTER" => self.register(id, args),
+            "PASSWD" => self.change_password(id, args),
             "PING" => self.ping(id, args),
             "PONG" => {}
             "QUIT" => {

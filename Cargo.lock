@@ -1715,6 +1715,7 @@ dependencies = [
  "futures-util",
  "rcgen",
  "relayirc-proto",
+ "rpassword",
  "rusqlite",
  "rustls",
  "tempfile",

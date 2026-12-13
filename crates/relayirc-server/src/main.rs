@@ -1,11 +1,13 @@
 //! Command-line entry point for the RelayIRC server.
 
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use relayirc_server::accounts::{AccountStore, password_problem};
 use relayirc_server::{Config, Server, tls};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -15,6 +17,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "relayirc-server", version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Plaintext listen address
     #[arg(long, default_value = "127.0.0.1:6667")]
     bind: SocketAddr,
@@ -82,6 +87,16 @@ struct Args {
     pong_timeout: u64,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Replace the password of an account, for someone who has forgotten it.
+    /// Works while the server is running. Needs --db
+    SetPassword {
+        /// Account name
+        account: String,
+    },
+}
+
 impl Args {
     fn config(&self) -> Result<Config> {
         for (flag, value) in [
@@ -119,6 +134,35 @@ impl Args {
     }
 }
 
+/// Asks for a new password, or reads one line if input is not a terminal.
+fn read_new_password(account: &str) -> Result<String> {
+    if !io::stdin().is_terminal() {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    let password = rpassword::prompt_password(format!("New password for {account}: "))?;
+    let repeated = rpassword::prompt_password("Repeat it: ")?;
+    ensure!(password == repeated, "the passwords do not match");
+    Ok(password)
+}
+
+fn set_password(db: &Path, account: &str) -> Result<()> {
+    // Opening would create it, and then report a missing account instead.
+    ensure!(db.exists(), "there is no database at {}", db.display());
+    let store = AccountStore::open(db)?;
+    let password = read_new_password(account).context("cannot read the password")?;
+    if let Some((_, problem)) = password_problem(&password) {
+        bail!("{problem}");
+    }
+    ensure!(
+        store.set_password(account, &password)?,
+        "there is no account named '{account}'"
+    );
+    println!("Password changed.");
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn termination() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -137,6 +181,10 @@ async fn termination() -> std::io::Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::SetPassword { account }) = &args.command {
+        let db = args.db.as_deref().context("--db is required")?;
+        return set_password(db, account);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
