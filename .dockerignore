@@ -3,3 +3,4 @@
 !Cargo.lock
 !clippy.toml
 !crates
+**/node_modules

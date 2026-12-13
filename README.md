@@ -287,6 +287,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+The web client has tests of its own. The second set opens it in real browsers:
+
+```sh
+node --test crates/relayirc-server/tests/web/irc.test.mjs
+
+cargo build -p relayirc-server
+cd crates/relayirc-server/tests/browser
+npm ci && npx playwright install chromium firefox webkit
+npm test
+```
+
 Clippy is configured to reject `unwrap`, `expect`, `panic!` and `todo!` outside tests, and `unsafe`
 is forbidden.
 
