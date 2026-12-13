@@ -517,6 +517,56 @@ async fn secret_channels_are_hidden_from_outsiders() {
 }
 
 #[tokio::test]
+async fn channels_with_a_password_or_a_limit() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#k").await;
+    for bad in ["a,b", "*", "0123456789012345678901234567890"] {
+        let fail = op.ask(&format!("MODE #k +k {bad}")).await;
+        assert_eq!((&*fail.command, &*fail.params[2]), ("696", "k"));
+    }
+    for bad in ["0", "-1", "many", "99999999999"] {
+        assert_eq!(op.ask(&format!("MODE #k +l {bad}")).await.command, "696");
+    }
+    assert_eq!(op.ask("MODE #k +k").await.command, "461");
+    assert_eq!(
+        op.ask("MODE #k +kl sesame 2").await.params,
+        ["#k", "+kl", "sesame", "2"]
+    );
+    assert_eq!(
+        op.ask("MODE #k").await.params[2..],
+        ["+ntkl", "sesame", "2"]
+    );
+    op.recv().await;
+
+    let mut bob = Client::register(&server, "bob").await;
+    assert_eq!(bob.ask("MODE #k").await.params[2..], ["+ntkl", "*", "2"]);
+    bob.recv().await;
+    assert_eq!(bob.ask("JOIN #k").await.command, "475");
+    assert_eq!(bob.ask("JOIN #k Sesame").await.command, "475");
+    bob.send("JOIN #open,#k x,sesame").await;
+    assert_eq!(bob.until("JOIN").await.params, ["#open"]);
+    assert_eq!(bob.until("JOIN").await.params, ["#k"]);
+
+    let mut carol = Client::register(&server, "carol").await;
+    assert_eq!(carol.ask("JOIN #k sesame").await.command, "471");
+    op.send("INVITE carol #k").await;
+    assert_eq!(carol.recv().await.command, "INVITE");
+    assert_eq!(carol.ask("JOIN #k").await.command, "471");
+    op.send("MODE #k +l 3").await;
+    op.until("MODE").await;
+    assert_eq!(carol.ask("JOIN #k").await.command, "JOIN", "invited");
+    carol.send("QUIT").await;
+    bob.until("QUIT").await;
+    op.until("QUIT").await;
+    assert_eq!(
+        op.ask("MODE #k -kl sesame").await.params,
+        ["#k", "-kl", "*"]
+    );
+    let mut dave = Client::register(&server, "dave").await;
+    assert_eq!(dave.ask("JOIN #k").await.command, "JOIN");
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

@@ -53,6 +53,8 @@ struct Registered {
     created_at: i64,
     /// The simple modes as letters.
     modes: String,
+    password: Option<String>,
+    limit: Option<u32>,
     topic: Option<Topic>,
     bans: Vec<Ban>,
     used: i64,
@@ -169,6 +171,8 @@ impl Registry {
         channel.name.clone_from(&saved.name);
         channel.created_at = saved.created_at;
         channel.ownership = Some(saved.ownership.clone());
+        channel.key.clone_from(&saved.password);
+        channel.limit = saved.limit;
         channel.topic.clone_from(&saved.topic);
         channel.bans.clone_from(&saved.bans);
         for letter in SAVED_MODES {
@@ -196,6 +200,8 @@ impl Registry {
                 .into_iter()
                 .filter(|&letter| modes.flag_mut(letter).is_some_and(|on| *on))
                 .collect(),
+            password: channel.key.clone(),
+            limit: channel.limit,
             topic: channel.topic.clone(),
             bans: channel.bans.clone(),
             used: now,
@@ -242,7 +248,8 @@ const SAVED_MODES: [char; 5] = ['i', 'm', 'n', 's', 't'];
 fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
     let mut channels = HashMap::new();
     let mut query = db.prepare(
-        "SELECT channel, name, owner, created_at, modes, topic, topic_by, topic_at, used
+        "SELECT channel, name, owner, created_at, modes, topic, topic_by, topic_at, used,
+                password, member_limit
          FROM channels",
     )?;
     let mut rows = query.query([])?;
@@ -263,6 +270,8 @@ fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
             },
             created_at: row.get(3)?,
             modes: row.get(4)?,
+            password: row.get(9)?,
+            limit: row.get(10)?,
             topic,
             bans: Vec::new(),
             used: row.get(8)?,
@@ -309,8 +318,9 @@ fn write(tx: &Transaction, save: &Save) -> Result<()> {
             let topic = channel.topic.as_ref();
             tx.prepare_cached(
                 "INSERT INTO channels (channel, name, owner, created_at, modes,
-                                       topic, topic_by, topic_at, used)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                       topic, topic_by, topic_at, used,
+                                       password, member_limit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?
             .execute(params![
                 key,
@@ -321,7 +331,9 @@ fn write(tx: &Transaction, save: &Save) -> Result<()> {
                 topic.map(|t| &t.text),
                 topic.map(|t| &t.set_by),
                 topic.map(|t| t.set_at),
-                channel.used
+                channel.used,
+                channel.password,
+                channel.limit
             ])?;
             for account in &channel.ownership.operators {
                 tx.prepare_cached(
@@ -416,6 +428,8 @@ mod tests {
             set_at: 6,
         });
         channel.modes.invite_only = true;
+        channel.key = Some("pass".into());
+        channel.limit = Some(7);
         channel.modes.no_external = false;
         for mask in ["z!*@*", "a!*@*"] {
             channel.bans.push(Ban {

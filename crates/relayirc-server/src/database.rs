@@ -16,7 +16,7 @@ const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -88,6 +88,8 @@ const MIGRATIONS: [&str; 7] = [
     // ones, so they get nothing from before what they have received last.
     "ALTER TABLE readers ADD COLUMN since INTEGER NOT NULL DEFAULT 0;
     UPDATE readers SET since = seen;",
+    "ALTER TABLE channels ADD COLUMN password TEXT;
+    ALTER TABLE channels ADD COLUMN member_limit INTEGER;",
 ];
 
 /// Opens the database, creating or upgrading it if necessary.

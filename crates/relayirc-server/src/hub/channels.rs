@@ -2,7 +2,9 @@
 //! `INVITE`.
 
 use super::*;
-use crate::channel::{Ban, JoinDenied, MAX_BANS, MAX_MASK_LEN, Member, Topic, normalize_mask};
+use crate::channel::{
+    Ban, JoinDenied, MAX_BANS, MAX_MASK_LEN, Member, Topic, is_valid_key, normalize_mask,
+};
 use crate::history::{format_retention, parse_retention};
 use relayirc_proto::{is_valid_channel, truncate_utf8};
 
@@ -27,12 +29,14 @@ impl Hub {
             }
             return;
         }
+        // Passwords belong to the channels at the same places.
+        let mut passwords = args.get(1).map_or("", String::as_str).split(',');
         for name in names.split(',').filter(|n| !n.is_empty()) {
-            self.join_one(id, name);
+            self.join_one(id, name, passwords.next());
         }
     }
 
-    fn join_one(&mut self, id: ClientId, name: &str) {
+    fn join_one(&mut self, id: ClientId, name: &str, password: Option<&str>) {
         if !is_valid_channel(name) {
             return self.error(id, ERR_NOSUCHCHANNEL, &[name], "No such channel");
         }
@@ -64,7 +68,7 @@ impl Hub {
             return;
         };
         let empty = channel.members.is_empty();
-        if let Err(denied) = channel.check_join(own, &hostmask)
+        if let Err(denied) = channel.check_join(own, &hostmask, password)
             && !exempt
         {
             if empty {
@@ -73,6 +77,8 @@ impl Hub {
             let (code, text) = match denied {
                 JoinDenied::InviteOnly => (ERR_INVITEONLYCHAN, "Cannot join channel (+i)"),
                 JoinDenied::Banned => (ERR_BANNEDFROMCHAN, "Cannot join channel (+b)"),
+                JoinDenied::WrongKey => (ERR_BADCHANNELKEY, "Cannot join channel (+k)"),
+                JoinDenied::Full => (ERR_CHANNELISFULL, "Cannot join channel (+l)"),
             };
             return self.error(id, code, &[name], text);
         }
@@ -318,7 +324,9 @@ impl Hub {
             if let Some(key) = self.require_channel(id, name) {
                 let channel = &self.channels[&key];
                 let mut reply = self.reply(id);
-                let modes = channel.mode_params();
+                let member = self.user_id(id);
+                let member = member.is_some_and(|user| channel.members.contains_key(&user));
+                let modes = channel.mode_params(member || self.is_server_operator(id));
                 let mut row = vec![channel.name.as_str()];
                 row.extend(modes.iter().map(String::as_str));
                 reply.numeric(RPL_CHANNELMODEIS, &row, None);
@@ -384,6 +392,32 @@ impl Hub {
                         None
                     }
                 },
+                'k' if !adding => {
+                    // Clients always send a parameter, but it need not be right.
+                    params.next();
+                    let channel = self.channels.get_mut(&key);
+                    let password = channel.and_then(|c| c.key.take());
+                    password.map(|_| Some("*".into()))
+                }
+                'k' => match params.next() {
+                    Some(password) => self.set_key(id, &key, password),
+                    None => {
+                        self.need_more_params(id, "MODE");
+                        None
+                    }
+                },
+                'l' if !adding => self
+                    .channels
+                    .get_mut(&key)
+                    .and_then(|c| c.limit.take())
+                    .map(|_| None),
+                'l' => match params.next() {
+                    Some(limit) => self.set_limit(id, &key, limit),
+                    None => {
+                        self.need_more_params(id, "MODE");
+                        None
+                    }
+                },
                 'b' => match params.next() {
                     Some(mask) => self.set_ban(id, &key, adding, mask),
                     None => {
@@ -443,6 +477,32 @@ impl Hub {
         let text = "is unknown mode char to me";
         self.error(id, ERR_UNKNOWNMODE, &[&letter], text);
         None
+    }
+
+    /// Applies `+k`, with the same return convention as `set_member_mode`.
+    fn set_key(&mut self, id: ClientId, key: &str, password: &str) -> Option<Option<String>> {
+        let channel = self.channels.get_mut(key)?;
+        if !is_valid_key(password) {
+            let name = channel.name.clone();
+            let text = "Use up to 30 characters, without commas";
+            self.error(id, ERR_INVALIDMODEPARAM, &[&name, "k", "*"], text);
+            return None;
+        }
+        let old = channel.key.replace(password.into());
+        (old.as_deref() != Some(password)).then(|| Some(password.into()))
+    }
+
+    /// Applies `+l`, with the same return convention.
+    fn set_limit(&mut self, id: ClientId, key: &str, limit: &str) -> Option<Option<String>> {
+        let channel = self.channels.get_mut(key)?;
+        let Some(number) = limit.parse().ok().filter(|&n| n > 0) else {
+            let name = channel.name.clone();
+            let text = "Use a number from 1";
+            self.error(id, ERR_INVALIDMODEPARAM, &[&name, "l", limit], text);
+            return None;
+        };
+        let old = channel.limit.replace(number);
+        (old != Some(number)).then(|| Some(number.to_string()))
     }
 
     /// Applies `+H`, with the same return convention as `set_member_mode`.

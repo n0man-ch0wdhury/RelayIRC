@@ -10,6 +10,7 @@ use crate::hub::UserId;
 
 pub const MAX_BANS: usize = 100;
 pub const MAX_MASK_LEN: usize = 100;
+pub const MAX_KEY_LEN: usize = 30;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Member {
@@ -116,6 +117,8 @@ impl Ownership {
 pub enum JoinDenied {
     InviteOnly,
     Banned,
+    WrongKey,
+    Full,
 }
 
 #[derive(Debug)]
@@ -125,6 +128,10 @@ pub struct Channel {
     pub created_at: i64,
     pub topic: Option<Topic>,
     pub modes: Modes,
+    /// `+k`: the password for joining.
+    pub key: Option<String>,
+    /// `+l`: how many members there may be.
+    pub limit: Option<u32>,
     /// `+H`: how long messages are kept for members who are away.
     pub retention: Option<Duration>,
     /// `None` unless registered.
@@ -149,6 +156,8 @@ impl Channel {
                 topic_lock: true,
                 until_seen: false,
             },
+            key: None,
+            limit: None,
             retention: None,
             ownership: None,
             bans: Vec::new(),
@@ -161,14 +170,26 @@ impl Channel {
         self.members.get(&id).is_some_and(|m| m.op)
     }
 
-    /// The channel's modes as reported by `MODE`: letters, then parameters.
-    pub fn mode_params(&self) -> Vec<String> {
+    /// The channel's modes as reported by `MODE`: letters, then parameters. The
+    /// key is only for members.
+    pub fn mode_params(&self, show_key: bool) -> Vec<String> {
         let registered = if self.ownership.is_some() { "r" } else { "" };
-        let modes = format!("{}{registered}", self.modes);
-        match self.retention {
-            Some(time) => vec![format!("{modes}H"), format_retention(time)],
-            None => vec![modes],
+        let mut modes = vec![format!("{}{registered}", self.modes)];
+        let key = self.key.as_ref();
+        for (letter, param) in [
+            (
+                'k',
+                key.map(|key| if show_key { key } else { "*" }.to_owned()),
+            ),
+            ('l', self.limit.map(|limit| limit.to_string())),
+            ('H', self.retention.map(format_retention)),
+        ] {
+            if let Some(param) = param {
+                modes[0].push(letter);
+                modes.push(param);
+            }
         }
+        modes
     }
 
     /// `hostmask` is the user's full `nick!user@host`.
@@ -181,12 +202,24 @@ impl Channel {
         }
     }
 
-    /// An invitation overrides `+i` but not a ban.
-    pub fn check_join(&self, id: UserId, hostmask: &str) -> Result<(), JoinDenied> {
+    /// An invitation overrides `+i` and `+k`, but neither a ban nor the limit, as
+    /// any member can invite.
+    pub fn check_join(
+        &self,
+        id: UserId,
+        hostmask: &str,
+        key: Option<&str>,
+    ) -> Result<(), JoinDenied> {
+        let invited = self.invited.contains(&id);
+        let full = |limit| self.members.len() >= limit as usize;
         if self.is_banned(hostmask) {
             Err(JoinDenied::Banned)
-        } else if self.modes.invite_only && !self.invited.contains(&id) {
+        } else if self.modes.invite_only && !invited {
             Err(JoinDenied::InviteOnly)
+        } else if self.key.is_some() && self.key.as_deref() != key && !invited {
+            Err(JoinDenied::WrongKey)
+        } else if self.limit.is_some_and(full) {
+            Err(JoinDenied::Full)
         } else {
             Ok(())
         }
@@ -199,6 +232,15 @@ impl Channel {
             None => !self.modes.no_external && !self.modes.moderated && !self.is_banned(hostmask),
         }
     }
+}
+
+/// Whether a channel can have this password. It must fit a list of them as a
+/// parameter of `JOIN`.
+pub fn is_valid_key(key: &str) -> bool {
+    (1..=MAX_KEY_LEN).contains(&key.len())
+        && !key.starts_with(':')
+        && key != "*"
+        && !key.contains(|c: char| c == ',' || c.is_whitespace() || c.is_control())
 }
 
 /// Expands shorthand ban masks to `nick!user@host` form.
@@ -319,6 +361,9 @@ mod tests {
             "bans are case-insensitive"
         );
         assert!(c.can_speak(UserId(2), "a!b@c"), "voice overrides a ban");
-        assert_eq!(c.check_join(UserId(3), "a!b@c"), Err(JoinDenied::Banned));
+        assert_eq!(
+            c.check_join(UserId(3), "a!b@c", None),
+            Err(JoinDenied::Banned)
+        );
     }
 }

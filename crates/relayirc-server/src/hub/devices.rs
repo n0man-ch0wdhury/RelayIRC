@@ -44,15 +44,16 @@ impl Hub {
             return;
         };
         let old_prefix = guest.prefix();
-        let mut channels: Vec<String> = guest
+        let mut channels: Vec<(String, Option<String>)> = guest
             .channels
             .iter()
-            .filter_map(|key| Some(self.channels.get(key)?.name.clone()))
+            .filter_map(|key| self.channels.get(key))
+            .map(|channel| (channel.name.clone(), channel.key.clone()))
             .collect();
         channels.sort_unstable();
 
         let mut reply = self.reply(id);
-        for channel in &channels {
+        for (channel, _) in &channels {
             reply.message(&Message::new("PART").from(old_prefix.clone()).param(channel));
         }
         if let Some(nick) = self.users.get(&user).map(User::nick)
@@ -70,8 +71,9 @@ impl Hub {
         self.add_device(id, user);
         self.show_state(id);
         // Under the rules for the user, who may be banned there, for example.
-        for channel in channels {
-            self.join(id, &[channel]);
+        for (channel, key) in channels {
+            let args: Vec<String> = [channel].into_iter().chain(key).collect();
+            self.join(id, &args);
         }
         self.replay_private(id, true);
     }
