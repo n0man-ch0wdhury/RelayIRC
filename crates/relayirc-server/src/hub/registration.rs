@@ -1,7 +1,7 @@
 //! Connection registration: `CAP`, `PASS`, `NICK`, `USER`, `PING`.
 
 use super::*;
-use crate::channel::{MAX_BANS, MAX_MASK_LEN};
+use crate::channel::{MAX_BANS, MAX_KEY_LEN, MAX_MASK_LEN};
 use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
 use crate::hub::messaging::MAX_TARGETS;
 use crate::hub::presence::MAX_AWAY_LEN;
@@ -285,9 +285,9 @@ impl Hub {
         let optional = |on: bool, letters: &'static str| if on { letters } else { "" };
         let (a, r) = (optional(owners, "a"), optional(owners, "r"));
         let (d, h) = (optional(history, "D"), optional(history, "H"));
-        let modes = format!("{d}{h}{a}bimno{r}tv");
+        let modes = format!("{d}{h}{a}biklmno{r}stv");
         // Lists, then modes with a parameter always, when set, and never.
-        let groups = format!("CHANMODES={a}b,,{h},{d}imn{r}t");
+        let groups = format!("CHANMODES={a}b,k,{h}l,{d}imn{r}st");
         reply.numeric(RPL_MYINFO, &[server_name, version, "io", &modes], None);
         for tokens in [
             vec![
@@ -305,6 +305,7 @@ impl Hub {
                 format!("USERLEN={MAX_USER_LEN}"),
                 format!("CHANNELLEN={MAX_CHANNEL_LEN}"),
                 format!("TOPICLEN={MAX_TOPIC_LEN}"),
+                format!("KEYLEN={MAX_KEY_LEN}"),
                 format!("KICKLEN={MAX_KICK_LEN}"),
                 format!("AWAYLEN={MAX_AWAY_LEN}"),
                 format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),

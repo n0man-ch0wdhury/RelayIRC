@@ -277,3 +277,49 @@ test('private conversations', () => {
   assert.deepEqual(bob.lines.map((l) => l.text).filter((t) => t !== 'Disconnected'), ['old', 'new', 'from my phone', 'four', 'live']);
   assert.equal(bob.unread, 3);
 });
+
+test('channel passwords are remembered', () => {
+  const { client, feed, take } = joined();
+  client.input('/join #k wrong');
+  feed(':s 475 me #k :Cannot join channel (+k)');
+  client.input('/join #k');
+  client.input('/join #k pass');
+  assert.deepEqual(take(), ['JOIN #k wrong', 'JOIN #k', 'JOIN #k pass']);
+  feed(':me!u@h JOIN #k', ':op!u@h MODE #c +lk 5 new');
+  const again = () => {
+    client.closed();
+    client.opened();
+    feed('CAP * LS :', ':s 001 me :Welcome');
+    const joins = take().filter((line) => line.startsWith('JOIN'));
+    feed(':me!u@h JOIN #c', ':me!u@h JOIN #k', ':op!u@h MODE #c -k *', ':s 324 me #k +ntk changed');
+    return joins;
+  };
+  assert.deepEqual(again(), ['JOIN #c new', 'JOIN #k pass']);
+  assert.deepEqual(again(), ['JOIN #c', 'JOIN #k changed']);
+});
+
+test('ignoring people', () => {
+  const { client, feed } = joined();
+  const channel = client.active;
+  const texts = () => channel.lines.filter((l) => l.kind === 'message' && !l.hidden).map((l) => `${l.from}: ${l.text}`);
+  feed(':alice!u@h PRIVMSG #c :before', ':vic!u@h PRIVMSG #c :hello');
+  client.input('/ignore me');
+  assert.equal(last(channel).text, 'You cannot ignore yourself');
+  client.input('/ignore Alice');
+  channel.unread = 0;
+  feed(':alice!u@h PRIVMSG #c :me: look', ':alice!u@h PRIVMSG me :psst', ':alice!u@h NOTICE me :psst', ':alice!u@h INVITE me #x');
+  assert.deepEqual(texts(), ['vic: hello']);
+  assert.deepEqual([channel.unread, client.buffers.length], [0, 2]);
+
+  // Another name does not help, but whoever has it next is not to blame.
+  feed(':alice!u@h NICK carol', ':carol!u@h PRIVMSG #c :it is me');
+  assert.deepEqual(texts(), ['vic: hello']);
+  feed(':carol!u@h QUIT :bye', ':carol!u@h PRIVMSG #c :who?');
+  assert.deepEqual(texts(), ['vic: hello', 'carol: who?']);
+  assert.deepEqual([...client.ignored.values()], ['Alice']);
+
+  client.input('/unignore alice');
+  assert.deepEqual(texts().slice(0, 3), ['alice: before', 'vic: hello', 'alice: me: look']);
+  client.input('/unignore alice');
+  assert.equal(last(channel).text, 'alice is not ignored');
+});

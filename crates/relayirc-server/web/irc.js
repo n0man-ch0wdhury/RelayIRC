@@ -12,12 +12,15 @@ const FIRST_PAGE = 50;
 const PAGE = 100;
 const ACTION = '\x01ACTION ';
 
+const TEXTS = ['message', 'action', 'notice'];
+
 export const COMMANDS = {
   away: ['[reason]', 'mark yourself as away, or as back'],
   help: ['', 'show this list'],
   history: ['[on|off|time] [seen]', 'store private messages on the server, if the other person does too'],
+  ignore: ['[nick]', 'hide what someone writes, or list who is ignored'],
   invite: ['<nick> [#channel]', 'invite someone'],
-  join: ['<#channel> [key]', 'join a channel'],
+  join: ['<#channel> [password]', 'join a channel'],
   kick: ['[#channel] <nick> [reason]', 'remove someone'],
   kill: ['<nick> [reason]', 'disconnect someone from the server'],
   kline: ['[[time] <nick|address> [reason]]', 'ban from the server, or list such bans'],
@@ -31,6 +34,7 @@ export const COMMANDS = {
   quit: ['[reason]', 'disconnect'],
   register: ['<password>', 'create an account for your nickname'],
   topic: ['[#channel] [text]', 'show or change the topic'],
+  unignore: ['<nick>', 'show again what someone writes'],
   unkline: ['<address>', 'lift a server ban'],
   whois: ['<nick>', 'look someone up'],
 };
@@ -203,6 +207,8 @@ export class Client {
     this.wantedNick = options.nick;
     this.login = options.password ? { account: options.nick, password: options.password } : null;
     this.channels = [...options.channels];
+    /** People whose messages are hidden, by name. */
+    this.ignored = new Map((options.ignored ?? []).map((nick) => [lower(nick), nick]));
     this.server = new Buffer('Server', 'server');
     this.buffers = [this.server];
     this.active = this.server;
@@ -213,6 +219,8 @@ export class Client {
     this.lineId = 0;
     this.newPassword = null;
     this.rejoining = new Set();
+    /** Passwords of channels, by name, for joining again. Never saved. */
+    this.keys = new Map();
     /** We have been in our channels before. */
     this.returning = false;
     this.reset();
@@ -224,6 +232,8 @@ export class Client {
     this.caps = new Set();
     this.offered = new Set();
     this.absent = new Set();
+    /** Other names that ignored people have taken, and the name ignored. */
+    this.aliases = new Map();
     this.askedWho = new Set();
     this.inWhois = false;
     /**
@@ -320,17 +330,49 @@ export class Client {
     return line;
   }
 
-  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '' } = {}) {
+  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '', hidden = false } = {}) {
     return {
-      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid,
+      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid, hidden,
       own: same(from, this.nick),
     };
   }
 
-  count(buffer, { kind, own, highlight }) {
-    if (!['message', 'action', 'notice'].includes(kind) || own) return;
+  count(buffer, { kind, own, highlight, hidden }) {
+    if (!TEXTS.includes(kind) || own || hidden) return;
     buffer.unread += 1;
     buffer.highlight ||= highlight;
+  }
+
+  // --- Ignoring people
+
+  ignores(nick) {
+    return !same(nick, this.nick) && (this.ignored.has(lower(nick)) || this.aliases.has(lower(nick)));
+  }
+
+  ignore(nick, hide) {
+    const key = lower(nick);
+    if (hide && same(nick, this.nick)) throw new Error('You cannot ignore yourself');
+    if (hide) this.ignored.set(key, nick);
+    else if (this.ignores(nick)) {
+      this.ignored.delete(this.aliases.get(key) ?? key);
+      this.aliases.delete(key);
+    } else throw new Error(`${nick} is not ignored`);
+    for (const buffer of this.buffers) {
+      for (const line of buffer.lines) {
+        if (TEXTS.includes(line.kind) && same(line.from, nick)) line.hidden = hide;
+      }
+      buffer.revision += 1;
+    }
+    this.info(hide ? `You no longer see what ${nick} writes. /unignore ${nick} to undo this`
+      : `You see what ${nick} writes again`);
+  }
+
+  /**
+   * Once we cannot see them any more, anyone might take the other name of
+   * someone ignored.
+   */
+  forgetAlias(nick) {
+    if (!this.buffers.some((b) => b.members.has(lower(nick)))) this.aliases.delete(lower(nick));
   }
 
   // --- Earlier messages
@@ -428,6 +470,10 @@ export class Client {
     if (wanted) this.channels.push(name);
   }
 
+  join(name, key = this.keys.get(lower(name))) {
+    this.send('JOIN', name, ...(key ? [key] : []));
+  }
+
   /** Joins the channels we want, except those that our other devices have left. */
   joinChannels() {
     const restored = this.buffers.filter((b) => b.joined);
@@ -438,7 +484,7 @@ export class Client {
         const buffer = this.find(name);
         if (buffer) this.event(buffer, 'You left this channel on another device');
       } else {
-        this.send('JOIN', name);
+        this.join(name);
       }
     }
     if (!this.returning && restored.length && this.active === this.server) this.show(restored[0]);
@@ -495,6 +541,7 @@ export class Client {
           return this.close(channel);
         }
         channel.members.delete(key);
+        this.forgetAlias(from);
         return this.event(channel, `${from} left${inBrackets(arg(1))}`);
       case 'KICK':
         if (!channel) return;
@@ -505,12 +552,14 @@ export class Client {
           return this.error(`You were kicked by ${from}${inBrackets(arg(2))}. /join ${arg(0)} to return`, channel);
         }
         channel.members.delete(lower(arg(1)));
+        this.forgetAlias(arg(1));
         return this.event(channel, `${arg(1)} was kicked by ${from}${inBrackets(arg(2))}`);
       case 'QUIT':
         this.absent.delete(key);
         for (const buffer of this.buffers) {
           if (buffer.members.delete(key)) this.event(buffer, `${from} quit${inBrackets(arg(0))}`);
         }
+        this.forgetAlias(from);
         // Our old session has finally timed out.
         if (same(from, this.wantedNick) && !isMe) this.send('NICK', this.wantedNick);
         return;
@@ -526,6 +575,7 @@ export class Client {
         this.modes(channel, params.slice(1));
         return this.event(channel, `${from} set mode ${params.slice(1).join(' ')}`);
       case 'INVITE':
+        if (this.ignores(from)) return;
         return this.info(`${from} invited you to ${arg(1)}. /join ${arg(1)} to accept`);
       case 'REGISTER': case 'PASSWD':
         if (arg(0) === 'CONTINUE') {
@@ -543,7 +593,7 @@ export class Client {
         return this.info(command === 'PASSWD' ? 'Password changed'
           : `Account ${arg(1)} created. Enter its password when you connect next time`);
       case 'CHATHISTORY':
-        if (arg(0) === 'TARGETS' && !isChannel(arg(1))) this.loadRecent(this.open(arg(1)));
+        if (arg(0) === 'TARGETS' && !isChannel(arg(1)) && (this.find(arg(1)) || !this.ignores(arg(1)))) this.loadRecent(this.open(arg(1)));
         return;
       case 'NOTE': return this.info(params.at(-1) ?? '');
       case 'FAIL':
@@ -617,15 +667,17 @@ export class Client {
     if (isChannel(target)) buffer = this.open(target);
     else if (notice && !isUser) buffer = this.server;
     else if (own) buffer = this.open(target);
+    else if (this.ignores(from)) buffer = this.find(from);
     else if (notice) buffer = this.find(from) ?? this.active;
     else buffer = this.open(from);
 
-    if (buffer.ids.has(tags.get('msgid'))) return;
+    // Someone ignored does not get to open a conversation.
+    if (!buffer || buffer.ids.has(tags.get('msgid'))) return;
     const line = this.messageLine(buffer, message);
     this.add(buffer, line.kind, line.text, line);
   }
 
-  messageLine(buffer, { tags, from, command, params: [, text] }) {
+  messageLine(buffer, { tags, from, isUser, command, params: [, text] }) {
     const notice = command === 'NOTICE';
     const action = text.startsWith(ACTION);
     const shown = action ? trimEnd(text.slice(ACTION.length), '\x01') : text;
@@ -637,6 +689,7 @@ export class Client {
       time: Number.isNaN(stamp.getTime()) ? new Date() : stamp,
       highlight: !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick)),
       msgid: tags.get('msgid') ?? '',
+      hidden: isUser && this.ignores(from),
     });
     line.missed = tags.has('relayirc/missed');
     return line;
@@ -648,6 +701,11 @@ export class Client {
       this.nick = to;
       this.wantedNick = to;
       this.event(this.server, text);
+    }
+    if (!isMe && this.ignores(from)) {
+      const name = this.aliases.get(lower(from)) ?? lower(from);
+      this.aliases.delete(lower(from));
+      if (!this.ignored.has(lower(to))) this.aliases.set(lower(to), name);
     }
     if (this.absent.delete(lower(from))) this.absent.add(lower(to));
     for (const buffer of this.buffers.slice(1)) {
@@ -672,7 +730,7 @@ export class Client {
     }
   }
 
-  /** Tracks operator and voice changes in the member list. */
+  /** Tracks operator and voice changes in the member list, and the password. */
   modes(buffer, [letters = '', ...params]) {
     let adding = true;
     for (const letter of letters) {
@@ -682,7 +740,11 @@ export class Client {
       }
       const status = this.status.find(([l]) => l === letter);
       if (!status) {
-        if (this.alwaysParam.includes(letter) || (adding && this.setParam.includes(letter))) params.shift();
+        const hasParam = this.alwaysParam.includes(letter) || (adding && this.setParam.includes(letter));
+        const param = hasParam ? params.shift() : '';
+        if (letter !== 'k') continue;
+        if (!adding) this.keys.delete(lower(buffer.name));
+        else if (param && param !== '*') this.keys.set(lower(buffer.name), param);
         continue;
       }
       const member = buffer.members.get(lower(params.shift() ?? ''));
@@ -728,6 +790,12 @@ export class Client {
         else this.joinChannels();
         return;
       }
+      case 324:
+        if (channel) this.modes(channel, params.slice(2));
+        return this.info(rest);
+      case 475:
+        this.keys.delete(lower(arg(1)));
+        return this.error(`${arg(1)} needs the right password: /join ${arg(1)} <password>`, channel ?? this.active);
       case 5: return params.slice(1).forEach((token) => this.learn(token));
       case 301:
         if (!this.inWhois) {
@@ -857,6 +925,14 @@ export class Client {
       }
       return this.info('Tab completes names, Up and Down recall what you typed');
     }
+    if (name === 'ignore' && !first) {
+      const names = [...this.ignored.values()].join(' ');
+      return this.info(names ? `Ignored: ${names}` : 'You ignore nobody');
+    }
+    if (name === 'ignore' || name === 'unignore') {
+      need(first);
+      return this.ignore(first, name === 'ignore');
+    }
     if (name === 'part' && !isChannel(first) && this.active.kind === 'query') return this.close(this.active);
     if (name === 'part') {
       const [channel, reason] = scoped();
@@ -889,7 +965,9 @@ export class Client {
         const buffer = this.find(channel);
         if (buffer?.joined) return this.show(buffer);
         this.rejoining.delete(lower(channel));
-        return this.send('JOIN', channel, ...optional(cutWord(rest)[0]));
+        const [password] = cutWord(rest);
+        if (password) this.keys.set(lower(channel), password);
+        return this.join(channel);
       }
       case 'kick': {
         const [channel, who] = scoped();

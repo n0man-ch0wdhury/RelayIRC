@@ -473,6 +473,100 @@ async fn kick_requires_operator() {
 }
 
 #[tokio::test]
+async fn secret_channels_are_hidden_from_outsiders() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#den").await;
+    op.send("TOPIC #den :plans\r\nMODE #den +s").await;
+    op.until("MODE").await;
+    let mut eve = Client::register(&server, "eve").await;
+    for (line, last) in [("LIST", "323"), ("LIST #den", "323"), ("WHO #den", "315")] {
+        assert_eq!(
+            eve.ask(line).await.command,
+            if last == "323" { "321" } else { last }
+        );
+        eve.pending().await;
+    }
+    eve.send("LIST\r\nWHOIS op").await;
+    let seen = summary(&eve.pending().await).join("\n");
+    assert!(!seen.contains("#den"), "{seen}");
+    assert_eq!(eve.ask("NAMES #den").await.command, "366");
+    for line in [
+        "TOPIC #den",
+        "MODE #den",
+        "MODE #den b",
+        "PART #den",
+        "KICK #den op",
+        "INVITE eve #den",
+        "PRIVMSG #den :hi",
+    ] {
+        let hidden = eve.ask(line).await;
+        // The same answer as for a channel that does not exist.
+        let absent = eve.ask(&line.replace("den", "nil")).await;
+        assert_eq!(hidden.command, "403", "{line}");
+        assert_eq!(hidden.params[2..], absent.params[2..]);
+    }
+
+    // It can still be joined by those who know of it, and then seen.
+    eve.send("JOIN #den").await;
+    assert_eq!(eve.until("353").await.params[1], "@");
+    eve.until("366").await;
+    assert_eq!(eve.ask("MODE #den").await.params[2], "+nst");
+    eve.recv().await;
+    eve.send("WHOIS op").await;
+    assert_eq!(eve.until("319").await.params[2], "@#den");
+}
+
+#[tokio::test]
+async fn channels_with_a_password_or_a_limit() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#k").await;
+    for bad in ["a,b", "*", "0123456789012345678901234567890"] {
+        let fail = op.ask(&format!("MODE #k +k {bad}")).await;
+        assert_eq!((&*fail.command, &*fail.params[2]), ("696", "k"));
+    }
+    for bad in ["0", "-1", "many", "99999999999"] {
+        assert_eq!(op.ask(&format!("MODE #k +l {bad}")).await.command, "696");
+    }
+    assert_eq!(op.ask("MODE #k +k").await.command, "461");
+    assert_eq!(
+        op.ask("MODE #k +kl sesame 2").await.params,
+        ["#k", "+kl", "sesame", "2"]
+    );
+    assert_eq!(
+        op.ask("MODE #k").await.params[2..],
+        ["+ntkl", "sesame", "2"]
+    );
+    op.recv().await;
+
+    let mut bob = Client::register(&server, "bob").await;
+    assert_eq!(bob.ask("MODE #k").await.params[2..], ["+ntkl", "*", "2"]);
+    bob.recv().await;
+    assert_eq!(bob.ask("JOIN #k").await.command, "475");
+    assert_eq!(bob.ask("JOIN #k Sesame").await.command, "475");
+    bob.send("JOIN #open,#k x,sesame").await;
+    assert_eq!(bob.until("JOIN").await.params, ["#open"]);
+    assert_eq!(bob.until("JOIN").await.params, ["#k"]);
+
+    let mut carol = Client::register(&server, "carol").await;
+    assert_eq!(carol.ask("JOIN #k sesame").await.command, "471");
+    op.send("INVITE carol #k").await;
+    assert_eq!(carol.recv().await.command, "INVITE");
+    assert_eq!(carol.ask("JOIN #k").await.command, "471");
+    op.send("MODE #k +l 3").await;
+    op.until("MODE").await;
+    assert_eq!(carol.ask("JOIN #k").await.command, "JOIN", "invited");
+    carol.send("QUIT").await;
+    bob.until("QUIT").await;
+    op.until("QUIT").await;
+    assert_eq!(
+        op.ask("MODE #k -kl sesame").await.params,
+        ["#k", "-kl", "*"]
+    );
+    let mut dave = Client::register(&server, "dave").await;
+    assert_eq!(dave.ask("JOIN #k").await.command, "JOIN");
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

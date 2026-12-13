@@ -140,6 +140,21 @@ They are encrypted like messages in channels, so whoever runs the server **can**
 Who has a conversation with whom, and when, is not encrypted. At most 100 conversations per account are
 kept.
 
+### Private channels
+
+A channel's operators can limit who gets in and who knows about it:
+
+| | |
+|---|---|
+| `/mode +k <password>`, `/mode -k` | Require a password, as in `/join #den <password>`; or no longer |
+| `/mode +l 20`, `/mode -l` | Allow at most 20 members; or any number |
+| `/mode +i`, `/mode -i` | Let in only those who were invited with `/invite`; or anyone |
+| `/mode +s`, `/mode -s` | Hide the channel from everyone who is not in it; or show it |
+
+Someone who is invited needs no password, but the limit still applies. Members can see the password, and so
+can server operators. It is stored unencrypted if the channel is [registered](#registered-channels), so do not
+use one that protects something else.
+
 ### Registered channels
 
 Normally a channel belongs to whoever joins it first, and is forgotten when it empties. To keep one, log
@@ -233,9 +248,10 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 
 | Command | |
 |---|---|
-| `/join <#channel>`, `/part [#channel] [reason]` | Join; leave, or close a private conversation |
+| `/join <#channel> [password]`, `/part [#channel] [reason]` | Join; leave, or close a private conversation |
 | `/msg <target> [text]`, `/me <action>` | Private message; action |
 | `/nick <nick>`, `/whois <nick>` | Rename yourself; look someone up |
+| `/ignore [nick]`, `/unignore <nick>` | Hide what someone writes, or list who is ignored; show it again. Start with `--ignore <nick>` to do so from the beginning |
 | `/away [reason]` | Mark yourself as away, or without a reason as back |
 | `/topic [#channel] [text]` | Show or change the topic |
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |

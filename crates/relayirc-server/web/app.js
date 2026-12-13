@@ -107,7 +107,11 @@ function saved() {
 /** Never includes passwords. */
 function save() {
   try {
-    localStorage.setItem(STORE, JSON.stringify({ nick: client.login?.account ?? client.wantedNick, channels: client.channels }));
+    localStorage.setItem(STORE, JSON.stringify({
+      nick: client.login?.account ?? client.wantedNick,
+      channels: client.channels,
+      ignored: [...client.ignored.values()],
+    }));
   } catch {
     // Storage may be turned off. It is only a convenience.
   }
@@ -127,6 +131,7 @@ $('connect').addEventListener('submit', (event) => {
     password: SECURE ? $('password').value : '',
     serverPassword: $('server-password').value,
     channels,
+    ignored: saved().ignored,
     secure: SECURE,
   }, (line) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(line);
@@ -272,8 +277,9 @@ function drawLog() {
   if (drawnLine) while (first > 0 && buffer.lines[first - 1].id > drawnLine) first -= 1;
   else first = 0;
   const fresh = buffer.lines.slice(first);
-  const arrived = drawnLine > 0 && fresh.length > 0;
-  rows.append(...fresh.flatMap(row));
+  const visible = fresh.filter((line) => !line.hidden);
+  const arrived = drawnLine > 0 && visible.length > 0;
+  rows.append(...visible.flatMap(row));
   // Earlier messages were added later, so the last line may not be the newest.
   for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
   if (follow) {

@@ -16,6 +16,7 @@ impl Hub {
             .iter()
             .filter(|(key, _)| wanted.as_ref().is_none_or(|w| w.contains(*key)))
             .map(|(_, channel)| channel)
+            .filter(|channel| self.can_see(id, channel))
             .collect();
         channels.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -47,16 +48,18 @@ impl Hub {
     /// no such channel.
     pub(super) fn add_names(&self, reply: &mut Reply, id: ClientId, name: &str) {
         let multi = self.clients.get(&id).is_some_and(|c| c.caps.multi_prefix);
-        let Some(channel) = self.channels.get(&irc_lower(name)) else {
+        let channel = self.channels.get(&irc_lower(name));
+        let Some(channel) = channel.filter(|c| self.can_see(id, c)) else {
             return reply.numeric(RPL_ENDOFNAMES, &[name], Some("End of /NAMES list"));
         };
+        let symbol = if channel.modes.secret { "@" } else { "=" };
         let mut chunk = String::new();
         for (member_id, member) in &channel.members {
             let Some(user) = self.users.get(member_id) else {
                 continue;
             };
             if chunk.len() + user.nick().len() + 3 > NAMES_CHUNK {
-                reply.numeric(RPL_NAMREPLY, &["=", &channel.name], Some(&chunk));
+                reply.numeric(RPL_NAMREPLY, &[symbol, &channel.name], Some(&chunk));
                 chunk.clear();
             }
             if !chunk.is_empty() {
@@ -65,7 +68,7 @@ impl Hub {
             chunk.push_str(member.prefix(multi));
             chunk.push_str(user.nick());
         }
-        reply.numeric(RPL_NAMREPLY, &["=", &channel.name], Some(&chunk));
+        reply.numeric(RPL_NAMREPLY, &[symbol, &channel.name], Some(&chunk));
         reply.numeric(RPL_ENDOFNAMES, &[&channel.name], Some("End of /NAMES list"));
     }
 
@@ -104,7 +107,8 @@ impl Hub {
         };
 
         if mask.starts_with('#') {
-            if let Some(channel) = self.channels.get(&irc_lower(mask)) {
+            let channel = self.channels.get(&irc_lower(mask));
+            if let Some(channel) = channel.filter(|c| self.can_see(id, c)) {
                 let inside = self
                     .user_id(id)
                     .is_some_and(|own| channel.members.contains_key(&own));
@@ -156,6 +160,7 @@ impl Hub {
                 .channels
                 .iter()
                 .filter_map(|key| self.channels.get(key))
+                .filter(|c| self.can_see(id, c))
                 .map(|c| {
                     let member = c.members.get(&target).copied().unwrap_or_default();
                     format!("{}{}", member.prefix(false), c.name)

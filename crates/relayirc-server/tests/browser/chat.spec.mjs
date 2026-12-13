@@ -92,6 +92,22 @@ test('an account on two devices', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('alice quit');
 });
 
+test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  await alice.join('alice');
+  await relay.tell('mallory', '#lobby', ['spam 1']);
+  await alice.sees('spam 1');
+  await alice.say('/ignore mallory');
+  await expect.poll(() => alice.messages()).not.toContain('spam 1');
+  await alice.join('alice');
+  await relay.tell('mallory', '#lobby', ['spam 2']);
+  await relay.tell('bob', '#lobby', ['hello']);
+  await alice.sees('hello');
+  await expect(alice.log.getByText('spam 2')).toHaveCount(0);
+  await alice.say('/unignore mallory');
+  await alice.sees('spam 2');
+});
+
 test('private messages for someone who is offline', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   for (const [user, nick] of [[alice, 'alice'], [bob, 'bob']]) {

@@ -2,7 +2,7 @@
 //! messages to send come out through [`App::take_outgoing`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -27,7 +27,7 @@ const WANTED_CAPS: [&str; 8] = [
     "extended-join",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 22] = [
+const COMMANDS: [(&str, &str, &str); 24] = [
     ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/help", "", "show this list"),
     (
@@ -35,8 +35,13 @@ const COMMANDS: [(&str, &str, &str); 22] = [
         "[on|off|time] [seen]",
         "store private messages on the server, if the other person does too",
     ),
+    (
+        "/ignore",
+        "[nick]",
+        "hide what someone writes, or list who is ignored",
+    ),
     ("/invite", "<nick> [#channel]", "invite someone"),
-    ("/join", "<#channel>", "join a channel"),
+    ("/join", "<#channel> [password]", "join a channel"),
     ("/kick", "[#channel] <nick> [reason]", "remove someone"),
     (
         "/kill",
@@ -72,6 +77,7 @@ const COMMANDS: [(&str, &str, &str); 22] = [
         "create an account for your nickname",
     ),
     ("/topic", "[#channel] [text]", "show or change the topic"),
+    ("/unignore", "<nick>", "show again what someone writes"),
     ("/unkline", "<address>", "lift a server ban"),
     ("/whois", "<nick>", "look someone up"),
 ];
@@ -300,6 +306,8 @@ pub struct Identity {
     /// Whether passwords can be sent without being overheard.
     pub private: bool,
     pub channels: Vec<String>,
+    /// Nicknames of people whose messages are hidden.
+    pub ignored: Vec<String>,
 }
 
 pub struct App {
@@ -330,6 +338,8 @@ pub struct App {
     channels: Vec<String>,
     /// Keys of channels being joined again, which must not take the focus.
     rejoining: HashSet<String>,
+    /// Passwords of channels by key, for joining again.
+    passwords: HashMap<String, String>,
     /// While the server may still tell us about channels that our other devices
     /// are in: the keys of the channels we want.
     starting: Option<HashSet<String>>,
@@ -348,6 +358,11 @@ pub struct App {
     away_notify: bool,
     /// Keys of nicknames known to be away.
     absent: HashSet<String>,
+    /// People whose messages are hidden, by key.
+    ignored: BTreeMap<String, String>,
+    /// Keys of other names that ignored people have taken, and of the name
+    /// ignored.
+    aliases: HashMap<String, String>,
     /// Keys of channels whose members we asked about, to find who is away.
     asked_who: HashSet<String>,
     /// A `WHOIS` answer is being received.
@@ -383,6 +398,7 @@ impl App {
             reclaim: None,
             channels: identity.channels.clone(),
             rejoining: HashSet::new(),
+            passwords: HashMap::new(),
             starting: None,
             returning: false,
             reconnect: false,
@@ -393,6 +409,12 @@ impl App {
             away: None,
             away_notify: false,
             absent: HashSet::new(),
+            ignored: identity
+                .ignored
+                .iter()
+                .map(|nick| (irc_lower(nick), nick.clone()))
+                .collect(),
+            aliases: HashMap::new(),
             asked_who: HashSet::new(),
             in_whois: false,
             offered_caps: Vec::new(),
@@ -546,6 +568,7 @@ impl App {
         self.echo = false;
         self.away_notify = false;
         self.absent.clear();
+        self.aliases.clear();
         self.asked_who.clear();
         self.in_whois = false;
         self.account = None;
@@ -594,18 +617,74 @@ impl App {
         }
         self.returning = true;
 
+        // Those with a password each get a message of their own.
+        let (locked, open): (Vec<String>, Vec<String>) = missing
+            .into_iter()
+            .partition(|name| self.passwords.contains_key(&irc_lower(name)));
         let mut batches: Vec<String> = Vec::new();
-        for channel in &missing {
+        for channel in open {
             match batches.last_mut() {
                 Some(batch) if batch.len() + channel.len() < 400 => {
                     batch.push(',');
-                    batch.push_str(channel);
+                    batch.push_str(&channel);
                 }
-                _ => batches.push(channel.clone()),
+                _ => batches.push(channel),
             }
         }
-        for batch in batches {
-            self.send(Message::new("JOIN").param(batch));
+        for names in batches.into_iter().chain(locked) {
+            let join = self.join_message(names);
+            self.send(join);
+        }
+    }
+
+    fn ignores(&self, nick: &str) -> bool {
+        let key = irc_lower(nick);
+        !irc_eq(nick, &self.nick)
+            && (self.ignored.contains_key(&key) || self.aliases.contains_key(&key))
+    }
+
+    /// Once we cannot see them any more, anyone might take the other name of
+    /// someone ignored.
+    fn forget_alias(&mut self, nick: &str) {
+        let key = irc_lower(nick);
+        if !self.buffers.iter().any(|b| b.members.contains_key(&key)) {
+            self.aliases.remove(&key);
+        }
+    }
+
+    fn ignore(&mut self, nick: &str) {
+        if nick.is_empty() {
+            let names: Vec<&str> = self.ignored.values().map(String::as_str).collect();
+            let text = match names.join(" ") {
+                names if names.is_empty() => "You ignore nobody".into(),
+                names => format!("Ignored: {names}"),
+            };
+            return self.info(self.active, text);
+        }
+        if irc_eq(nick, &self.nick) {
+            return self.error("You cannot ignore yourself");
+        }
+        self.ignored.insert(irc_lower(nick), nick.into());
+        let text = format!("You no longer see what {nick} writes. /unignore {nick} to undo this");
+        self.info(self.active, text);
+    }
+
+    fn unignore(&mut self, nick: &str) {
+        if !self.ignores(nick) {
+            return self.error(format!("{nick} is not ignored"));
+        }
+        let key = irc_lower(nick);
+        let name = self.aliases.remove(&key).unwrap_or(key);
+        self.ignored.remove(&name);
+        self.info(self.active, format!("You see what {nick} writes again"));
+    }
+
+    fn join_message(&self, names: String) -> Message {
+        let password = self.passwords.get(&irc_lower(&names)).cloned();
+        let message = Message::new("JOIN").param(names);
+        match password {
+            Some(password) => message.param(password),
+            None => message,
         }
     }
 
@@ -667,6 +746,7 @@ impl App {
                     return self.close(index);
                 }
                 self.buffers[index].members.remove(&irc_lower(from));
+                self.forget_alias(from);
                 self.event(index, format!("{from} left{}", parenthesized(arg(1))));
             }
             "KICK" => {
@@ -683,6 +763,7 @@ impl App {
                     self.note(index, LineKind::Error, text);
                 } else {
                     self.buffers[index].members.remove(&irc_lower(victim));
+                    self.forget_alias(victim);
                     self.event(index, format!("{victim} was kicked by {from}{reason}"));
                 }
             }
@@ -711,6 +792,7 @@ impl App {
                         self.event(index, &text);
                     }
                 }
+                self.forget_alias(from);
                 // The old session has finally timed out.
                 if let Some(nick) = self.reclaim.clone().filter(|n| irc_eq(n, from)) {
                     self.send(Message::new("NICK").param(nick));
@@ -739,6 +821,7 @@ impl App {
                     None => self.event(0, format!("Your mode is now {}", modes.join(" "))),
                 }
             }
+            "INVITE" if self.ignores(from) => {}
             "INVITE" => {
                 let text = format!("{from} invited you to {0}. /join {0} to accept", arg(1));
                 self.info(self.active, text);
@@ -887,6 +970,9 @@ impl App {
         };
         let from_server = message.prefix.as_ref().is_none_or(|p| p.user.is_none());
         let is_me = irc_eq(&from, &self.nick);
+        if !from_server && self.ignores(&from) {
+            return;
+        }
 
         let index = if target.starts_with(['#', '&']) {
             self.open(target, BufferKind::Channel)
@@ -966,6 +1052,13 @@ impl App {
         if is_me {
             self.event(0, &text);
         }
+        if !is_me && self.ignores(from) {
+            let key = irc_lower(from);
+            let name = self.aliases.remove(&key).unwrap_or(key);
+            if !self.ignored.contains_key(&irc_lower(to)) {
+                self.aliases.insert(irc_lower(to), name);
+            }
+        }
         if self.absent.remove(&irc_lower(from)) {
             self.absent.insert(irc_lower(to));
         }
@@ -1028,7 +1121,15 @@ impl App {
                 if self.support.always_param.contains(letter)
                     || (adding && self.support.set_param.contains(letter))
                 {
-                    params.next();
+                    let param = params.next();
+                    let key = irc_lower(&self.buffers[index].name);
+                    if letter == 'k' && !adding {
+                        self.passwords.remove(&key);
+                    } else if letter == 'k'
+                        && let Some(password) = param.filter(|p| *p != "*")
+                    {
+                        self.passwords.insert(key, password.clone());
+                    }
                 }
                 continue;
             };
@@ -1086,6 +1187,19 @@ impl App {
                     self.join_channels();
                     self.starting = None;
                 }
+            }
+            RPL_CHANNELMODEIS => {
+                if let Some(index) = self.find(arg(1)) {
+                    self.apply_modes(index, message.params.get(2..).unwrap_or_default());
+                }
+                self.info(self.active, rest.join(" "));
+            }
+            ERR_BADCHANNELKEY => {
+                let name = arg(1);
+                self.passwords.remove(&irc_lower(name));
+                let index = self.find(name).unwrap_or(self.active);
+                let text = format!("{name} needs the right password: /join {name} <password>");
+                self.note(index, LineKind::Error, text);
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
             RPL_NAMREPLY => {
@@ -1367,6 +1481,11 @@ impl App {
             }
         };
 
+        match name.as_str() {
+            "/ignore" => return self.ignore(first),
+            "/unignore" if !first.is_empty() => return self.unignore(first),
+            _ => {}
+        }
         if !self.connected && !matches!(name.as_str(), "/quit" | "/help" | "/part" | "/reconnect") {
             return self.error("Not connected. /reconnect to try now");
         }
@@ -1392,11 +1511,12 @@ impl App {
                 };
                 // Asked for by hand, so it may take the focus.
                 self.rejoining.remove(&irc_lower(&channel));
-                let message = Message::new("JOIN").param(channel);
-                match split_word(after_first).0 {
-                    "" => message,
-                    key => message.param(key),
+                let password = split_word(after_first).0;
+                if !password.is_empty() {
+                    let key = irc_lower(&channel);
+                    self.passwords.insert(key, password.into());
                 }
+                self.join_message(channel)
             }
             "/part" => {
                 if !first.starts_with('#') && here_kind == BufferKind::Query {
@@ -1736,6 +1856,7 @@ mod tests {
             login: None,
             private: true,
             channels: vec!["#c".into()],
+            ignored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         app.take_outgoing();
@@ -1795,6 +1916,7 @@ mod tests {
             login: None,
             private: true,
             channels: vec!["#c".into()],
+            ignored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         assert_eq!(
@@ -2001,6 +2123,7 @@ mod tests {
             }),
             private: true,
             channels: vec![],
+            ignored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         sent(&mut app);
@@ -2110,6 +2233,62 @@ mod tests {
         assert_eq!(app.login.as_ref().unwrap().password, "new password");
         feed(&mut app, "ERROR :Password changed");
         assert!(app.refused);
+    }
+
+    #[test]
+    fn ignoring_people() {
+        let mut app = joined();
+        enter(&mut app, "/ignore ME");
+        assert_eq!(last(&app, 1).text, "You cannot ignore yourself");
+        assert!(enter(&mut app, "/ignore Alice").is_empty());
+        let shown = |app: &mut App, nick: &str| {
+            let before = app.buffers[1].lines.len();
+            feed(app, &format!(":{nick}!u@h PRIVMSG #c :me: hi"));
+            app.buffers[1].lines.len() > before
+        };
+        assert!(!shown(&mut app, "alice"));
+        feed(&mut app, ":alice!u@h PRIVMSG me :psst");
+        feed(&mut app, ":alice!u@h INVITE me #x");
+        assert_eq!(app.buffers.len(), 2, "no conversation");
+        assert!(shown(&mut app, "albert"));
+
+        // Another name does not help, but whoever has it next is not to blame.
+        feed(&mut app, ":alice!u@h NICK carol");
+        assert!(!shown(&mut app, "carol"));
+        feed(&mut app, ":carol!u@h QUIT :bye");
+        assert!(shown(&mut app, "carol"));
+        assert!(!shown(&mut app, "alice"));
+        enter(&mut app, "/ignore");
+        assert_eq!(last(&app, 1).text, "Ignored: Alice");
+        enter(&mut app, "/unignore alice");
+        assert!(shown(&mut app, "alice"));
+        enter(&mut app, "/unignore alice");
+        assert_eq!(last(&app, 1).text, "alice is not ignored");
+    }
+
+    #[test]
+    fn channel_passwords_are_remembered() {
+        let mut app = joined();
+        assert_eq!(enter(&mut app, "/join #k wrong"), ["JOIN #k wrong"]);
+        feed(&mut app, ":s 475 me #k :Cannot join channel (+k)");
+        assert!(last(&app, 1).text.contains("/join #k <password>"));
+        assert_eq!(enter(&mut app, "/join #k"), ["JOIN #k"], "forgotten");
+        assert_eq!(enter(&mut app, "/join #k pass"), ["JOIN #k pass"]);
+        feed(&mut app, ":me!u@h JOIN #k");
+        feed(&mut app, ":op!u@h MODE #c +lk 5 new");
+        let mut again = |expected: &[&str]| {
+            app.on_closed("gone");
+            app.on_reconnected();
+            app.take_outgoing();
+            feed(&mut app, ":s 001 me :Welcome");
+            assert_eq!(sent(&mut app), expected);
+            feed(&mut app, ":me!u@h JOIN #c");
+            feed(&mut app, ":me!u@h JOIN #k");
+            feed(&mut app, ":op!u@h MODE #c -k *");
+            feed(&mut app, ":s 324 me #k +ntk changed");
+        };
+        again(&["JOIN #c new", "JOIN #k pass"]);
+        again(&["JOIN #c", "JOIN #k changed"]);
     }
 
     #[test]

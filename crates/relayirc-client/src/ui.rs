@@ -300,6 +300,7 @@ mod tests {
             login: None,
             private: true,
             channels: vec![],
+            ignored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         for line in [
