@@ -1,0 +1,606 @@
+//! The hub: a single task that owns all clients, nicknames and channels.
+//!
+//! Every command is applied here, one at a time, so there are no locks and no
+//! partially applied changes. The hub never waits on a client. Output goes
+//! through `try_send`, and a client whose SendQ is full is disconnected.
+//!
+//! Command handlers live in the submodules; this file holds the state, message
+//! delivery, client removal, and the operator check they all share.
+
+mod channels;
+mod messaging;
+mod queries;
+mod registration;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use chrono::{DateTime, SecondsFormat, Utc};
+use relayirc_proto::numerics::*;
+use relayirc_proto::{Message, Prefix, Tag, irc_lower};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::channel::Channel;
+use crate::config::Config;
+use crate::session::Close;
+
+pub type ClientId = u64;
+
+/// What a session tells the hub.
+#[derive(Debug)]
+pub enum HubEvent {
+    Connect(NewClient),
+    Command { id: ClientId, message: Message },
+    Reject { id: ClientId, reason: RejectReason },
+    Disconnect { id: ClientId, reason: String },
+}
+
+/// Input that could not be parsed but deserves an answer.
+#[derive(Debug, Clone, Copy)]
+pub enum RejectReason {
+    TooLong,
+    InvalidUtf8,
+}
+
+#[derive(Debug)]
+pub struct NewClient {
+    pub id: ClientId,
+    pub host: String,
+    pub secure: bool,
+    pub out: mpsc::Sender<Bytes>,
+    pub close: watch::Sender<Option<Close>>,
+    /// Set by the hub to raise the session's line limit.
+    pub tags_enabled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Caps {
+    message_tags: bool,
+    server_time: bool,
+    echo_message: bool,
+    multi_prefix: bool,
+}
+
+impl Caps {
+    const NAMES: [&str; 4] = [
+        "message-tags",
+        "server-time",
+        "echo-message",
+        "multi-prefix",
+    ];
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
+        match name {
+            "message-tags" => Some(&mut self.message_tags),
+            "server-time" => Some(&mut self.server_time),
+            "echo-message" => Some(&mut self.echo_message),
+            "multi-prefix" => Some(&mut self.multi_prefix),
+            _ => None,
+        }
+    }
+
+    fn enabled(mut self) -> Vec<&'static str> {
+        Self::NAMES
+            .into_iter()
+            .filter(|name| self.get_mut(name).is_some_and(|on| *on))
+            .collect()
+    }
+}
+
+struct Client {
+    nick: Option<String>,
+    user: Option<String>,
+    realname: String,
+    host: String,
+    secure: bool,
+    password: Option<String>,
+    /// `CAP` negotiation is open, which holds back registration.
+    negotiating: bool,
+    registered: bool,
+    /// User mode `+i`: hidden from `WHO` unless a channel is shared.
+    invisible: bool,
+    caps: Caps,
+    tags_enabled: Arc<AtomicBool>,
+    /// Keys of joined channels.
+    channels: HashSet<String>,
+    /// Keys of channels holding an unused invitation for this client.
+    invites: HashSet<String>,
+    connected: Instant,
+    signed_on: i64,
+    last_spoke: Instant,
+    out: mpsc::Sender<Bytes>,
+    close: watch::Sender<Option<Close>>,
+    /// The SendQ overflowed; removal follows at the end of the current event.
+    overflowed: bool,
+}
+
+impl Client {
+    fn new(new: NewClient) -> Self {
+        let now = Instant::now();
+        Self {
+            nick: None,
+            user: None,
+            realname: String::new(),
+            host: new.host,
+            secure: new.secure,
+            password: None,
+            negotiating: false,
+            registered: false,
+            invisible: false,
+            caps: Caps::default(),
+            tags_enabled: new.tags_enabled,
+            channels: HashSet::new(),
+            invites: HashSet::new(),
+            connected: now,
+            signed_on: 0,
+            last_spoke: now,
+            out: new.out,
+            close: new.close,
+            overflowed: false,
+        }
+    }
+
+    fn nick(&self) -> &str {
+        self.nick.as_deref().unwrap_or("*")
+    }
+
+    fn user(&self) -> &str {
+        self.user.as_deref().unwrap_or("~unknown")
+    }
+
+    fn prefix(&self) -> Prefix {
+        Prefix::user(self.nick(), self.user(), &self.host)
+    }
+}
+
+/// A message on its way to several clients. Each wire form is built once and
+/// then shared; clients differ only in which tags they accept.
+struct Relay {
+    body: String,
+    /// Client-only tags to pass on, already encoded.
+    client_tags: String,
+    time: DateTime<Utc>,
+    /// Indexed by `server_time + 2 * message_tags`.
+    cache: [Option<Bytes>; 4],
+}
+
+impl Relay {
+    fn new(message: &Message, client_tags: &[Tag]) -> Option<Self> {
+        let body = match message.encode_body() {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(%error, command = message.command, "dropped unencodable message");
+                return None;
+            }
+        };
+        let mut encoded = String::new();
+        for tag in client_tags {
+            let rollback = encoded.len();
+            if !encoded.is_empty() {
+                encoded.push(';');
+            }
+            if tag.encode(&mut encoded).is_err() {
+                encoded.truncate(rollback);
+            }
+        }
+        Some(Self {
+            body,
+            client_tags: encoded,
+            time: Utc::now(),
+            cache: [const { None }; 4],
+        })
+    }
+
+    fn for_caps(&mut self, caps: Caps) -> Bytes {
+        let with_tags = caps.message_tags && !self.client_tags.is_empty();
+        let slot = usize::from(caps.server_time) + 2 * usize::from(with_tags);
+        self.cache[slot]
+            .get_or_insert_with(|| {
+                let mut tags = Vec::new();
+                if caps.server_time {
+                    let time = self.time.to_rfc3339_opts(SecondsFormat::Millis, true);
+                    tags.push(format!("time={time}"));
+                }
+                if with_tags {
+                    tags.push(self.client_tags.clone());
+                }
+                Bytes::from(if tags.is_empty() {
+                    self.body.clone()
+                } else {
+                    format!("@{} {}", tags.join(";"), self.body)
+                })
+            })
+            .clone()
+    }
+}
+
+/// Collects the lines that answer one command, so that a long answer (`LIST`,
+/// `WHO`) occupies a single SendQ entry.
+struct Reply {
+    server: String,
+    nick: String,
+    lines: String,
+}
+
+impl Reply {
+    /// Appends a numeric. Middle parameters may echo raw user input, so any
+    /// that would break the grammar are replaced.
+    fn numeric(&mut self, code: u16, middles: &[&str], trailing: Option<&str>) {
+        let mut message = Message::new(format!("{code:03}"))
+            .from(Prefix::server(&self.server))
+            .param(&self.nick);
+        for &middle in middles {
+            let valid = !middle.is_empty() && !middle.starts_with(':') && !middle.contains(' ');
+            message = message.param(if valid { middle } else { "*" });
+        }
+        if let Some(text) = trailing {
+            message = message.trailing(text);
+        }
+        self.message(&message);
+    }
+
+    fn message(&mut self, message: &Message) {
+        match message.encode_body() {
+            Ok(line) => self.lines.push_str(&line),
+            Err(error) => warn!(%error, command = message.command, "dropped unencodable reply"),
+        }
+    }
+}
+
+pub struct Hub {
+    config: Arc<Config>,
+    started: DateTime<Utc>,
+    clients: HashMap<ClientId, Client>,
+    /// Case-folded nickname to owner. Includes clients still registering.
+    nicks: HashMap<String, ClientId>,
+    /// Case-folded name to channel. Every channel has at least one member.
+    channels: HashMap<String, Channel>,
+    /// Clients whose SendQ overflowed during the current event.
+    overflowed: Vec<ClientId>,
+}
+
+impl Hub {
+    pub fn new(config: Arc<Config>) -> Self {
+        Self {
+            config,
+            started: Utc::now(),
+            clients: HashMap::new(),
+            nicks: HashMap::new(),
+            channels: HashMap::new(),
+            overflowed: Vec::new(),
+        }
+    }
+
+    /// Processes events until `shutdown` is cancelled.
+    pub async fn run(mut self, mut events: mpsc::Receiver<HubEvent>, shutdown: CancellationToken) {
+        let period = (self.config.registration_timeout / 4)
+            .clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let mut sweep = tokio::time::interval(period);
+        sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return self.shut_down(),
+                _ = sweep.tick() => self.drop_unregistered(),
+                event = events.recv() => match event {
+                    Some(event) => self.handle(event),
+                    None => return,
+                },
+            }
+            self.remove_overflowed();
+        }
+    }
+
+    fn handle(&mut self, event: HubEvent) {
+        match event {
+            HubEvent::Connect(new) => {
+                self.clients.insert(new.id, Client::new(new));
+            }
+            HubEvent::Command { id, message } => self.dispatch(id, message),
+            HubEvent::Reject { id, reason } => match reason {
+                RejectReason::TooLong => {
+                    self.error(id, ERR_INPUTTOOLONG, &[], "Input line was too long");
+                }
+                RejectReason::InvalidUtf8 => {
+                    self.server_notice(id, "Message ignored: this server accepts only UTF-8");
+                }
+            },
+            HubEvent::Disconnect { id, reason } => self.remove(id, &reason, true),
+        }
+    }
+
+    fn dispatch(&mut self, id: ClientId, message: Message) {
+        // A removed client's last commands may still be in the event queue.
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let registered = client.registered;
+        let command = message.command.to_ascii_uppercase();
+        let args = &message.params;
+        match command.as_str() {
+            "CAP" => self.cap(id, args),
+            "PASS" => self.pass(id, args),
+            "NICK" => self.nick(id, args),
+            "USER" => self.user(id, args),
+            "PING" => self.ping(id, args),
+            "PONG" => {}
+            "QUIT" => {
+                let reason = args.first().map_or("", String::as_str);
+                self.remove(id, format!("Quit: {reason}").trim_end(), true);
+            }
+            // NOTICE must never cause an automatic reply.
+            "NOTICE" if !registered => {}
+            _ if !registered => {
+                self.error(id, ERR_NOTREGISTERED, &[], "You have not registered");
+            }
+            "JOIN" => self.join(id, args),
+            "PART" => self.part(id, args),
+            "TOPIC" => self.topic(id, args),
+            "MODE" => self.mode(id, args),
+            "KICK" => self.kick(id, args),
+            "INVITE" => self.invite(id, args),
+            "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
+            "LIST" => self.list(id, args),
+            "NAMES" => self.names(id, args),
+            "WHO" => self.who(id, args),
+            "WHOIS" => self.whois(id, args),
+            "USERHOST" => self.userhost(id, args),
+            "MOTD" => {
+                let mut reply = self.reply(id);
+                self.add_motd(&mut reply);
+                self.send(id, reply);
+            }
+            _ => self.error(id, ERR_UNKNOWNCOMMAND, &[&command], "Unknown command"),
+        }
+    }
+
+    // --- Delivery ---------------------------------------------------------
+
+    fn deliver(&mut self, id: ClientId, line: Bytes) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if client.overflowed {
+            return;
+        }
+        // `Closed` needs no action: the session is already ending and will say so.
+        if let Err(TrySendError::Full(_)) = client.out.try_send(line) {
+            client.overflowed = true;
+            self.overflowed.push(id);
+        }
+    }
+
+    fn relay(&mut self, targets: impl IntoIterator<Item = ClientId>, relay: &mut Relay) {
+        for id in targets {
+            if let Some(caps) = self.clients.get(&id).map(|c| c.caps) {
+                self.deliver(id, relay.for_caps(caps));
+            }
+        }
+    }
+
+    /// Sends one message to several clients.
+    fn broadcast(&mut self, targets: impl IntoIterator<Item = ClientId>, message: &Message) {
+        if let Some(mut relay) = Relay::new(message, &[]) {
+            self.relay(targets, &mut relay);
+        }
+    }
+
+    fn broadcast_channel(&mut self, key: &str, message: &Message) {
+        self.broadcast(self.member_ids(key), message);
+    }
+
+    fn reply(&self, id: ClientId) -> Reply {
+        Reply {
+            server: self.config.server_name.clone(),
+            nick: self.clients.get(&id).map_or("*", Client::nick).into(),
+            lines: String::new(),
+        }
+    }
+
+    fn send(&mut self, id: ClientId, reply: Reply) {
+        if !reply.lines.is_empty() {
+            self.deliver(id, reply.lines.into());
+        }
+    }
+
+    fn numeric(&mut self, id: ClientId, code: u16, middles: &[&str], trailing: Option<&str>) {
+        let mut reply = self.reply(id);
+        reply.numeric(code, middles, trailing);
+        self.send(id, reply);
+    }
+
+    fn error(&mut self, id: ClientId, code: u16, middles: &[&str], text: &str) {
+        self.numeric(id, code, middles, Some(text));
+    }
+
+    fn need_more_params(&mut self, id: ClientId, command: &str) {
+        self.error(id, ERR_NEEDMOREPARAMS, &[command], "Not enough parameters");
+    }
+
+    fn server_notice(&mut self, id: ClientId, text: &str) {
+        let mut reply = self.reply(id);
+        let notice = Message::new("NOTICE")
+            .from(Prefix::server(&reply.server))
+            .param(&reply.nick)
+            .trailing(text);
+        reply.message(&notice);
+        self.send(id, reply);
+    }
+
+    // --- Lookups and shared rules -----------------------------------------
+
+    fn member_ids(&self, key: &str) -> Vec<ClientId> {
+        self.channels
+            .get(key)
+            .map(|c| c.members.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Everyone sharing a channel with `id`, once each, without `id` itself.
+    fn peers(&self, id: ClientId) -> HashSet<ClientId> {
+        let mut peers: HashSet<ClientId> = self
+            .clients
+            .get(&id)
+            .into_iter()
+            .flat_map(|client| &client.channels)
+            .filter_map(|key| self.channels.get(key))
+            .flat_map(|channel| channel.members.keys().copied())
+            .collect();
+        peers.remove(&id);
+        peers
+    }
+
+    fn hostmask(&self, id: ClientId) -> String {
+        self.clients
+            .get(&id)
+            .map(|c| c.prefix().to_string())
+            .unwrap_or_default()
+    }
+
+    fn prefix(&self, id: ClientId) -> Prefix {
+        self.clients
+            .get(&id)
+            .map_or_else(|| Prefix::server(&self.config.server_name), Client::prefix)
+    }
+
+    /// A registered client by nickname. Those still connecting are not visible.
+    fn find_user(&self, nick: &str) -> Option<ClientId> {
+        self.nicks
+            .get(&irc_lower(nick))
+            .copied()
+            .filter(|id| self.clients.get(id).is_some_and(|c| c.registered))
+    }
+
+    /// Checks that the channel exists, sending 403 if not.
+    fn require_channel(&mut self, id: ClientId, name: &str) -> Option<String> {
+        let key = irc_lower(name);
+        if self.channels.contains_key(&key) {
+            Some(key)
+        } else {
+            self.error(id, ERR_NOSUCHCHANNEL, &[name], "No such channel");
+            None
+        }
+    }
+
+    /// Checks channel membership, sending 403 or 442 if absent.
+    fn require_member(&mut self, id: ClientId, name: &str) -> Option<String> {
+        let key = self.require_channel(id, name)?;
+        if self.channels[&key].members.contains_key(&id) {
+            Some(key)
+        } else {
+            self.error(id, ERR_NOTONCHANNEL, &[name], "You're not on that channel");
+            None
+        }
+    }
+
+    /// The authorization check behind every privileged channel action. Returns
+    /// the channel key only for a current operator, and otherwise sends 403,
+    /// 442 or 482.
+    fn require_operator(&mut self, id: ClientId, name: &str) -> Option<String> {
+        let key = self.require_member(id, name)?;
+        if self.channels[&key].is_op(id) {
+            Some(key)
+        } else {
+            self.error(
+                id,
+                ERR_CHANOPRIVSNEEDED,
+                &[name],
+                "You're not channel operator",
+            );
+            None
+        }
+    }
+
+    // --- Removal ----------------------------------------------------------
+
+    /// Takes a client out of one channel, deleting the channel once empty.
+    fn leave_channel(&mut self, id: ClientId, key: &str) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.channels.remove(key);
+        }
+        let Some(channel) = self.channels.get_mut(key) else {
+            return;
+        };
+        channel.members.remove(&id);
+        if channel.members.is_empty()
+            && let Some(channel) = self.channels.remove(key)
+        {
+            for invitee in channel.invited {
+                if let Some(client) = self.clients.get_mut(&invitee) {
+                    client.invites.remove(key);
+                }
+            }
+        }
+    }
+
+    /// Removes a client entirely, tells its peers, and closes its connection.
+    fn remove(&mut self, id: ClientId, reason: &str, drain: bool) {
+        let peers = self.peers(id);
+        let Some(client) = self.clients.remove(&id) else {
+            return;
+        };
+        debug!(id, nick = client.nick(), reason, "client removed");
+        if let Some(nick) = &client.nick {
+            self.nicks.remove(&irc_lower(nick));
+        }
+        for key in &client.invites {
+            if let Some(channel) = self.channels.get_mut(key) {
+                channel.invited.remove(&id);
+            }
+        }
+        for key in &client.channels {
+            self.leave_channel(id, key);
+        }
+        if client.registered {
+            let quit = Message::new("QUIT").from(client.prefix()).trailing(reason);
+            self.broadcast(peers, &quit);
+        }
+        client.close.send_replace(Some(Close {
+            reason: reason.into(),
+            drain,
+        }));
+    }
+
+    /// Disconnects slow consumers. Announcing one departure can overflow
+    /// another queue, so this repeats until none are left.
+    fn remove_overflowed(&mut self) {
+        while let Some(id) = self.overflowed.pop() {
+            info!(id, "SendQ exceeded");
+            self.remove(id, "Max SendQ exceeded", false);
+        }
+    }
+
+    fn drop_unregistered(&mut self) {
+        let limit = self.config.registration_timeout;
+        let expired: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| !c.registered && c.connected.elapsed() >= limit)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired {
+            self.remove(id, "Registration timeout", true);
+        }
+    }
+
+    fn shut_down(mut self) {
+        info!(clients = self.clients.len(), "disconnecting clients");
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        for id in ids {
+            self.server_notice(id, "Server shutting down");
+        }
+        for client in self.clients.into_values() {
+            client.close.send_replace(Some(Close {
+                reason: "Server shutting down".into(),
+                drain: !client.overflowed,
+            }));
+        }
+    }
+}

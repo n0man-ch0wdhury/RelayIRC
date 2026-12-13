@@ -1,0 +1,1535 @@
+//! Client state and behaviour, with no I/O: messages and keys go in, and
+//! messages to send come out through [`App::take_outgoing`].
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
+
+use chrono::{DateTime, Local};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use relayirc_proto::numerics::*;
+use relayirc_proto::{Message, irc_eq, irc_lower, truncate_utf8};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+const MAX_LINES: usize = 5000;
+const MAX_HISTORY: usize = 500;
+const WANTED_CAPS: [&str; 4] = [
+    "message-tags",
+    "server-time",
+    "echo-message",
+    "multi-prefix",
+];
+/// Command, usage and summary, for `/help` and completion.
+const COMMANDS: [(&str, &str, &str); 14] = [
+    ("/help", "", "show this list"),
+    ("/invite", "<nick> [#channel]", "invite someone"),
+    ("/join", "<#channel>", "join a channel"),
+    ("/kick", "[#channel] <nick> [reason]", "remove someone"),
+    ("/list", "", "list channels"),
+    ("/me", "<action>", "describe an action"),
+    ("/mode", "[target] [modes] [params]", "show or change modes"),
+    ("/msg", "<target> [text]", "send or open a private message"),
+    ("/names", "[#channel]", "refresh the member list"),
+    ("/nick", "<nick>", "change your nickname"),
+    (
+        "/part",
+        "[#channel] [reason]",
+        "leave a channel or close a conversation",
+    ),
+    ("/quit", "[reason]", "disconnect and exit"),
+    ("/topic", "[#channel] [text]", "show or change the topic"),
+    ("/whois", "<nick>", "look someone up"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Message,
+    Action,
+    Notice,
+    /// Joins, parts, mode changes and other bookkeeping.
+    Event,
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Line {
+    pub time: DateTime<Local>,
+    pub kind: LineKind,
+    /// The speaker, for messages, actions and notices.
+    pub from: String,
+    pub text: String,
+    /// The line mentions the user.
+    pub highlight: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    Server,
+    Channel,
+    Query,
+}
+
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub nick: String,
+    /// Status symbols held, such as `@+`.
+    pub status: String,
+}
+
+#[derive(Debug)]
+pub struct Buffer {
+    pub name: String,
+    pub kind: BufferKind,
+    pub lines: VecDeque<Line>,
+    /// Lines between the bottom of the view and the newest line.
+    pub scroll: usize,
+    pub unread: usize,
+    /// Unread lines include a mention or private message.
+    pub highlight: bool,
+    pub topic: String,
+    pub joined: bool,
+    members: BTreeMap<String, Member>,
+    /// The next `RPL_NAMREPLY` starts a new list.
+    names_complete: bool,
+}
+
+impl Buffer {
+    fn new(name: &str, kind: BufferKind) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            lines: VecDeque::new(),
+            scroll: 0,
+            unread: 0,
+            highlight: false,
+            topic: String::new(),
+            joined: false,
+            members: BTreeMap::new(),
+            names_complete: true,
+        }
+    }
+
+    fn push(&mut self, line: Line) {
+        self.lines.push_back(line);
+        if self.lines.len() > MAX_LINES {
+            self.lines.pop_front();
+        }
+        // Keep a scrolled-back view where it is.
+        if self.scroll > 0 {
+            self.scroll = (self.scroll + 1).min(self.lines.len() - 1);
+        }
+    }
+
+    pub fn has_members(&self) -> bool {
+        !self.members.is_empty()
+    }
+}
+
+/// Server parameters that affect how messages are read (`RPL_ISUPPORT`).
+#[derive(Debug)]
+struct Support {
+    /// Member status as `(mode letter, symbol)`, highest first.
+    status: Vec<(char, char)>,
+    /// Channel mode letters that always take a parameter.
+    always_param: String,
+    /// Channel mode letters that take one only when set.
+    set_param: String,
+}
+
+impl Default for Support {
+    fn default() -> Self {
+        Self {
+            status: vec![('o', '@'), ('v', '+')],
+            always_param: "bk".into(),
+            set_param: "l".into(),
+        }
+    }
+}
+
+impl Support {
+    fn learn(&mut self, token: &str) {
+        if let Some((letters, symbols)) = token
+            .strip_prefix("PREFIX=(")
+            .and_then(|rest| rest.split_once(')'))
+        {
+            self.status = letters.chars().zip(symbols.chars()).collect();
+        } else if let Some(modes) = token.strip_prefix("CHANMODES=") {
+            let mut groups = modes.split(',');
+            let mut next = || groups.next().unwrap_or_default();
+            self.always_param = format!("{}{}", next(), next());
+            self.set_param = next().into();
+        }
+    }
+
+    fn rank(&self, symbol: Option<char>) -> usize {
+        self.status
+            .iter()
+            .position(|&(_, s)| Some(s) == symbol)
+            .unwrap_or(self.status.len())
+    }
+}
+
+/// The input line. `cursor` is always on a grapheme boundary.
+#[derive(Debug, Default)]
+pub struct Input {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl Input {
+    fn set(&mut self, text: String) {
+        self.cursor = text.len();
+        self.text = text;
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn previous(&self) -> usize {
+        GraphemeCursor::new(self.cursor, self.text.len(), true)
+            .prev_boundary(&self.text, 0)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    fn next(&self) -> usize {
+        GraphemeCursor::new(self.cursor, self.text.len(), true)
+            .next_boundary(&self.text, 0)
+            .ok()
+            .flatten()
+            .unwrap_or(self.text.len())
+    }
+
+    fn delete_back_to(&mut self, start: usize) {
+        self.text.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
+    /// Start of the word before the cursor, skipping spaces next to it.
+    fn word_start(&self) -> usize {
+        let before = self.text[..self.cursor].trim_end();
+        before.rfind(' ').map_or(0, |i| i + 1)
+    }
+}
+
+/// An ongoing Tab completion, cycled by repeated presses.
+#[derive(Debug)]
+struct Completion {
+    start: usize,
+    candidates: Vec<String>,
+    index: usize,
+}
+
+/// What to register with.
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub nick: String,
+    pub user: String,
+    pub password: Option<String>,
+    pub channels: Vec<String>,
+}
+
+pub struct App {
+    pub nick: String,
+    pub server: String,
+    pub buffers: Vec<Buffer>,
+    pub active: usize,
+    pub input: Input,
+    pub connected: bool,
+    pub should_quit: bool,
+    registered: bool,
+    autojoin: Vec<String>,
+    echo: bool,
+    offered_caps: Vec<String>,
+    support: Support,
+    history: VecDeque<String>,
+    /// Position while browsing history, and the draft to come back to.
+    browsing: Option<(usize, String)>,
+    completion: Option<Completion>,
+    outgoing: Vec<Message>,
+}
+
+impl App {
+    pub fn new(server: &str, identity: &Identity) -> Self {
+        let mut app = Self {
+            nick: identity.nick.clone(),
+            server: server.into(),
+            buffers: vec![Buffer::new(server, BufferKind::Server)],
+            active: 0,
+            input: Input::default(),
+            connected: true,
+            should_quit: false,
+            registered: false,
+            autojoin: identity.channels.clone(),
+            echo: false,
+            offered_caps: Vec::new(),
+            support: Support::default(),
+            history: VecDeque::new(),
+            browsing: None,
+            completion: None,
+            outgoing: Vec::new(),
+        };
+        app.info(0, "Connected. Type /help for commands.");
+        app.send(Message::new("CAP").param("LS").param("302"));
+        if let Some(password) = &identity.password {
+            app.send(Message::new("PASS").trailing(password));
+        }
+        app.send(Message::new("NICK").param(&identity.nick));
+        app.send(
+            Message::new("USER")
+                .param(&identity.user)
+                .param("0")
+                .param("*")
+                .trailing(&identity.user),
+        );
+        app
+    }
+
+    pub fn take_outgoing(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.outgoing)
+    }
+
+    pub fn active_buffer(&self) -> &Buffer {
+        // `active` is clamped whenever a buffer is removed, and the server
+        // buffer is never removed.
+        &self.buffers[self.active]
+    }
+
+    /// Members of the active channel, by rank and then name.
+    pub fn sorted_members(&self) -> Vec<&Member> {
+        let mut members: Vec<(&String, &Member)> = self.active_buffer().members.iter().collect();
+        members.sort_by_key(|(key, m)| (self.support.rank(m.status.chars().next()), *key));
+        members.into_iter().map(|(_, m)| m).collect()
+    }
+
+    fn send(&mut self, message: Message) {
+        self.outgoing.push(message);
+    }
+
+    // --- Buffers ----------------------------------------------------------
+
+    fn find(&self, name: &str) -> Option<usize> {
+        // The server buffer is never addressed by name.
+        (1..self.buffers.len()).find(|&i| irc_eq(&self.buffers[i].name, name))
+    }
+
+    fn open(&mut self, name: &str, kind: BufferKind) -> usize {
+        self.find(name).unwrap_or_else(|| {
+            self.buffers.push(Buffer::new(name, kind));
+            self.buffers.len() - 1
+        })
+    }
+
+    fn switch(&mut self, index: usize) {
+        self.active = index;
+        let buffer = &mut self.buffers[index];
+        buffer.unread = 0;
+        buffer.highlight = false;
+    }
+
+    fn close(&mut self, index: usize) {
+        if index == 0 {
+            return;
+        }
+        self.buffers.remove(index);
+        if self.active >= index {
+            self.switch(self.active - 1);
+        }
+    }
+
+    fn push(&mut self, index: usize, line: Line) {
+        let buffer = &mut self.buffers[index];
+        if index != self.active && !matches!(line.kind, LineKind::Event | LineKind::Info) {
+            buffer.unread += 1;
+            buffer.highlight |= line.highlight;
+        }
+        buffer.push(line);
+    }
+
+    fn note(&mut self, index: usize, kind: LineKind, text: impl AsRef<str>) {
+        let line = Line {
+            time: Local::now(),
+            kind,
+            from: String::new(),
+            text: sanitize(text.as_ref()),
+            highlight: false,
+        };
+        self.push(index, line);
+    }
+
+    fn info(&mut self, index: usize, text: impl AsRef<str>) {
+        self.note(index, LineKind::Info, text);
+    }
+
+    fn event(&mut self, index: usize, text: impl AsRef<str>) {
+        self.note(index, LineKind::Event, text);
+    }
+
+    /// Reports a problem where the user is looking.
+    pub fn error(&mut self, text: impl AsRef<str>) {
+        self.note(self.active, LineKind::Error, text);
+    }
+
+    // --- Incoming messages ------------------------------------------------
+
+    pub fn on_closed(&mut self, reason: &str) {
+        self.connected = false;
+        for index in 0..self.buffers.len() {
+            self.buffers[index].members.clear();
+            self.buffers[index].joined = false;
+            self.note(index, LineKind::Error, format!("Disconnected: {reason}"));
+        }
+    }
+
+    pub fn on_message(&mut self, message: &Message) {
+        if let Some(code) = message.numeric() {
+            return self.on_numeric(code, message);
+        }
+        let from = message.prefix.as_ref().map_or("", |p| p.name.as_str());
+        let is_me = irc_eq(from, &self.nick);
+        let arg = |i| message.arg(i).unwrap_or_default();
+        match message.command.to_ascii_uppercase().as_str() {
+            "PING" => self.send(Message::new("PONG").trailing(arg(0))),
+            "PONG" | "TAGMSG" => {}
+            "CAP" => self.on_cap(message),
+            "PRIVMSG" | "NOTICE" => self.on_text(message),
+            "JOIN" => {
+                let index = if is_me {
+                    let index = self.open(arg(0), BufferKind::Channel);
+                    self.buffers[index].joined = true;
+                    self.buffers[index].members.clear();
+                    self.switch(index);
+                    index
+                } else if let Some(index) = self.find(arg(0)) {
+                    index
+                } else {
+                    return;
+                };
+                self.add_member(index, from, "");
+                self.event(index, format!("{from} joined"));
+            }
+            "PART" => {
+                let Some(index) = self.find(arg(0)) else {
+                    return;
+                };
+                if is_me {
+                    return self.close(index);
+                }
+                self.buffers[index].members.remove(&irc_lower(from));
+                self.event(index, format!("{from} left{}", parenthesized(arg(1))));
+            }
+            "KICK" => {
+                let Some(index) = self.find(arg(0)) else {
+                    return;
+                };
+                let victim = arg(1);
+                let reason = parenthesized(arg(2));
+                if irc_eq(victim, &self.nick) {
+                    self.buffers[index].members.clear();
+                    self.buffers[index].joined = false;
+                    let text = format!("You were kicked by {from}{reason}. /join to return");
+                    self.note(index, LineKind::Error, text);
+                } else {
+                    self.buffers[index].members.remove(&irc_lower(victim));
+                    self.event(index, format!("{victim} was kicked by {from}{reason}"));
+                }
+            }
+            "QUIT" => {
+                let text = format!("{from} quit{}", parenthesized(arg(0)));
+                for index in 0..self.buffers.len() {
+                    if self.buffers[index]
+                        .members
+                        .remove(&irc_lower(from))
+                        .is_some()
+                    {
+                        self.event(index, &text);
+                    }
+                }
+            }
+            "NICK" => self.on_nick(from, arg(0), is_me),
+            "TOPIC" => {
+                let Some(index) = self.find(arg(0)) else {
+                    return;
+                };
+                self.buffers[index].topic = sanitize(arg(1));
+                let text = if arg(1).is_empty() {
+                    format!("{from} cleared the topic")
+                } else {
+                    format!("{from} changed the topic to: {}", arg(1))
+                };
+                self.event(index, text);
+            }
+            "MODE" => {
+                let modes = message.params.get(1..).unwrap_or_default();
+                match self.find(arg(0)) {
+                    Some(index) => {
+                        self.apply_modes(index, modes);
+                        self.event(index, format!("{from} set mode {}", modes.join(" ")));
+                    }
+                    None => self.event(0, format!("Your mode is now {}", modes.join(" "))),
+                }
+            }
+            "INVITE" => {
+                let text = format!("{from} invited you to {0}. /join {0} to accept", arg(1));
+                self.info(self.active, text);
+            }
+            "ERROR" => self.note(0, LineKind::Error, arg(0)),
+            _ => self.info(
+                0,
+                format!("{} {}", message.command, message.params.join(" ")),
+            ),
+        }
+    }
+
+    fn on_cap(&mut self, message: &Message) {
+        let arg = |i| message.arg(i).unwrap_or_default();
+        match arg(1).to_ascii_uppercase().as_str() {
+            "LS" => {
+                // `CAP * LS * :...` means more lines follow.
+                let more = arg(2) == "*" && message.params.len() > 3;
+                let list = if more { arg(3) } else { arg(2) };
+                // Drop values, as in `sasl=PLAIN`.
+                let names = list.split_whitespace().filter_map(|c| c.split('=').next());
+                self.offered_caps.extend(names.map(str::to_owned));
+                if more {
+                    return;
+                }
+                let wanted: Vec<&str> = WANTED_CAPS
+                    .into_iter()
+                    .filter(|cap| self.offered_caps.iter().any(|offered| offered == cap))
+                    .collect();
+                if wanted.is_empty() {
+                    self.send(Message::new("CAP").param("END"));
+                } else {
+                    let request = Message::new("CAP").param("REQ").trailing(wanted.join(" "));
+                    self.send(request);
+                }
+            }
+            verdict @ ("ACK" | "NAK") => {
+                if verdict == "ACK" && arg(2).split_whitespace().any(|c| c == "echo-message") {
+                    self.echo = true;
+                }
+                if !self.registered {
+                    self.send(Message::new("CAP").param("END"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_text(&mut self, message: &Message) {
+        let (Some(target), Some(text)) = (message.arg(0), message.arg(1)) else {
+            return;
+        };
+        let notice = message.command.eq_ignore_ascii_case("NOTICE");
+        let time = message
+            .tags
+            .iter()
+            .find(|tag| tag.key == "time")
+            .and_then(|tag| DateTime::parse_from_rfc3339(&tag.value).ok())
+            .map_or_else(Local::now, |time| time.with_timezone(&Local));
+        let from = match &message.prefix {
+            Some(prefix) => prefix.name.clone(),
+            None => self.server.clone(),
+        };
+        let from_server = message.prefix.as_ref().is_none_or(|p| p.user.is_none());
+        let is_me = irc_eq(&from, &self.nick);
+
+        let index = if target.starts_with(['#', '&']) {
+            self.open(target, BufferKind::Channel)
+        } else if notice && from_server {
+            0
+        } else if is_me {
+            self.open(target, BufferKind::Query)
+        } else if notice {
+            // A notice is not worth opening a conversation for.
+            self.find(&from).unwrap_or(self.active)
+        } else {
+            self.open(&from, BufferKind::Query)
+        };
+        self.show_text(index, time, &from, text, notice);
+    }
+
+    fn show_text(
+        &mut self,
+        index: usize,
+        time: DateTime<Local>,
+        from: &str,
+        text: &str,
+        notice: bool,
+    ) {
+        let action = text
+            .strip_prefix("\u{1}ACTION ")
+            .map(|rest| rest.trim_end_matches('\u{1}'));
+        let (kind, text) = match action {
+            Some(text) => (LineKind::Action, text),
+            None if notice => (LineKind::Notice, text),
+            None => (LineKind::Message, text),
+        };
+        let private = self.buffers[index].kind == BufferKind::Query;
+        let highlight =
+            !irc_eq(from, &self.nick) && !notice && (private || mentions(text, &self.nick));
+        let line = Line {
+            time,
+            kind,
+            from: sanitize(from),
+            text: sanitize(text),
+            highlight,
+        };
+        self.push(index, line);
+    }
+
+    fn on_nick(&mut self, from: &str, to: &str, is_me: bool) {
+        let text = if is_me {
+            self.nick = to.into();
+            format!("You are now known as {to}")
+        } else {
+            format!("{from} is now known as {to}")
+        };
+        if is_me {
+            self.event(0, &text);
+        }
+        for index in 1..self.buffers.len() {
+            let buffer = &mut self.buffers[index];
+            let member = buffer.members.remove(&irc_lower(from));
+            let conversation = buffer.kind == BufferKind::Query && irc_eq(&buffer.name, from);
+            if conversation {
+                buffer.name = to.into();
+            }
+            if let Some(member) = &member {
+                self.add_member(index, to, &member.status);
+            }
+            if member.is_some() || conversation {
+                self.event(index, &text);
+            }
+        }
+    }
+
+    fn add_member(&mut self, index: usize, nick: &str, status: &str) {
+        let member = Member {
+            nick: sanitize(nick),
+            status: status.into(),
+        };
+        self.buffers[index].members.insert(irc_lower(nick), member);
+    }
+
+    /// Tracks operator and voice changes in the member list.
+    fn apply_modes(&mut self, index: usize, modes: &[String]) {
+        let Some((letters, params)) = modes.split_first() else {
+            return;
+        };
+        let mut params = params.iter();
+        let mut adding = true;
+        for letter in letters.chars() {
+            if matches!(letter, '+' | '-') {
+                adding = letter == '+';
+                continue;
+            }
+            let status = self
+                .support
+                .status
+                .iter()
+                .find(|(l, _)| *l == letter)
+                .copied();
+            let Some((_, symbol)) = status else {
+                if self.support.always_param.contains(letter)
+                    || (adding && self.support.set_param.contains(letter))
+                {
+                    params.next();
+                }
+                continue;
+            };
+            let Some(member) = params
+                .next()
+                .and_then(|nick| self.buffers[index].members.get_mut(&irc_lower(nick)))
+            else {
+                continue;
+            };
+            let mut held: Vec<char> = member.status.chars().filter(|&c| c != symbol).collect();
+            if adding {
+                held.push(symbol);
+            }
+            held.sort_by_key(|&c| self.support.rank(Some(c)));
+            member.status = held.into_iter().collect();
+        }
+    }
+
+    fn on_numeric(&mut self, code: u16, message: &Message) {
+        let arg = |i| message.arg(i).unwrap_or_default();
+        // The first parameter of every numeric is our own nickname.
+        let rest = message.params.get(1..).unwrap_or_default();
+        match code {
+            RPL_WELCOME => {
+                self.registered = true;
+                self.nick = arg(0).into();
+                self.info(0, arg(1));
+                for channel in std::mem::take(&mut self.autojoin) {
+                    self.send(Message::new("JOIN").param(channel));
+                }
+            }
+            RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
+            RPL_NAMREPLY => {
+                let Some(index) = self.find(arg(2)) else {
+                    return;
+                };
+                if std::mem::take(&mut self.buffers[index].names_complete) {
+                    self.buffers[index].members.clear();
+                }
+                for name in arg(3).split_whitespace() {
+                    let symbol = |c| self.support.status.iter().any(|&(_, s)| s == c);
+                    let nick = name.trim_start_matches(symbol);
+                    let status = &name[..name.len() - nick.len()];
+                    self.add_member(index, nick, status);
+                }
+            }
+            RPL_ENDOFNAMES => {
+                if let Some(index) = self.find(arg(1)) {
+                    self.buffers[index].names_complete = true;
+                }
+            }
+            RPL_TOPIC => match self.find(arg(1)) {
+                Some(index) => {
+                    self.buffers[index].topic = sanitize(arg(2));
+                    self.event(index, format!("Topic: {}", arg(2)));
+                }
+                None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
+            },
+            RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFWHOIS
+            | RPL_ENDOFWHO | RPL_ENDOFBANLIST | RPL_ENDOFMOTD => {}
+            RPL_LIST => {
+                let text = format!("{} ({} users) {}", arg(1), arg(2), arg(3));
+                self.info(self.active, text);
+            }
+            ERR_NICKNAMEINUSE if !self.registered => {
+                let taken = arg(1).to_owned();
+                let next = format!("{}_", truncate_utf8(&taken, 25));
+                // A name this long cannot grow any further.
+                if next.len() <= taken.len() {
+                    return self.error("Nickname is in use. Choose another with /nick");
+                }
+                self.info(0, format!("{taken} is in use, trying {next}"));
+                self.nick.clone_from(&next);
+                self.send(Message::new("NICK").param(next));
+            }
+            ERR_UNKNOWNCOMMAND if !self.registered => {} // a server without CAP
+            400..=599 => {
+                let index = rest
+                    .iter()
+                    .find_map(|param| self.find(param))
+                    .unwrap_or(self.active);
+                self.note(index, LineKind::Error, rest.join(" "));
+            }
+            // The welcome banner, until a channel or command is in view.
+            0..=99 | 250..=269 | 372 | 375 => self.info(0, rest.join(" ")),
+            _ => self.info(self.active, rest.join(" ")),
+        }
+    }
+
+    // --- Keyboard ---------------------------------------------------------
+
+    pub fn on_paste(&mut self, text: &str) {
+        // Newlines become spaces so that a paste cannot send by itself.
+        self.completion = None;
+        self.input.insert(&sanitize(text));
+    }
+
+    /// `page` is the number of lines PageUp and PageDown move by.
+    pub fn on_key(&mut self, key: KeyEvent, page: usize) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code != KeyCode::Tab {
+            self.completion = None;
+        }
+        match key.code {
+            KeyCode::Char('c') if ctrl => self.quit(""),
+            KeyCode::Char('n') if ctrl => self.switch((self.active + 1) % self.buffers.len()),
+            KeyCode::Char('p') if ctrl => {
+                self.switch((self.active + self.buffers.len() - 1) % self.buffers.len());
+            }
+            KeyCode::Char('a') if ctrl => self.input.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.input.cursor = self.input.text.len(),
+            KeyCode::Char('u') if ctrl => self.input.delete_back_to(0),
+            KeyCode::Char('w') if ctrl => self.input.delete_back_to(self.input.word_start()),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                self.input.insert(c.encode_utf8(&mut [0; 4]));
+            }
+            KeyCode::Backspace => self.input.delete_back_to(self.input.previous()),
+            KeyCode::Delete => {
+                let end = self.input.next();
+                self.input.text.drain(self.input.cursor..end);
+            }
+            KeyCode::Left => self.input.cursor = self.input.previous(),
+            KeyCode::Right => self.input.cursor = self.input.next(),
+            KeyCode::Home => self.input.cursor = 0,
+            KeyCode::End => self.input.cursor = self.input.text.len(),
+            KeyCode::Up => self.browse_history(true),
+            KeyCode::Down => self.browse_history(false),
+            KeyCode::PageUp => {
+                let buffer = &mut self.buffers[self.active];
+                let oldest = buffer.lines.len().saturating_sub(1);
+                buffer.scroll = (buffer.scroll + page).min(oldest);
+            }
+            KeyCode::PageDown => {
+                let buffer = &mut self.buffers[self.active];
+                buffer.scroll = buffer.scroll.saturating_sub(page);
+            }
+            KeyCode::Tab => self.complete(),
+            KeyCode::Enter => self.submit(),
+            _ => {}
+        }
+    }
+
+    fn browse_history(&mut self, older: bool) {
+        let position = self.browsing.as_ref().map(|(position, _)| *position);
+        let target = match (position, older) {
+            (None, true) => self.history.len().checked_sub(1),
+            (Some(position), true) => Some(position.saturating_sub(1)),
+            (Some(position), false) => Some(position + 1),
+            (None, false) => None,
+        };
+        let Some(target) = target else { return };
+        match self.history.get(target) {
+            Some(entry) => {
+                let entry = entry.clone();
+                match &mut self.browsing {
+                    Some((position, _)) => *position = target,
+                    None => self.browsing = Some((target, self.input.text.clone())),
+                }
+                self.input.set(entry);
+            }
+            // Past the newest entry: back to what was being typed.
+            None => {
+                if let Some((_, draft)) = self.browsing.take() {
+                    self.input.set(draft);
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self) {
+        match &mut self.completion {
+            Some(completion) => {
+                completion.index = (completion.index + 1) % completion.candidates.len();
+            }
+            None => {
+                let before = &self.input.text[..self.input.cursor];
+                let start = before.rfind(' ').map_or(0, |i| i + 1);
+                let word = irc_lower(&before[start..]);
+                if word.is_empty() {
+                    return;
+                }
+                let buffer = self.active_buffer();
+                let names: Vec<String> = if start == 0 && word.starts_with('/') {
+                    COMMANDS.iter().map(|c| c.0.to_owned()).collect()
+                } else if word.starts_with('#') {
+                    self.buffers.iter().map(|b| b.name.clone()).collect()
+                } else if buffer.kind == BufferKind::Query {
+                    vec![buffer.name.clone()]
+                } else {
+                    buffer.members.values().map(|m| m.nick.clone()).collect()
+                };
+                // A nickname that opens a line addresses that person.
+                let suffix = if start == 0 && !word.starts_with(['/', '#']) {
+                    ": "
+                } else {
+                    " "
+                };
+                let candidates: Vec<String> = names
+                    .into_iter()
+                    .filter(|name| irc_lower(name).starts_with(&word))
+                    .map(|name| name + suffix)
+                    .collect();
+                if candidates.is_empty() {
+                    return;
+                }
+                self.completion = Some(Completion {
+                    start,
+                    candidates,
+                    index: 0,
+                });
+            }
+        }
+        if let Some(completion) = &self.completion {
+            self.input.delete_back_to(completion.start);
+            self.input.insert(&completion.candidates[completion.index]);
+        }
+    }
+
+    // --- Commands ---------------------------------------------------------
+
+    fn submit(&mut self) {
+        let text = std::mem::take(&mut self.input).text;
+        self.browsing = None;
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.history.back() != Some(&text) {
+            self.history.push_back(text.clone());
+            if self.history.len() > MAX_HISTORY {
+                self.history.pop_front();
+            }
+        }
+        self.buffers[self.active].scroll = 0;
+        match text.strip_prefix('/') {
+            // `//text` sends a message that starts with a slash.
+            Some(rest) if !rest.starts_with('/') => self.command(rest),
+            Some(literal) => self.say_here(literal, false),
+            None => self.say_here(&text, false),
+        }
+    }
+
+    fn quit(&mut self, reason: &str) {
+        let mut quit = Message::new("QUIT");
+        if !reason.is_empty() {
+            quit = quit.trailing(reason);
+        }
+        self.send(quit);
+        self.should_quit = true;
+    }
+
+    fn command(&mut self, line: &str) {
+        let (name, args) = split_word(line);
+        let name = format!("/{}", name.to_ascii_lowercase());
+        let (first, after_first) = split_word(args);
+        let here = self.active_buffer();
+        let (here_name, here_kind) = (here.name.clone(), here.kind);
+        // For commands with an optional leading channel: the channel named, or
+        // else the one on screen, and the remaining arguments.
+        let scoped = || {
+            if first.starts_with('#') {
+                Some((first.to_owned(), after_first))
+            } else {
+                (here_kind == BufferKind::Channel).then(|| (here_name.clone(), args))
+            }
+        };
+
+        if !self.connected && !matches!(name.as_str(), "/quit" | "/help" | "/part") {
+            return self.error("Not connected. /quit and start again to reconnect");
+        }
+        let message = match name.as_str() {
+            "/help" => {
+                for (name, usage, summary) in COMMANDS {
+                    self.info(self.active, format!("{name} {usage} - {summary}"));
+                }
+                let keys = "Tab completes, Up/Down recall, Ctrl+N/Ctrl+P switch, PgUp/PgDn scroll";
+                return self.info(self.active, keys);
+            }
+            "/quit" => return self.quit(args),
+            "/join" if !first.is_empty() => {
+                let channel = if first.starts_with('#') {
+                    first.to_owned()
+                } else {
+                    format!("#{first}")
+                };
+                let message = Message::new("JOIN").param(channel);
+                match split_word(after_first).0 {
+                    "" => message,
+                    key => message.param(key),
+                }
+            }
+            "/part" => {
+                if !first.starts_with('#') && here_kind == BufferKind::Query {
+                    return self.close(self.active);
+                }
+                let Some((channel, reason)) = scoped() else {
+                    return self.usage("/part");
+                };
+                // There is nothing to leave on the server after a kick.
+                if let Some(index) = self.find(&channel)
+                    && !self.buffers[index].joined
+                {
+                    return self.close(index);
+                }
+                let message = Message::new("PART").param(channel);
+                if reason.is_empty() {
+                    message
+                } else {
+                    message.trailing(reason)
+                }
+            }
+            "/msg" if !first.is_empty() => {
+                if !first.starts_with('#') {
+                    let index = self.open(first, BufferKind::Query);
+                    self.switch(index);
+                }
+                if !after_first.is_empty() {
+                    self.say(first, after_first, false);
+                }
+                return;
+            }
+            "/me" if !args.is_empty() => return self.say_here(args, true),
+            "/nick" if !first.is_empty() => Message::new("NICK").param(first),
+            "/topic" => match scoped() {
+                Some((channel, "")) => Message::new("TOPIC").param(channel),
+                Some((channel, text)) => Message::new("TOPIC").param(channel).trailing(text),
+                None => return self.usage("/topic"),
+            },
+            "/kick" => match scoped() {
+                Some((channel, rest)) if !rest.is_empty() => {
+                    let (nick, reason) = split_word(rest);
+                    let message = Message::new("KICK").param(channel).param(nick);
+                    if reason.is_empty() {
+                        message
+                    } else {
+                        message.trailing(reason)
+                    }
+                }
+                _ => return self.usage("/kick"),
+            },
+            "/mode" => {
+                let mut message = Message::new("MODE");
+                if first.is_empty() || first.starts_with(['+', '-']) {
+                    let target = if here_kind == BufferKind::Channel {
+                        here_name
+                    } else {
+                        self.nick.clone()
+                    };
+                    message = message.param(target);
+                }
+                args.split_whitespace().fold(message, Message::param)
+            }
+            "/invite" if !first.is_empty() => {
+                let channel = split_word(after_first).0;
+                let channel = match channel {
+                    "" if here_kind == BufferKind::Channel => here_name,
+                    "" => return self.usage("/invite"),
+                    named => named.into(),
+                };
+                Message::new("INVITE").param(first).param(channel)
+            }
+            "/names" => match scoped() {
+                Some((channel, _)) => Message::new("NAMES").param(channel),
+                None => return self.usage("/names"),
+            },
+            "/whois" if !first.is_empty() => Message::new("WHOIS").param(first),
+            "/list" => Message::new("LIST"),
+            known if COMMANDS.iter().any(|c| c.0 == known) => return self.usage(known),
+            unknown => {
+                return self.error(format!("Unknown command {unknown}. Try /help"));
+            }
+        };
+        if message.encode().is_err() {
+            return self.error(format!(
+                "{name}: names cannot contain spaces or start with ':'"
+            ));
+        }
+        self.send(message);
+    }
+
+    fn usage(&mut self, name: &str) {
+        if let Some((name, usage, _)) = COMMANDS.iter().find(|c| c.0 == name) {
+            self.error(format!("Usage: {name} {usage}"));
+        }
+    }
+
+    fn say_here(&mut self, text: &str, action: bool) {
+        let buffer = self.active_buffer();
+        match buffer.kind {
+            _ if !self.connected => {
+                self.error("Not connected. /quit and start again to reconnect");
+            }
+            BufferKind::Server => self.error("Join a channel first, for example /join #lobby"),
+            BufferKind::Channel if !buffer.joined => {
+                self.error("You are not in this channel. /join to return");
+            }
+            BufferKind::Channel | BufferKind::Query => {
+                let target = buffer.name.clone();
+                self.say(&target, text, action);
+            }
+        }
+    }
+
+    /// Sends text, split so that no part is cut off when the server relays it.
+    fn say(&mut self, target: &str, text: &str, action: bool) {
+        // The relayed line gains ":nick!user@host ", of which we know only the
+        // nickname, so allow for the longest usual user and host.
+        let overhead = ":!@ PRIVMSG  :\r\n".len() + self.nick.len() + 11 + 63 + target.len();
+        let framing = if action { "\u{1}ACTION \u{1}".len() } else { 0 };
+        let room = 512_usize.saturating_sub(overhead + framing).max(64);
+        for part in split_text(text, room) {
+            let body = if action {
+                format!("\u{1}ACTION {part}\u{1}")
+            } else {
+                part.to_owned()
+            };
+            let message = Message::new("PRIVMSG").param(target).trailing(&body);
+            if message.encode().is_err() {
+                return self.error(format!("Cannot send to '{target}'"));
+            }
+            self.send(message);
+            // With echo-message the server sends our own messages back, which
+            // shows them in the order everyone else sees.
+            if !self.echo {
+                let index = self.find(target).unwrap_or(self.active);
+                let nick = self.nick.clone();
+                self.show_text(index, Local::now(), &nick, &body, false);
+            }
+        }
+    }
+
+    /// Buffers with unread activity, most important first, for the status bar.
+    pub fn activity(&self) -> Vec<(usize, &Buffer)> {
+        let mut unread: Vec<(usize, &Buffer)> = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.unread > 0)
+            .collect();
+        unread.sort_by_key(|(_, b)| Reverse(b.highlight));
+        unread
+    }
+}
+
+fn split_word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.split_once(' ') {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn parenthesized(reason: &str) -> String {
+    if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    }
+}
+
+/// Whether `text` contains `nick` as a whole word.
+fn mentions(text: &str, nick: &str) -> bool {
+    let nick_char = |c: char| c.is_alphanumeric() || "-_[]{}\\|^`".contains(c);
+    text.split(|c| !nick_char(c)).any(|word| irc_eq(word, nick))
+}
+
+/// Splits text into parts of at most `max` bytes, at spaces where possible and
+/// never inside a character. `max` must be at least 4, the longest character.
+fn split_text(mut text: &str, max: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    while text.len() > max {
+        let head = truncate_utf8(text, max);
+        let cut = match head.rfind(' ') {
+            Some(space) if space > 0 => space,
+            _ => head.len(),
+        };
+        parts.push(&text[..cut]);
+        text = text[cut..].trim_start_matches(' ');
+    }
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts
+}
+
+/// Makes remote text safe to display: drops mIRC formatting codes and control
+/// characters (which could carry terminal escapes), and the bidirectional
+/// overrides that can disguise who said what.
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // Colour: up to two digits, then optionally a comma and two more.
+            '\u{3}' => {
+                let mut digits = 0;
+                while digits < 2 && chars.next_if(char::is_ascii_digit).is_some() {
+                    digits += 1;
+                }
+                let mut ahead = chars.clone();
+                if digits > 0
+                    && ahead.next() == Some(',')
+                    && ahead.next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    chars = ahead;
+                    chars.next_if(char::is_ascii_digit);
+                }
+            }
+            '\t' | '\n' => out.push(' '),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Breaks text into rows of at most `width` columns, preferring spaces. Returns
+/// byte ranges, so the caller can style parts of the text.
+pub fn wrap(text: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(2);
+    let mut rows = Vec::new();
+    let (mut start, mut columns) = (0, 0);
+    let mut last_space = None;
+    for (i, grapheme) in text.grapheme_indices(true) {
+        let w = grapheme.width();
+        if columns + w > width && i > start {
+            let (end, next) = match last_space {
+                _ if grapheme == " " => (i, i + 1),
+                Some(space) if space > start => (space, space + 1),
+                _ => (i, i),
+            };
+            rows.push(start..end);
+            start = next;
+            columns = text.get(start..i).map_or(0, |s| s.width());
+            last_space = None;
+            if start > i {
+                continue;
+            }
+        }
+        if grapheme == " " {
+            last_space = Some(i);
+        }
+        columns += w;
+    }
+    if start < text.len() || rows.is_empty() {
+        rows.push(start..text.len());
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        let identity = Identity {
+            nick: "me".into(),
+            user: "me".into(),
+            password: None,
+            channels: vec!["#c".into()],
+        };
+        let mut app = App::new("irc.test", &identity);
+        app.take_outgoing();
+        feed(&mut app, ":srv 001 me :Welcome");
+        app
+    }
+
+    fn joined() -> App {
+        let mut app = app();
+        app.take_outgoing();
+        feed(&mut app, ":me!u@h JOIN #c");
+        feed(&mut app, ":srv 353 me = #c :@op me +vic alice albert");
+        feed(&mut app, ":srv 366 me #c :End");
+        app
+    }
+
+    fn feed(app: &mut App, line: &str) {
+        app.on_message(&Message::parse(line).unwrap());
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE), 10);
+    }
+
+    fn ctrl(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL), 10);
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        text.chars().for_each(|c| key(app, KeyCode::Char(c)));
+    }
+
+    /// Types a line, presses Enter, and returns what was sent.
+    fn enter(app: &mut App, text: &str) -> Vec<String> {
+        typed(app, text);
+        key(app, KeyCode::Enter);
+        sent(app)
+    }
+
+    fn sent(app: &mut App) -> Vec<String> {
+        app.take_outgoing()
+            .iter()
+            .map(|m| m.encode().unwrap().trim_end().to_owned())
+            .collect()
+    }
+
+    fn last(app: &App, index: usize) -> &Line {
+        app.buffers[index].lines.back().unwrap()
+    }
+
+    #[test]
+    fn handshake() {
+        let identity = Identity {
+            nick: "me".into(),
+            user: "u".into(),
+            password: Some("pw".into()),
+            channels: vec!["#c".into()],
+        };
+        let mut app = App::new("irc.test", &identity);
+        assert_eq!(
+            sent(&mut app),
+            ["CAP LS 302", "PASS :pw", "NICK me", "USER u 0 * :u"]
+        );
+        feed(&mut app, ":s CAP * LS * :sasl=PLAIN server-time");
+        assert!(sent(&mut app).is_empty());
+        feed(&mut app, ":s CAP * LS :echo-message");
+        assert_eq!(sent(&mut app), ["CAP REQ :server-time echo-message"]);
+        feed(&mut app, ":s CAP * ACK :server-time echo-message");
+        assert_eq!(sent(&mut app), ["CAP END"]);
+        feed(&mut app, ":s 433 * me :in use");
+        assert_eq!(sent(&mut app), ["NICK me_"]);
+        feed(&mut app, ":s 001 me_ :Welcome");
+        assert_eq!(app.nick, "me_");
+        assert_eq!(sent(&mut app), ["JOIN #c"]);
+    }
+
+    #[test]
+    fn nick_collision_fallback_terminates() {
+        let mut app = app();
+        app.registered = false;
+        app.take_outgoing();
+        let mut nick = "x".repeat(20);
+        for _ in 0..20 {
+            feed(&mut app, &format!(":s 433 * {nick} :in use"));
+            match sent(&mut app).pop() {
+                Some(line) => nick = line["NICK ".len()..].to_owned(),
+                None => return,
+            }
+        }
+        panic!("still retrying with {nick}");
+    }
+
+    #[test]
+    fn member_list_follows_the_channel() {
+        let mut app = joined();
+        let list = |app: &App| -> Vec<String> {
+            let members = app.sorted_members();
+            members
+                .iter()
+                .map(|m| format!("{}{}", m.status, m.nick))
+                .collect()
+        };
+        assert_eq!(list(&app), ["@op", "+vic", "albert", "alice", "me"]);
+        feed(&mut app, ":op!u@h MODE #c +bo-v *!*@x alice vic");
+        feed(&mut app, ":albert!u@h NICK zed");
+        feed(&mut app, ":op!u@h QUIT :bye");
+        feed(&mut app, ":new!u@h JOIN #c");
+        feed(&mut app, ":alice!u@h KICK #c vic :out");
+        assert_eq!(list(&app), ["@alice", "me", "new", "zed"]);
+        // A refresh replaces the list instead of adding to it.
+        feed(&mut app, ":srv 353 me = #c :me");
+        feed(&mut app, ":srv 353 me = #c :alice");
+        feed(&mut app, ":srv 366 me #c :End");
+        assert_eq!(list(&app), ["alice", "me"]);
+    }
+
+    #[test]
+    fn unread_and_highlights() {
+        let mut app = joined();
+        app.switch(0);
+        feed(&mut app, ":op!u@h PRIVMSG #c :meow");
+        assert_eq!(
+            (app.buffers[1].unread, app.buffers[1].highlight),
+            (1, false)
+        );
+        feed(&mut app, ":op!u@h PRIVMSG #C :hey ME, look");
+        assert_eq!((app.buffers[1].unread, app.buffers[1].highlight), (2, true));
+        feed(&mut app, ":op!u@h PRIVMSG me :psst");
+        assert_eq!(
+            (app.buffers[2].name.as_str(), app.buffers[2].highlight),
+            ("op", true)
+        );
+        ctrl(&mut app, 'n');
+        assert_eq!((app.active, app.buffers[1].unread), (1, 0));
+        ctrl(&mut app, 'p');
+        ctrl(&mut app, 'p');
+        assert_eq!(app.active, 2, "switching wraps around");
+    }
+
+    #[test]
+    fn slash_commands() {
+        let mut app = joined();
+        for (input, expected) in [
+            ("/join rust", "JOIN #rust"),
+            ("/JOIN #rust key", "JOIN #rust key"),
+            ("/part", "PART #c"),
+            ("/part #c see you", "PART #c :see you"),
+            ("/nick you", "NICK you"),
+            ("/topic", "TOPIC #c"),
+            ("/topic new topic", "TOPIC #c :new topic"),
+            ("/topic #d other", "TOPIC #d :other"),
+            ("/kick bob", "KICK #c bob"),
+            ("/kick #d bob go away", "KICK #d bob :go away"),
+            ("/mode", "MODE #c"),
+            ("/mode +o bob", "MODE #c +o bob"),
+            ("/mode #d +i", "MODE #d +i"),
+            ("/invite bob", "INVITE bob #c"),
+            ("/msg #d hi there", "PRIVMSG #d :hi there"),
+            ("/me waves", "PRIVMSG #c :\u{1}ACTION waves\u{1}"),
+            ("hello all", "PRIVMSG #c :hello all"),
+            ("//not a command", "PRIVMSG #c :/not a command"),
+            ("/quit bye", "QUIT :bye"),
+        ] {
+            assert_eq!(enter(&mut app, input), [expected], "{input}");
+        }
+        assert!(app.should_quit);
+        for input in ["/bogus", "/join", "/kick", "/kick :x y"] {
+            assert!(enter(&mut app, input).is_empty(), "{input}");
+            assert_eq!(last(&app, 1).kind, LineKind::Error, "{input}");
+        }
+    }
+
+    #[test]
+    fn private_conversations() {
+        let mut app = joined();
+        assert_eq!(enter(&mut app, "/msg bob hi"), ["PRIVMSG bob :hi"]);
+        assert_eq!(app.active_buffer().name, "bob");
+        assert_eq!(last(&app, 2).text, "hi");
+        feed(&mut app, ":bob!u@h NICK robert");
+        assert_eq!(app.active_buffer().name, "robert");
+        assert!(enter(&mut app, "/part").is_empty());
+        assert_eq!((app.buffers.len(), app.active), (2, 1));
+    }
+
+    #[test]
+    fn echo_message_is_not_shown_twice() {
+        let mut app = joined();
+        feed(&mut app, ":s CAP me ACK :echo-message");
+        let before = app.buffers[1].lines.len();
+        enter(&mut app, "hello");
+        assert_eq!(app.buffers[1].lines.len(), before);
+        feed(&mut app, ":me!u@h PRIVMSG #c :hello");
+        assert_eq!(last(&app, 1).text, "hello");
+        feed(&mut app, ":me!u@h PRIVMSG bob :yo");
+        assert_eq!(app.buffers[2].name, "bob");
+    }
+
+    #[test]
+    fn kicked_then_parted() {
+        let mut app = joined();
+        feed(&mut app, ":op!u@h KICK #c me :bad");
+        assert!(enter(&mut app, "hello?").is_empty());
+        assert!(enter(&mut app, "/part").is_empty());
+        assert_eq!(app.buffers.len(), 1);
+    }
+
+    #[test]
+    fn completion_cycles_and_addresses() {
+        let mut app = joined();
+        typed(&mut app, "al");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text, "albert: ");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text, "alice: ");
+        typed(&mut app, "ask VI");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text, "alice: ask vic ");
+        ctrl(&mut app, 'u');
+        typed(&mut app, "/jo");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text, "/join ");
+        typed(&mut app, "zzz");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.input.text, "/join zzz");
+    }
+
+    #[test]
+    fn history_restores_the_draft() {
+        let mut app = joined();
+        enter(&mut app, "one");
+        enter(&mut app, "two");
+        typed(&mut app, "draft");
+        let mut seen = Vec::new();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Down,
+        ] {
+            key(&mut app, code);
+            seen.push(app.input.text.clone());
+        }
+        assert_eq!(seen, ["two", "one", "one", "two", "draft"]);
+    }
+
+    #[test]
+    fn editing_respects_graphemes() {
+        let mut app = joined();
+        typed(&mut app, "ae\u{301}b");
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input.text, "ab");
+        key(&mut app, KeyCode::Delete);
+        key(&mut app, KeyCode::Delete);
+        assert_eq!(app.input.text, "a");
+        ctrl(&mut app, 'w');
+        app.on_paste("x\r\n/quit\n");
+        assert_eq!(app.input.text, "x /quit ");
+        assert!(sent(&mut app).is_empty(), "pasting never submits");
+    }
+
+    #[test]
+    fn scrolled_view_stays_put() {
+        let mut app = joined();
+        for n in 0..50 {
+            feed(&mut app, &format!(":op!u@h PRIVMSG #c :{n}"));
+        }
+        key(&mut app, KeyCode::PageUp);
+        feed(&mut app, ":op!u@h PRIVMSG #c :new");
+        assert_eq!(app.buffers[1].scroll, 11);
+        key(&mut app, KeyCode::PageDown);
+        key(&mut app, KeyCode::PageDown);
+        assert_eq!(app.buffers[1].scroll, 0);
+    }
+
+    #[test]
+    fn sanitizing() {
+        assert_eq!(sanitize("\u{3}04,12red\u{3} \u{2}bold\u{f}"), "red bold");
+        assert_eq!(sanitize("\u{3}4,x"), ",x");
+        assert_eq!(sanitize("\u{1b}]0;pwned\u{7}\u{9b}31m"), "]0;pwned31m");
+        assert_eq!(sanitize("a\u{202e}b\tc"), "ab c");
+    }
+
+    #[test]
+    fn long_messages_are_split_without_loss() {
+        assert_eq!(split_text("aaa bbb ccc", 7), ["aaa", "bbb ccc"]);
+        assert_eq!(split_text("ééééé", 4), ["éé", "éé", "é"]);
+        let mut app = joined();
+        let parts = enter(&mut app, &"word ".repeat(300));
+        assert!(parts.len() > 2);
+        let words: usize = parts.iter().map(|p| p.matches("word").count()).sum();
+        assert_eq!(words, 300);
+        // Must still fit once the server has prefixed our hostmask.
+        assert!(parts.iter().all(|p| p.len() + 80 <= 510));
+    }
+
+    #[test]
+    fn wrapping() {
+        let rows = |text: &str, width| -> Vec<String> {
+            wrap(text, width)
+                .into_iter()
+                .map(|r| text[r].to_owned())
+                .collect()
+        };
+        assert_eq!(rows("", 5), [""]);
+        assert_eq!(rows("hello world", 5), ["hello", "world"]);
+        assert_eq!(rows("hello world", 8), ["hello", "world"]);
+        assert_eq!(rows("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(rows("日本語", 4), ["日本", "語"]);
+        assert_eq!(rows("a b c d", 3), ["a b", "c d"]);
+    }
+
+    #[test]
+    fn odd_messages_do_not_panic() {
+        let mut app = joined();
+        for command in [
+            "JOIN", "PART", "KICK", "QUIT", "NICK", "TOPIC", "MODE", "INVITE", "PRIVMSG", "CAP",
+            "001", "005", "332", "353", "366", "433", "999", "WAT",
+        ] {
+            for args in ["", " #c", " #c :", " me #c", " #c +o-+vb", " :", " a b c d"] {
+                feed(&mut app, &format!("{command}{args}"));
+                feed(&mut app, &format!(":me!u@h {command}{args}"));
+                feed(&mut app, &format!(":op {command}{args}"));
+                let _ = (app.active_buffer(), app.sorted_members());
+            }
+        }
+        app.on_closed("gone");
+    }
+}

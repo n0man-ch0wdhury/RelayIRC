@@ -1,0 +1,101 @@
+# Architecture
+
+## Crates
+
+| Crate | Contents |
+|---|---|
+| `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `rate_limit`, `tls` |
+| `relayirc-client` | `net` (connection tasks), `app` (state, no I/O), `ui` (drawing, no state changes) |
+
+The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
+
+## The hub
+
+`Hub` is a single task that owns every client, nickname and channel. Sessions send it events through
+one bounded queue, and it applies them one at a time. Consequences:
+
+- There are no locks, and no command sees another half-applied. Two clients asking for the same
+  nickname are simply ordered.
+- All clients see channel events in the same order.
+- Authorization cannot race with a change of status. `KICK`, `MODE` and `+t`-protected `TOPIC` go
+  through one check, `Hub::require_operator`, in `hub.rs`.
+- State is limited to one core. A message costs one serialization plus one queue push per recipient.
+  Sharding by channel would be the next step, if that ever became the bottleneck.
+
+Handlers are grouped under `hub/`: `registration`, `channels`, `messaging` and `queries`.
+
+## Backpressure
+
+| Queue | Size | When full |
+|---|---|---|
+| Sessions to hub | 1024 events | Sessions wait and stop reading, so TCP slows the senders |
+| Hub to each client (SendQ) | 256 entries | The client is disconnected: `Max SendQ exceeded` |
+
+The hub only ever uses `try_send`. It cannot block on a client, so the two queues cannot deadlock.
+
+Details that matter:
+
+- **One reply, one entry.** The lines answering a command are queued together. Otherwise `LIST` on a
+  server with 300 channels would disconnect a healthy client.
+- **Shared broadcasts.** A message is serialized once per tag combination in use (four at most) and
+  the bytes are reference-counted across recipients.
+- **Overflow is handled after the event.** Clients that overflow are marked, then removed once the
+  broadcast is complete. Announcing a removal can overflow others, so this repeats until none are left.
+
+The SendQ is limited by entries, not bytes. Most entries are one line of up to about 4 KiB, but a
+`LIST` reply grows with the number of channels. Size `--max-clients` with that in mind.
+
+## Connection life cycle
+
+```text
+ accepted -> [TLS handshake] -> unregistered -> registered -> closing -> closed
+                                     |              |            ^
+                                     +--------------+------------+
+```
+
+**Registration** needs `NICK`, `USER`, and the end of `CAP` negotiation if it was started, in any
+order. The password is checked at that moment. Clients that have not registered within 60 seconds
+are dropped, which also frees any nickname they were holding.
+
+**Closing** always goes through the hub, whatever the cause:
+
+1. On EOF, a read or write error, or a ping timeout, the session sends `Disconnect`. For `QUIT`, SendQ
+   overflow, a registration timeout or shutdown, the hub acts on its own.
+2. The hub removes the client, sends `QUIT` to everyone sharing a channel, and sets the close signal.
+3. The write loop sends what is queued, then `ERROR :<reason>`, within 5 seconds. For a slow consumer
+   it skips the queue, and finishes only the line it was in the middle of.
+4. The session reads and discards input for up to half a second. Closing a socket with unread input
+   makes the kernel send a reset, which could destroy the `ERROR` line.
+
+Writes are cancel-safe, so a blocked socket never delays the close signal.
+
+**Shutdown** (`SIGINT` or `SIGTERM`) stops the listeners, sends every client a `NOTICE` and an `ERROR`,
+and waits for the sockets to flush, up to a limit.
+
+## Watchdog and rate limit
+
+Both live in the session's read loop.
+
+After 60 seconds without a line from the client, the server sends `PING`. If another 30 seconds pass
+in silence, it disconnects the client. Any line counts as a sign of life, not only `PONG`.
+
+The token bucket allows 10 messages at once and 5 per second after that. A client over the limit is
+*delayed*, not cut off: the session stops reading until a token is available. Nothing is lost, and
+pasting a few lines is not punished.
+
+## Untrusted input
+
+- The codec holds at most one maximum-size line per client. Longer lines are skipped as they arrive
+  and answered with `417`. A line that reaches 64 KiB without ending closes the connection.
+- The serializer returns an error for anything that would parse differently on the other side, such
+  as embedded line breaks. A message can never smuggle in a second command.
+- Ban masks are matched in O(mask × text), with no exponential case.
+- The client strips control characters and bidirectional overrides from everything it displays, so a
+  message cannot carry terminal escape sequences.
+
+## Tests
+
+`crates/relayirc-server/tests/integration.rs` runs a real server on an ephemeral port. To show that
+something was *not* sent, tests use `PING` as a fence: the hub handles events in order, so whatever
+preceded the `PONG` is everything there was. That avoids sleeps and the flakiness they bring.

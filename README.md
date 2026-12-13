@@ -1,0 +1,147 @@
+# RelayIRC
+
+A lightweight, RFC 1459 / IRCv3-compatible chat server and terminal client, written in Rust.
+
+- **`relayirc-server`**: async TCP/TLS server. Works with irssi, WeeChat and other standard clients.
+- **`relayirc-client`**: terminal client with channels, private messages, completion and unread markers.
+- **`relayirc-proto`**: the parser, serializer and line codec they share, usable on its own.
+
+## Quick start
+
+```sh
+cargo build --release
+
+# Terminal 1
+./target/release/relayirc-server
+
+# Terminals 2 and 3
+./target/release/relayirc-client --nick alice --channel '#lobby'
+./target/release/relayirc-client --nick bob --channel '#lobby'
+```
+
+You need a recent stable Rust toolchain and a C compiler (for the TLS library).
+
+## Server
+
+By default the server listens on `127.0.0.1:6667`, reachable only from the same machine. To accept
+outside connections, pass `--bind 0.0.0.0:6667`.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--bind` | `127.0.0.1:6667` | Plaintext listen address |
+| `--tls-cert`, `--tls-key` | none | PEM files; giving both enables TLS |
+| `--tls-bind` | `127.0.0.1:6697` | TLS listen address |
+| `--tls-only` | off | No plaintext listener |
+| `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
+| `--motd` | a greeting | Message text, or `@FILE` to read a file |
+| `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
+| `--max-clients` | 1024 | Simultaneous connections |
+| `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
+| `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
+
+Set `RUST_LOG=debug` for more logging. `SIGINT` and `SIGTERM` shut down cleanly.
+
+### TLS with a self-signed certificate
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+  -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+  -addext basicConstraints=critical,CA:FALSE -keyout key.pem -out cert.pem
+
+./target/release/relayirc-server --tls-cert cert.pem --tls-key key.pem
+./target/release/relayirc-client --server localhost --tls --tls-ca cert.pem --nick alice
+```
+
+`CA:FALSE` matters: the client rejects a CA certificate presented as a server certificate. Without
+`--tls-ca`, the client trusts the public certificate authorities.
+
+## Client
+
+| Command | |
+|---|---|
+| `/join <#channel>`, `/part [#channel] [reason]` | Join; leave, or close a private conversation |
+| `/msg <target> [text]`, `/me <action>` | Private message; action |
+| `/nick <nick>`, `/whois <nick>` | Rename yourself; look someone up |
+| `/topic [#channel] [text]` | Show or change the topic |
+| `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
+| `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
+| `/list`, `/names [#channel]` | List channels; refresh members |
+| `/quit [reason]`, `/help` | Exit; show commands |
+
+Where the channel is optional, it defaults to the one on screen. `//text` sends a line starting with `/`.
+
+| Key | |
+|---|---|
+| `Tab` | Complete nicknames, channels and commands; press again to cycle |
+| `Up`, `Down` | Input history |
+| `Ctrl+N`, `Ctrl+P` | Next and previous buffer |
+| `PgUp`, `PgDn` | Scroll |
+| `Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U` | Start, end, delete word, delete to start |
+| `Ctrl+C` | Quit |
+
+## Wire protocol
+
+Any TCP tool will do, for example `nc -C 127.0.0.1 6667`. `C:` and `S:` mark the two sides.
+
+```text
+C: NICK alice
+C: USER alice 0 * :Alice
+S: :irc.relayirc.local 001 alice :Welcome to the RelayIRC Network, alice!~alice@127.0.0.1
+   ... 002-005, then 375, 372 and 376 ...
+C: JOIN #lobby
+S: :alice!~alice@127.0.0.1 JOIN #lobby
+S: :irc.relayirc.local 353 alice = #lobby :@alice
+S: :irc.relayirc.local 366 alice #lobby :End of /NAMES list
+S: :bob!~bob@127.0.0.1 JOIN #lobby
+S: :bob!~bob@127.0.0.1 PRIVMSG #lobby :hi alice
+```
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) lists every command, reply and limit.
+
+## Architecture
+
+```text
+ socket -> read loop --+                        +-> SendQ (256) -> write loop -> socket
+ socket -> read loop --+-> event queue -> hub --+-> SendQ (256) -> write loop -> socket
+ socket -> read loop --+      (1024)            +-> SendQ (256) -> write loop -> socket
+```
+
+One task, the hub, owns all state and handles one event at a time, so there are no locks. It never
+waits for a client: whoever cannot keep up is disconnected. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Benchmarks
+
+`cargo run --release -p relayirc-server --example bench -- [members] [messages]`
+
+Measured on a laptop (AMD Ryzen 5 7535HS, Linux) over loopback. Server and clients share the CPU, and
+the rate limit is off.
+
+| | |
+|---|---|
+| Parse a `PRIVMSG`, borrowed / owned | 84 ns / 174 ns |
+| Serialize a `PRIVMSG` | 126 ns |
+| 100-member channel, 10,000 messages | 4.3 M deliveries/s; latency p50 0.5 ms, p99 1.0 ms |
+| 500-member channel, 5,000 messages | 4.3 M deliveries/s; latency p50 3.0 ms, p99 7.6 ms |
+
+Latency is measured under full load from one sender. Expect different numbers over a real network.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Clippy is configured to reject `unwrap`, `expect`, `panic!` and `todo!` outside tests, and `unsafe`
+is forbidden.
+
+## Not included
+
+Accounts and SASL, message history, server-to-server links, server operators, and automatic
+reconnection in the client.
+
+## License
+
+MIT
