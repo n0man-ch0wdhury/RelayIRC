@@ -294,6 +294,7 @@ mod tests {
             nick: "me".into(),
             user: "me".into(),
             password: None,
+            login: None,
             channels: vec![],
         };
         let mut app = App::new("irc.test", &identity);

@@ -4,6 +4,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use relayirc_proto::numerics::*;
@@ -224,12 +226,27 @@ struct Completion {
     index: usize,
 }
 
+/// An account to log in to.
+#[derive(Clone)]
+pub struct Login {
+    pub account: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Login {
+    /// Leaves out the password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Login({})", self.account)
+    }
+}
+
 /// What to register with.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub nick: String,
     pub user: String,
     pub password: Option<String>,
+    pub login: Option<Login>,
     pub channels: Vec<String>,
 }
 
@@ -241,11 +258,14 @@ pub struct App {
     pub input: Input,
     pub connected: bool,
     pub should_quit: bool,
-    /// The server turned us away for good, as with a wrong password.
+    /// Reconnecting would be pointless, as after a wrong password.
     pub refused: bool,
     registered: bool,
     user: String,
     password: Option<String>,
+    login: Option<Login>,
+    /// The account this session is logged in to.
+    account: Option<String>,
     /// The nickname asked for at startup.
     first_nick: String,
     /// The nickname held when the connection was lost, until it is back. The
@@ -280,6 +300,8 @@ impl App {
             registered: false,
             user: identity.user.clone(),
             password: identity.password.clone(),
+            login: identity.login.clone(),
+            account: None,
             first_nick: identity.nick.clone(),
             reclaim: None,
             channels: identity.channels.clone(),
@@ -429,6 +451,7 @@ impl App {
         self.connected = true;
         self.refused = false;
         self.echo = false;
+        self.account = None;
         self.offered_caps.clear();
         self.support = Support::default();
         // Anything still queued was meant for the old session.
@@ -485,6 +508,7 @@ impl App {
             "PING" => self.send(Message::new("PONG").trailing(arg(0))),
             "PONG" | "TAGMSG" => {}
             "CAP" => self.on_cap(message),
+            "AUTHENTICATE" => self.send_credentials(),
             "PRIVMSG" | "NOTICE" => self.on_text(message),
             "JOIN" => {
                 let index = if is_me {
@@ -574,7 +598,12 @@ impl App {
                 let text = format!("{from} invited you to {0}. /join {0} to accept", arg(1));
                 self.info(self.active, text);
             }
-            "ERROR" => self.note(0, LineKind::Error, arg(0)),
+            "ERROR" => {
+                // Another of our own clients has taken over. Coming back would
+                // replace it in turn, and so on without end.
+                self.refused |= arg(0).starts_with("Replaced by");
+                self.note(0, LineKind::Error, arg(0));
+            }
             _ => self.info(
                 0,
                 format!("{} {}", message.command, message.params.join(" ")),
@@ -595,10 +624,16 @@ impl App {
                 if more {
                     return;
                 }
+                let offered = |cap: &&str| self.offered_caps.iter().any(|o| o == cap);
+                let sasl = self.login.as_ref().map(|_| "sasl");
                 let wanted: Vec<&str> = WANTED_CAPS
                     .into_iter()
-                    .filter(|cap| self.offered_caps.iter().any(|offered| offered == cap))
+                    .chain(sasl)
+                    .filter(offered)
                     .collect();
+                if sasl.is_some() && !wanted.contains(&"sasl") {
+                    self.error("Not logged in: the server does not offer logins here");
+                }
                 if wanted.is_empty() {
                     self.send(Message::new("CAP").param("END"));
                 } else {
@@ -607,14 +642,41 @@ impl App {
                 }
             }
             verdict @ ("ACK" | "NAK") => {
-                if verdict == "ACK" && arg(2).split_whitespace().any(|c| c == "echo-message") {
-                    self.echo = true;
-                }
-                if !self.registered {
-                    self.send(Message::new("CAP").param("END"));
+                let granted = |cap| verdict == "ACK" && arg(2).split_whitespace().any(|c| c == cap);
+                self.echo |= granted("echo-message");
+                if granted("sasl") {
+                    self.send(Message::new("AUTHENTICATE").param("PLAIN"));
+                } else {
+                    self.end_negotiation();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn end_negotiation(&mut self) {
+        if !self.registered {
+            self.send(Message::new("CAP").param("END"));
+        }
+    }
+
+    /// Answers the server's `AUTHENTICATE +` with the credentials.
+    fn send_credentials(&mut self) {
+        let Some(Login { account, password }) = &self.login else {
+            return;
+        };
+        let response = BASE64.encode(format!("\0{account}\0{password}"));
+        let mut rest = response.as_str();
+        // Sent in pieces of 400. The first shorter one, if need be empty, marks
+        // the end.
+        loop {
+            let (chunk, tail) = rest.split_at(rest.len().min(400));
+            let data = if chunk.is_empty() { "+" } else { chunk };
+            self.outgoing.push(Message::new("AUTHENTICATE").param(data));
+            if chunk.len() < 400 {
+                return;
+            }
+            rest = tail;
         }
     }
 
@@ -767,6 +829,13 @@ impl App {
                 self.nick = arg(0).into();
                 self.info(0, arg(1));
                 self.reclaim.take_if(|nick| irc_eq(nick, &self.nick));
+                let nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
+                // Owning the nickname, we need not wait for it to be free.
+                if !irc_eq(&nick, &self.nick)
+                    && self.account.as_ref().is_some_and(|a| irc_eq(a, &nick))
+                {
+                    self.send(Message::new("NICK").param(nick));
+                }
                 self.join_channels();
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
@@ -801,6 +870,15 @@ impl App {
             RPL_LIST => {
                 let text = format!("{} ({} users) {}", arg(1), arg(2), arg(3));
                 self.info(self.active, text);
+            }
+            RPL_LOGGEDIN => {
+                self.account = Some(arg(2).into());
+                self.info(0, arg(3));
+            }
+            RPL_SASLSUCCESS => self.end_negotiation(),
+            ERR_SASLFAIL | ERR_SASLTOOLONG | ERR_SASLABORTED => {
+                self.error(format!("Not logged in: {}", arg(1)));
+                self.end_negotiation();
             }
             ERR_PASSWDMISMATCH => {
                 self.refused = true;
@@ -1312,6 +1390,7 @@ mod tests {
             nick: "me".into(),
             user: "me".into(),
             password: None,
+            login: None,
             channels: vec!["#c".into()],
         };
         let mut app = App::new("irc.test", &identity);
@@ -1369,6 +1448,7 @@ mod tests {
             nick: "me".into(),
             user: "u".into(),
             password: Some("pw".into()),
+            login: None,
             channels: vec!["#c".into()],
         };
         let mut app = App::new("irc.test", &identity);
@@ -1483,6 +1563,88 @@ mod tests {
             assert!(enter(&mut app, input).is_empty(), "{input}");
             assert_eq!(last(&app, 1).kind, LineKind::Error, "{input}");
         }
+    }
+
+    /// An app that has an account, at the start of its handshake.
+    fn with_login(password: &str) -> App {
+        let identity = Identity {
+            nick: "me".into(),
+            user: "me".into(),
+            password: None,
+            login: Some(Login {
+                account: "me".into(),
+                password: password.into(),
+            }),
+            channels: vec![],
+        };
+        let mut app = App::new("irc.test", &identity);
+        sent(&mut app);
+        app
+    }
+
+    #[test]
+    fn login_happens_before_registration_completes() {
+        let mut app = with_login("secret");
+        feed(&mut app, ":s CAP * LS :sasl=PLAIN server-time");
+        assert_eq!(sent(&mut app), ["CAP REQ :server-time sasl"]);
+        feed(&mut app, ":s CAP * ACK :server-time sasl");
+        assert_eq!(sent(&mut app), ["AUTHENTICATE PLAIN"]);
+        feed(&mut app, "AUTHENTICATE +");
+        let response = BASE64.encode("\0me\0secret");
+        assert_eq!(sent(&mut app), [format!("AUTHENTICATE {response}")]);
+        feed(&mut app, ":s 900 * me!u@h me :You are now logged in as me");
+        assert!(sent(&mut app).is_empty());
+        feed(&mut app, ":s 903 * :Login successful");
+        assert_eq!(sent(&mut app), ["CAP END"]);
+    }
+
+    #[test]
+    fn long_credentials_are_sent_in_chunks() {
+        // The response is NUL, "me", NUL, password. 300 bytes encode to 400.
+        for (password, expected) in [
+            (295, vec![400, 1]),
+            (296, vec![400, 1]),
+            (297, vec![400, 4]),
+        ] {
+            let mut app = with_login(&"x".repeat(password));
+            feed(&mut app, "AUTHENTICATE +");
+            let lengths: Vec<usize> = sent(&mut app)
+                .iter()
+                .map(|line| line.len() - "AUTHENTICATE ".len())
+                .collect();
+            assert_eq!(lengths, expected, "{password}");
+        }
+    }
+
+    #[test]
+    fn a_failed_login_continues_without_an_account() {
+        let mut app = with_login("wrong");
+        feed(&mut app, ":s 904 * :Wrong account name or password");
+        assert_eq!(sent(&mut app), ["CAP END"]);
+        assert_eq!(last(&app, 0).kind, LineKind::Error);
+        let mut app = with_login("x");
+        feed(&mut app, ":s CAP * LS :server-time");
+        assert_eq!(last(&app, 0).kind, LineKind::Error);
+        assert_eq!(sent(&mut app), ["CAP REQ :server-time"]);
+    }
+
+    #[test]
+    fn an_owned_nickname_is_taken_back_at_once() {
+        let mut app = with_login("secret");
+        feed(&mut app, ":s 433 * me :in use");
+        feed(&mut app, ":s 900 * me_!u@h me :You are now logged in as me");
+        sent(&mut app);
+        feed(&mut app, ":s 001 me_ :Welcome");
+        assert_eq!(sent(&mut app), ["NICK me"]);
+    }
+
+    #[test]
+    fn a_replaced_session_does_not_come_back() {
+        let mut app = with_login("secret");
+        feed(&mut app, "ERROR :Connection reset");
+        assert!(!app.refused);
+        feed(&mut app, "ERROR :Replaced by the account owner");
+        assert!(app.refused);
     }
 
     #[test]

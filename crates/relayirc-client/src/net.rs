@@ -1,6 +1,7 @@
 //! The network side: connecting, and reader and writer tasks that talk to the
 //! UI only through channels.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,6 +69,16 @@ impl Address {
             host: host.into(),
             port,
         })
+    }
+}
+
+impl Address {
+    /// Whether this is the same machine, so that nobody can listen in.
+    pub fn is_local(&self) -> bool {
+        match self.host.parse::<IpAddr>() {
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => self.host.eq_ignore_ascii_case("localhost"),
+        }
     }
 }
 
@@ -210,5 +221,8 @@ mod tests {
         assert_eq!(parse("::1"), Some(("::1".into(), 6667)));
         assert_eq!(parse("host:notaport"), None);
         assert_eq!(parse(":6667"), None);
+        let local = |s| Address::parse(s, 1).unwrap().is_local();
+        assert!(local("127.0.0.1") && local("[::1]:7000") && local("LocalHost"));
+        assert!(!local("10.0.0.1") && !local("localhost.example"));
     }
 }
