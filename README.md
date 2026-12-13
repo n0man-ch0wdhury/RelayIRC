@@ -58,7 +58,7 @@ certificate without disconnecting anyone.
 ### Accounts
 
 Start the server with `--db irc.db` to enable accounts. An account reserves its nickname: nobody else can
-use it, and logging in takes it back from a session that is still holding it.
+use it.
 
 In the client, `/register <password>` creates an account for your current nickname. After that, start it
 with `--account <name>` and it asks for the password. Other clients can use SASL PLAIN to log in, and
@@ -68,13 +68,27 @@ Accounts are only offered over TLS, or to clients on the same machine, so that p
 overheard. Keep a copy of the database file.
 
 To change your password, enter `/passwd <current password>` and then `/passwd <new password>`. This
-disconnects your other sessions. If someone has forgotten theirs, reset it on the server, which can keep running:
+disconnects your other devices. If someone has forgotten theirs, reset it on the server, which can keep
+running:
 
 ```sh
 ./target/release/relayirc-server --db irc.db set-password alice
 ```
 
 A reset does not disconnect sessions that are already logged in.
+
+### Several devices
+
+Log in to the same account from up to ten devices, and they act as one user: others see one `alice` in the
+member list, who leaves when the last device does.
+
+- Messages you send or receive appear on all devices that are online.
+- Joining or leaving a channel, or changing your nickname, applies to all of them.
+- You are away once all devices are.
+- A device that connects later gets the channels, and their recent messages if the server keeps any.
+
+Each device has its own unread markers, and private messages sent while a device is offline do not reach
+it. This works with any client that logs in, and needs no settings.
 
 ### Message history
 
@@ -219,7 +233,7 @@ Where the channel is optional, it defaults to the one on screen. `//text` sends 
 If the connection drops, the client reconnects by itself, waiting from 2 seconds up to 2 minutes between
 attempts. It returns to your channels and takes your nickname back when the server releases it. If you
 are logged in, you also get the channel messages you missed. It stops trying if the server rejects the server
-password, if you log in to the same account elsewhere, or if a server operator disconnects you.
+password, if you change your password on another device, or if a server operator disconnects you.
 
 Members who are away are dimmed in the member list.
 

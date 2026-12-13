@@ -23,7 +23,11 @@ one bounded queue, and it applies them one at a time. Consequences:
 - State is limited to one core. A message costs one serialization plus one queue push per recipient.
   Sharding by channel would be the next step, if that ever became the bottleneck.
 
-Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging`, `operators`, `ownership`,
+A `User` is what others see: a nickname, an account, channels. A `Client` is one connection. Every client
+has a user, and an account's devices share one. The IDs have distinct types, so that a connection cannot be
+mistaken for a person. There is at most one registered user per account, kept in an index.
+
+Handlers are grouped under `hub/`: `registration`, `accounts`, `devices`, `channels`, `history`, `messaging`, `operators`, `ownership`,
 `presence` and `queries`.
 
 ## Backpressure
@@ -130,8 +134,9 @@ Guessing is limited per connection and, because reconnecting is cheap, also per 
 address rises when an attempt starts rather than when it fails, so parallel connections gain nothing. Its
 downside is that people behind one address share the limit.
 
-When an owner's login replaces an older session, the RelayIRC client that lost out does not reconnect.
-Otherwise two clients with the same account would replace each other forever.
+A client that logs in to an account in use joins the user who is there. Until it has registered it has a
+user of its own, which is then dropped. This also covers a connection that died unnoticed: the new one works
+at once, and the old one times out without anyone seeing it.
 
 ## History
 
@@ -186,7 +191,10 @@ alongside the keyboard. The interface therefore stays usable while offline.
   by a server restart do not all return at once. It starts over after a connection that lasted 30 seconds.
 - `App` keeps the list of channels the user wants to be in. Joining adds to it; parting, being kicked or
   closing the buffer removes. A second drop in the middle of rejoining therefore loses nothing.
-- After a network failure the server may still hold the old session, and with it the nickname. The client
+- When logged in, the client waits for the end of the message of the day before rejoining. If the server has
+  put it into channels by then, other devices are online, and what is missing was left there on purpose.
+  Rejoining it would bring it back for all devices.
+- After a network failure the server may still hold a guest's old session, and with it the nickname. The client
   registers under a fallback name and asks for the old one when it sees that session quit.
 - A failed *first* connection ends the program, since it usually means a mistyped address.
 

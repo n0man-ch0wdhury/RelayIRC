@@ -79,7 +79,7 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `TAGMSG <target>` | |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
-| `AWAY [reason]` | Without a reason, no longer away |
+| `AWAY [reason]` | Without a reason, no longer away. Counts once all [devices](#several-devices) are away |
 | `WHO [#channel or mask] [%fields[,token]]` | With fields, answers `354` as in WHOX |
 | `WHOIS <nick>`, `USERHOST <nick>...` | |
 | `CHATHISTORY <subcommand> ...` | See [History](#history) |
@@ -118,15 +118,31 @@ C: PASSWD :new password
 S: :irc.relayirc.local PASSWD SUCCESS alice :Password changed
 ```
 
-All other sessions of the account are then disconnected. Failures are answered with `FAIL PASSWD`, with the
+All other devices of the account are then disconnected. Failures are answered with `FAIL PASSWD`, with the
 additional codes `NOT_LOGGED_IN` and `WRONG_PASSWORD`. The latter counts as a failed login. Up to version
 0.1.0, the server did not ask for the current password.
 
-A nickname that belongs to an account gives `433` to everyone else. The owner, once logged in, can take it
-with `NICK` even if it is in use; the other session is disconnected.
+A nickname that belongs to an account gives `433` to everyone else. During registration, that is only
+decided at the end, as a login may follow.
 
 Three failed logins end the connection. Each address, or /64 network for IPv6, has ten failed logins,
 registrations and password changes per ten minutes.
+
+### Several devices
+
+A client that logs in to an account that is online becomes another device of the same user, up to ten in
+all. More are disconnected with `Too many devices`.
+
+- `001` names the user's current nickname, whatever the client asked for. Between `005` and the message of
+  the day, the server sends a `JOIN` with topic, names and recent messages for each channel the user is in.
+  A client can thus wait for `376` before it joins channels, and then see what has changed while it was
+  offline.
+- Everything sent to the user goes to all devices. `PRIVMSG`, `NOTICE` and `TAGMSG` from one device are also
+  sent to the others, with the user's own prefix. The sending device gets a copy only with `echo-message`.
+- A guest who logs in after registration first receives `PART` for each channel and `NICK`, then the same
+  as above. The server then tries to join the guest's channels as the user.
+- Others see a single user, with the address of the first device. Channel bans apply to that address.
+- `KILL`, and `KLINE` with a nickname, act on all devices.
 
 ## History
 
@@ -142,6 +158,9 @@ S: :irc.relayirc.local BATCH -history1
 
 Each tag requires its capability. Without `server-time`, the text starts with the time instead, as in
 `[01-01 12:00 UTC] hi alice`.
+
+A device that joins others gets the last 50 messages of each channel, as it may have missed some that the
+others received. A message counts as received, also for `+D`, once any device has it.
 
 To find out what has arrived, the server sends logged-in clients `PING :<number>` after such messages, at
 most about once per second. Messages count as received once the client answers `PONG :<number>`. If the
@@ -270,5 +289,5 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 ## Disconnection
 
 The server's last line is `ERROR :<reason>`: `Quit: ...`, `Ping timeout`, `Max SendQ exceeded`,
-`Registration timeout`, `Bad password`, `Too many failed logins`, `Replaced by the account owner`,
+`Registration timeout`, `Bad password`, `Too many failed logins`, `Too many devices`, `Replaced by the account owner`,
 `Password changed`, `Killed by <nick>: ...`, `Banned: ...`, `Line too long`, `Server full` or `Server shutting down`.
