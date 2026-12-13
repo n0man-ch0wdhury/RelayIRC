@@ -82,7 +82,7 @@ impl Hub {
                 &[
                     channel,
                     client.user(),
-                    &client.host,
+                    &client.peer.host,
                     server,
                     client.nick(),
                     &flags,
@@ -110,7 +110,8 @@ impl Hub {
                 // Naming someone exactly finds them even if they are invisible.
                 let visible =
                     !client.invisible || *other == id || nick == folded || peers.contains(other);
-                if visible && (glob_match(&folded, &nick) || glob_match(&folded, &client.host)) {
+                if visible && (glob_match(&folded, &nick) || glob_match(&folded, &client.peer.host))
+                {
                     row("*", client, "");
                 }
             }
@@ -137,7 +138,7 @@ impl Hub {
             let nick = client.nick();
             reply.numeric(
                 RPL_WHOISUSER,
-                &[nick, client.user(), &client.host, "*"],
+                &[nick, client.user(), &client.peer.host, "*"],
                 Some(&client.realname),
             );
             let mut channels: Vec<String> = client
@@ -159,12 +160,16 @@ impl Hub {
                 &[nick, &self.config.server_name],
                 Some(&self.config.network),
             );
-            if client.secure {
+            if client.peer.secure {
                 reply.numeric(
                     RPL_WHOISSECURE,
                     &[nick],
                     Some("is using a secure connection"),
                 );
+            }
+            if let Some(account) = &client.account {
+                let row = [nick, account.as_str()];
+                reply.numeric(RPL_WHOISACCOUNT, &row, Some("is logged in as"));
             }
             let idle = client.last_spoke.elapsed().as_secs().to_string();
             let signed_on = client.signed_on.to_string();
@@ -188,7 +193,7 @@ impl Hub {
             .iter()
             .take(5)
             .filter_map(|nick| self.clients.get(&self.find_user(nick)?))
-            .map(|c| format!("{}=+{}@{}", c.nick(), c.user(), c.host))
+            .map(|c| format!("{}=+{}@{}", c.nick(), c.user(), c.peer.host))
             .collect();
         self.numeric(id, RPL_USERHOST, &[], Some(&found.join(" ")));
     }

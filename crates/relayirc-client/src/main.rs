@@ -19,7 +19,7 @@ use relayirc_proto::{is_valid_channel, is_valid_nick};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::timeout;
 
-use crate::app::{App, Identity};
+use crate::app::{App, Identity, Login};
 use crate::link::{Link, LinkEvent, Target};
 use crate::net::{Address, NetEvent};
 
@@ -58,6 +58,11 @@ struct Args {
     /// visible to other local users
     #[arg(long, env = "RELAYIRC_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// Log in to this account. The password is asked for, or taken from the
+    /// environment variable RELAYIRC_ACCOUNT_PASSWORD
+    #[arg(short, long)]
+    account: Option<String>,
 }
 
 #[tokio::main]
@@ -95,6 +100,26 @@ async fn main() -> Result<()> {
     ensure!(io::stdout().is_terminal(), "this program needs a terminal");
 
     let address = Address::parse(&args.server, if args.tls { 6697 } else { 6667 })?;
+    let private = args.tls || address.is_local();
+    let login = match args.account {
+        Some(account) => {
+            ensure!(
+                private,
+                "use --tls with --account, or your password could be read on the way"
+            );
+            ensure!(
+                is_valid_nick(&account),
+                "'{account}' is not a valid account"
+            );
+            let password = match std::env::var("RELAYIRC_ACCOUNT_PASSWORD") {
+                Ok(password) => password,
+                Err(_) => rpassword::prompt_password(format!("Password for {account}: "))
+                    .context("cannot read the password")?,
+            };
+            Some(Login { account, password })
+        }
+        None => None,
+    };
     let target = Target {
         address,
         tls: args.tls,
@@ -106,6 +131,8 @@ async fn main() -> Result<()> {
         nick: args.nick,
         user,
         password: args.password.filter(|p| !p.is_empty()),
+        login,
+        private,
         channels,
     };
     let app = App::new(&target.address.host, &identity);

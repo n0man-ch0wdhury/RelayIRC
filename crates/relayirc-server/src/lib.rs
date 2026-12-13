@@ -1,6 +1,7 @@
 //! The RelayIRC server. `main.rs` is a thin CLI over [`Server`], which is a
 //! library so that tests and benchmarks can run it in-process.
 
+pub mod accounts;
 pub mod channel;
 pub mod config;
 pub mod hub;

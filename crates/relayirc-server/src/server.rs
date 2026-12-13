@@ -1,7 +1,9 @@
 //! Listeners, TLS, and the server's lifecycle.
 
+use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, debug, info, info_span, warn};
 
+use crate::accounts::{AccountStore, Accounts};
 use crate::config::Config;
 use crate::hub::Hub;
-use crate::session;
+use crate::session::{self, Peer};
 
 /// Events waiting for the hub. When full, sessions stop reading their sockets.
 const HUB_QUEUE: usize = 1024;
@@ -30,6 +33,7 @@ struct Listener {
 pub struct Server {
     config: Arc<Config>,
     listeners: Vec<Listener>,
+    accounts: Option<(AccountStore, HashSet<String>)>,
 }
 
 impl Server {
@@ -37,6 +41,7 @@ impl Server {
         Self {
             config: Arc::new(config),
             listeners: Vec::new(),
+            accounts: None,
         }
     }
 
@@ -56,10 +61,22 @@ impl Server {
         Ok(local)
     }
 
+    /// Enables accounts, stored in the given SQLite file.
+    pub fn use_database(&mut self, path: &Path) -> anyhow::Result<()> {
+        let store = AccountStore::open(path)?;
+        let keys = store.keys()?;
+        self.accounts = Some((store, keys));
+        Ok(())
+    }
+
     /// Runs until `shutdown` is cancelled and every client has been told.
     pub async fn run(self, shutdown: CancellationToken) {
         let (hub_tx, hub_rx) = mpsc::channel(HUB_QUEUE);
-        let hub = tokio::spawn(Hub::new(self.config.clone()).run(hub_rx, shutdown.clone()));
+        let accounts = self
+            .accounts
+            .map(|(store, keys)| Accounts::start(store, keys, hub_tx.clone()));
+        let hub =
+            tokio::spawn(Hub::new(self.config.clone(), accounts).run(hub_rx, shutdown.clone()));
         let slots = Arc::new(Semaphore::new(self.config.max_clients));
         let sessions = TaskTracker::new();
         let ids = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -136,9 +153,15 @@ async fn serve(
     if let Err(error) = stream.set_nodelay(true) {
         debug!(%error, "set_nodelay failed");
     }
-    let host = host_string(peer.ip());
+    let ip = peer.ip().to_canonical();
+    let mut client = Peer {
+        host: host_string(ip),
+        network: network_string(ip),
+        secure: false,
+        private: ip.is_loopback(),
+    };
     let Some(tls) = tls else {
-        return session::run(stream, id, host, false, hub, config).await;
+        return session::run(stream, id, client, hub, config).await;
     };
     let handshake = timeout(config.registration_timeout, tls.accept(stream));
     let result = tokio::select! {
@@ -146,7 +169,11 @@ async fn serve(
         result = handshake => result,
     };
     match result {
-        Ok(Ok(stream)) => session::run(stream, id, host, true, hub, config).await,
+        Ok(Ok(stream)) => {
+            client.secure = true;
+            client.private = true;
+            session::run(stream, id, client, hub, config).await;
+        }
         Ok(Err(error)) => debug!(%peer, %error, "TLS handshake failed"),
         Err(_) => debug!(%peer, "TLS handshake timed out"),
     }
@@ -155,7 +182,7 @@ async fn serve(
 /// The address as it appears in hostmasks. An IPv6 address starting with `:`
 /// would read as a trailing parameter, so it gets a leading zero.
 fn host_string(ip: IpAddr) -> String {
-    let host = ip.to_canonical().to_string();
+    let host = ip.to_string();
     if host.starts_with(':') {
         format!("0{host}")
     } else {
@@ -163,19 +190,32 @@ fn host_string(ip: IpAddr) -> String {
     }
 }
 
+/// The address for IPv4, and the /64 network for IPv6.
+fn network_string(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => {
+            let [a, b, c, d, ..] = ip.segments();
+            Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0).to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::host_string;
+    use super::{host_string, network_string};
 
     #[test]
     fn hosts_are_safe_as_parameters() {
         for (ip, host) in [
             ("127.0.0.1", "127.0.0.1"),
             ("::1", "0::1"),
-            ("::ffff:10.0.0.1", "10.0.0.1"),
             ("2001:db8::1", "2001:db8::1"),
         ] {
             assert_eq!(host_string(ip.parse().unwrap()), host);
         }
+        assert_eq!(network_string("10.0.0.1".parse().unwrap()), "10.0.0.1");
+        let v6 = "2001:db8:1:2:3:4:5:6".parse().unwrap();
+        assert_eq!(network_string(v6), "2001:db8:1:2::");
     }
 }

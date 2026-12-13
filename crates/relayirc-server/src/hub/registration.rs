@@ -16,6 +16,8 @@ impl Hub {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
+        let accounts = self.accounts.is_some() && client.peer.private;
+        let offered = |name: &str| accounts || !Caps::needs_accounts(name);
         let subcommand = args.first().map(|s| s.to_ascii_uppercase());
         let answer = |nick: &str, kind: &str, list: String| {
             Message::new("CAP")
@@ -27,7 +29,17 @@ impl Hub {
         let message = match subcommand.as_deref() {
             Some("LS") => {
                 client.negotiating |= !client.registered;
-                answer(client.nick(), "LS", Caps::NAMES.join(" "))
+                // Values such as the SASL mechanisms came with version 302.
+                let version = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let list: Vec<&str> = Caps::NAMES
+                    .into_iter()
+                    .filter(|name| offered(name))
+                    .map(|name| match name {
+                        "sasl" if version >= 302 => "sasl=PLAIN",
+                        name => name,
+                    })
+                    .collect();
+                answer(client.nick(), "LS", list.join(" "))
             }
             Some("LIST") => answer(client.nick(), "LIST", client.caps.enabled().join(" ")),
             Some("REQ") => {
@@ -40,7 +52,7 @@ impl Hub {
                         Some(name) => (name, false),
                         None => (item, true),
                     };
-                    caps.get_mut(name).map(|cap| *cap = on).is_some()
+                    offered(name) && caps.get_mut(name).map(|cap| *cap = on).is_some()
                 });
                 if known {
                     client.caps = caps;
@@ -116,9 +128,18 @@ impl Hub {
             return self.error(id, ERR_ERRONEUSNICKNAME, &[nick], "Erroneous nickname");
         }
         let key = irc_lower(nick);
-        // Owning the key already means this is only a change of case.
-        if self.nicks.get(&key).is_some_and(|&owner| owner != id) {
-            return self.error(id, ERR_NICKNAMEINUSE, &[nick], "Nickname is already in use");
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let owns = client.owns(&key);
+        // Before registration a login may still follow, so `try_register` checks.
+        let reserved = client.registered && !owns && self.is_account(nick);
+        // Holding the key already means this is only a change of case.
+        let holder = self.nicks.get(&key).copied().filter(|&h| h != id);
+        match holder {
+            Some(holder) if owns => self.remove(holder, "Replaced by the account owner", true),
+            None if !reserved => {}
+            _ => return self.nick_unavailable(id, nick, reserved),
         }
         let Some(client) = self.clients.get_mut(&id) else {
             return;
@@ -142,6 +163,15 @@ impl Hub {
         }
     }
 
+    fn nick_unavailable(&mut self, id: ClientId, nick: &str, reserved: bool) {
+        let text = if reserved {
+            "Nickname belongs to an account; log in to use it"
+        } else {
+            "Nickname is already in use"
+        };
+        self.error(id, ERR_NICKNAMEINUSE, &[nick], text);
+    }
+
     pub(super) fn ping(&mut self, id: ClientId, args: &[String]) {
         let Some(token) = args.first() else {
             return self.error(id, ERR_NOORIGIN, &[], "No origin specified");
@@ -155,23 +185,41 @@ impl Hub {
         self.send(id, reply);
     }
 
-    /// Completes registration once `NICK`, `USER` and any `CAP` negotiation
-    /// are all done.
-    fn try_register(&mut self, id: ClientId) {
+    /// Completes registration once `NICK`, `USER`, any `CAP` negotiation and any
+    /// login are all done.
+    pub(super) fn try_register(&mut self, id: ClientId) {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
-        if client.registered || client.negotiating || client.nick.is_none() || client.user.is_none()
+        if client.registered
+            || client.negotiating
+            || client.account_busy
+            || client.nick.is_none()
+            || client.user.is_none()
         {
             return;
         }
-        let given = client.password.take().unwrap_or_default();
+        // Kept, because a refused nickname leads to another attempt.
+        let given = client.password.clone().unwrap_or_default();
         if let Some(expected) = &self.config.password
             && !constant_time_eq(expected.as_bytes(), given.as_bytes())
         {
             self.error(id, ERR_PASSWDMISMATCH, &[], "Password incorrect");
             return self.remove(id, "Bad password", true);
         }
+        if let Some(nick) = client.nick.clone()
+            && !client.owns(&irc_lower(&nick))
+            && self.is_account(&nick)
+        {
+            self.nicks.remove(&irc_lower(&nick));
+            if let Some(client) = self.clients.get_mut(&id) {
+                client.nick = None;
+            }
+            return self.nick_unavailable(id, &nick, true);
+        }
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
         client.registered = true;
         client.signed_on = Utc::now().timestamp();
         client.last_spoke = Instant::now();

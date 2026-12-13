@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -23,7 +23,7 @@ one bounded queue, and it applies them one at a time. Consequences:
 - State is limited to one core. A message costs one serialization plus one queue push per recipient.
   Sharding by channel would be the next step, if that ever became the bottleneck.
 
-Handlers are grouped under `hub/`: `registration`, `channels`, `messaging` and `queries`.
+Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `messaging` and `queries`.
 
 ## Backpressure
 
@@ -83,6 +83,26 @@ in silence, it disconnects the client. Any line counts as a sign of life, not on
 The token bucket allows 10 messages at once and 5 per second after that. A client over the limit is
 *delayed*, not cut off: the session stops reading until a token is available. Nothing is lost, and
 pasting a few lines is not punished.
+
+## Accounts
+
+Accounts are stored in SQLite, with passwords hashed by Argon2id. The file is readable only by its owner.
+
+Hashing takes tens of milliseconds by design, and the disk can be slow, so neither may happen in the hub.
+A worker thread owns the database. The hub hands it a job through a bounded queue and gets the result back
+as an ordinary event; if the queue is full, the login is refused. A client has at most one job at a time,
+and its registration waits for the result, even if it has already sent `CAP END`.
+
+The hub keeps the names of all accounts in memory, because it checks them on every `NICK`. A connecting
+client usually sends `NICK` before it logs in, so a reserved nickname is refused only at the end of
+registration.
+
+Guessing is limited per connection and, because reconnecting is cheap, also per address. The count per
+address rises when an attempt starts rather than when it fails, so parallel connections gain nothing. Its
+downside is that people behind one address share the limit.
+
+When an owner's login replaces an older session, the RelayIRC client that lost out does not reconnect.
+Otherwise two clients with the same account would replace each other forever.
 
 ## Client reconnection
 

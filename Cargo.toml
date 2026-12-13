@@ -11,12 +11,16 @@ repository = "https://github.com/n0man-ch0wdhury/RelayIRC"
 [workspace.dependencies]
 relayirc-proto = { path = "crates/relayirc-proto", version = "0.1.0" }
 anyhow = "1"
+argon2 = "0.6"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 ratatui = "0.30"
+rpassword = "7"
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 thiserror = "2"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -39,6 +43,12 @@ unimplemented = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Password hashing is slow by design; unoptimized, it makes the tests crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

@@ -56,6 +56,11 @@ struct Args {
     #[arg(long, env = "RELAYIRC_PASSWORD", hide_env_values = true)]
     password: Option<String>,
 
+    /// SQLite file for accounts, created if missing. Without it, accounts are
+    /// disabled
+    #[arg(long, value_name = "FILE")]
+    db: Option<PathBuf>,
+
     /// Maximum simultaneous connections
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
     max_clients: u32,
@@ -138,6 +143,9 @@ async fn main() -> Result<()> {
         .init();
 
     let mut server = Server::new(args.config()?);
+    if let Some(path) = &args.db {
+        server.use_database(path)?;
+    }
     if !args.tls_only {
         server
             .listen(args.bind, None)

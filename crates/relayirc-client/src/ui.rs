@@ -232,30 +232,25 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
         BufferKind::Server => "/ ",
         BufferKind::Channel | BufferKind::Query => "> ",
     };
+    let (text, cursor) = app.input.displayed();
     let room = usize::from(area.width).saturating_sub(prompt.len() + 1);
-    let column = app.input.text[..app.input.cursor].width();
+    let column = text[..cursor].width();
     // Scroll sideways so that the cursor is always visible.
     let hidden = column.saturating_sub(room);
     let mut skipped = 0;
-    let start = app
-        .input
-        .text
+    let start = text
         .char_indices()
         .find(|(_, c)| {
             let done = skipped >= hidden;
             skipped += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
             done
         })
-        .map_or(app.input.text.len(), |(i, _)| i);
-    let visible = &app.input.text[start..];
+        .map_or(text.len(), |(i, _)| i);
+    let visible = &text[start..];
     let row = Row::from(vec![Span::styled(prompt, DIM), Span::raw(visible)]);
     frame.render_widget(Paragraph::new(row), area);
 
-    let before = app
-        .input
-        .text
-        .get(start..app.input.cursor)
-        .unwrap_or_default();
+    let before = text.get(start..cursor).unwrap_or_default();
     let x = u16::try_from(prompt.len() + before.width()).unwrap_or(u16::MAX);
     let x = area.x.saturating_add(x).min(area.right().saturating_sub(1));
     frame.set_cursor_position(Position::new(x, area.y));
@@ -294,6 +289,8 @@ mod tests {
             nick: "me".into(),
             user: "me".into(),
             password: None,
+            login: None,
+            private: true,
             channels: vec![],
         };
         let mut app = App::new("irc.test", &identity);
