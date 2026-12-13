@@ -153,6 +153,7 @@ pub struct Job {
 pub enum Action {
     Login,
     Register,
+    ChangePassword,
 }
 
 #[derive(Debug)]
@@ -165,6 +166,8 @@ pub enum Outcome {
     /// Something went wrong on our side.
     LoginFailed,
     RegisterFailed(String),
+    PasswordChanged(String),
+    PasswordChangeFailed(String),
 }
 
 /// The hub's view of the accounts.
@@ -208,6 +211,14 @@ impl AccountStore {
                 Err(error) => {
                     error!(%error, "login failed");
                     Outcome::LoginFailed
+                }
+            },
+            Action::ChangePassword => match self.set_password(&name, &password) {
+                Ok(true) => Outcome::PasswordChanged(name),
+                Ok(false) => Outcome::PasswordChangeFailed(name),
+                Err(error) => {
+                    error!(%error, "password change failed");
+                    Outcome::PasswordChangeFailed(name)
                 }
             },
             Action::Register => match self.register(&name, &password) {

@@ -1,4 +1,4 @@
-//! `AUTHENTICATE` (SASL PLAIN) and `REGISTER`.
+//! `AUTHENTICATE` (SASL PLAIN), `REGISTER` and `PASSWD`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -111,11 +111,59 @@ impl Hub {
             None
         };
         if let Some((code, text)) = refusal {
-            return self.register_failed(id, code, &nick, text);
+            return self.account_command_failed(id, "REGISTER", code, &nick, text);
         }
         if !self.submit(id, Action::Register, nick.clone(), password.clone()) {
             let text = "Try again in a moment";
-            self.register_failed(id, "TEMPORARILY_UNAVAILABLE", &nick, text);
+            self.account_command_failed(id, "REGISTER", "TEMPORARILY_UNAVAILABLE", &nick, text);
+        }
+    }
+
+    /// `PASSWD <new password>`, our own command since IRCv3 has none. Being
+    /// logged in is the proof of identity.
+    pub(super) fn change_password(&mut self, id: ClientId, args: &[String]) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let Some(password) = args.first() else {
+            return self.need_more_params(id, "PASSWD");
+        };
+        let Some(account) = client.account.clone() else {
+            let text = "Log in first";
+            return self.account_command_failed(id, "PASSWD", "NOT_LOGGED_IN", "*", text);
+        };
+        let busy = client.account_busy;
+        let refusal = if let Some(problem) = password_problem(password) {
+            Some(problem)
+        } else if busy || !self.allow_attempt(id) {
+            let text = "Too many attempts, try again later";
+            Some(("TEMPORARILY_UNAVAILABLE", text))
+        } else if !self.submit(
+            id,
+            Action::ChangePassword,
+            account.clone(),
+            password.clone(),
+        ) {
+            Some(("TEMPORARILY_UNAVAILABLE", "Try again in a moment"))
+        } else {
+            None
+        };
+        if let Some((code, text)) = refusal {
+            self.account_command_failed(id, "PASSWD", code, &account, text);
+        }
+    }
+
+    /// Whoever knew only the old password must not stay logged in with it.
+    fn end_other_sessions(&mut self, id: ClientId, account: &str) {
+        let key = irc_lower(account);
+        let others: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|&(&other, client)| other != id && client.owns(&key))
+            .map(|(&other, _)| other)
+            .collect();
+        for other in others {
+            self.remove(other, "Password changed", true);
         }
     }
 
@@ -140,23 +188,25 @@ impl Hub {
             Outcome::WrongPassword => self.login_failed(id, "Wrong account name or password"),
             Outcome::LoginFailed => self.login_failed(id, "Login is temporarily unavailable"),
             Outcome::Registered(name) => {
-                let success = Message::new("REGISTER")
-                    .from(Prefix::server(&self.config.server_name))
-                    .param("SUCCESS")
-                    .param(&name)
-                    .trailing("Account created");
-                let mut reply = self.reply(id);
-                reply.message(&success);
-                self.send(id, reply);
+                self.account_command_done(id, "REGISTER", &name, "Account created");
                 self.log_in(id, name);
+            }
+            Outcome::PasswordChanged(name) => {
+                self.account_command_done(id, "PASSWD", &name, "Password changed");
+                self.end_other_sessions(id, &name);
+            }
+            Outcome::PasswordChangeFailed(name) => {
+                let code = "TEMPORARILY_UNAVAILABLE";
+                let text = "Password change failed, try again later";
+                self.account_command_failed(id, "PASSWD", code, &name, text);
             }
             Outcome::NameTaken(name) => {
                 let text = "This account already exists";
-                self.register_failed(id, "ACCOUNT_EXISTS", &name, text);
+                self.account_command_failed(id, "REGISTER", "ACCOUNT_EXISTS", &name, text);
             }
             Outcome::RegisterFailed(name) => {
                 let text = "Registration failed, try again later";
-                self.register_failed(id, "TEMPORARILY_UNAVAILABLE", &name, text);
+                self.account_command_failed(id, "REGISTER", "TEMPORARILY_UNAVAILABLE", &name, text);
             }
         }
         // The connection may have been waiting for this.
@@ -185,10 +235,28 @@ impl Hub {
         }
     }
 
-    fn register_failed(&mut self, id: ClientId, code: &str, account: &str, text: &str) {
+    fn account_command_done(&mut self, id: ClientId, command: &str, account: &str, text: &str) {
+        let success = Message::new(command)
+            .from(Prefix::server(&self.config.server_name))
+            .param("SUCCESS")
+            .param(account)
+            .trailing(text);
+        let mut reply = self.reply(id);
+        reply.message(&success);
+        self.send(id, reply);
+    }
+
+    fn account_command_failed(
+        &mut self,
+        id: ClientId,
+        command: &str,
+        code: &str,
+        account: &str,
+        text: &str,
+    ) {
         let fail = Message::new("FAIL")
             .from(Prefix::server(&self.config.server_name))
-            .param("REGISTER")
+            .param(command)
             .param(code)
             .param(account)
             .trailing(text);

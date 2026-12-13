@@ -1057,3 +1057,26 @@ async fn a_reserved_nickname_does_not_use_up_the_server_password() {
     assert_eq!(guest.recv().await.command, "433");
     assert_eq!(guest.ask("NICK guest").await.command, "001");
 }
+
+#[tokio::test]
+async fn changing_a_password_ends_other_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut other = Client::register(&server, "other").await;
+    let fail = other.ask("PASSWD :new password").await;
+    assert_eq!(fail.params[..2], ["PASSWD", "NOT_LOGGED_IN"]);
+    assert_eq!(other.login("alice", "password").await, "903");
+
+    assert_eq!(alice.ask("PASSWD").await.command, "461");
+    assert_eq!(alice.ask("PASSWD short").await.params[1], "WEAK_PASSWORD");
+    let success = alice.ask("PASSWD :new password").await;
+    assert_eq!(success.command, "PASSWD");
+    assert_eq!(success.params[..2], ["SUCCESS", "alice"]);
+    assert_eq!(other.rest().await, ["ERROR :Password changed"]);
+    assert!(alice.pending().await.is_empty(), "this session stays");
+
+    let mut again = Client::register(&server, "again").await;
+    assert_eq!(again.login("alice", "password").await, "904");
+    assert_eq!(again.login("alice", "new password").await, "903");
+}
