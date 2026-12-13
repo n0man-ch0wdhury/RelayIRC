@@ -86,6 +86,15 @@ a { color: var(--accent); }
 .row p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .row .from { font-weight: 600; unicode-bidi: isolate; }
 .row .text { unicode-bidi: isolate; }
+.bold { font-weight: 700; }
+.italic { font-style: italic; }
+.underline { text-decoration: underline; }
+.struck { text-decoration: line-through; }
+.underline.struck { text-decoration: underline line-through; }
+.reversed { background: var(--text); color: var(--ground); }
+.row code { font: .93em ui-monospace, monospace; background: var(--side); border-radius: 4px; padding: .05rem .25rem; }
+.spoiler { background: var(--side); border-radius: 4px; }
+button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .event, .info { color: var(--quiet); }
 .event { font-size: .9rem; }
 .error { color: var(--alert); }
@@ -120,6 +129,40 @@ a { color: var(--accent); }
 .n5 { color: light-dark(#3552b5, #9db0f5); }
 .n6 { color: light-dark(#7c3aa6, #cf9bee); }
 .n7 { color: light-dark(#a62768, #f094be); }
+
+/* Colours in messages: readable on our background, and exact on one of their own. */
+.front0 { --front: #fff; color: light-dark(#6b7577, #fff); }
+.front1 { --front: #000; color: light-dark(#000, #aab4b5); }
+.front2 { --front: #00007f; color: light-dark(#1f3a93, #8fa8f0); }
+.front3 { --front: #009300; color: light-dark(#1e7a1e, #6fd06f); }
+.front4 { --front: #f00; color: light-dark(#c62828, #ff8a80); }
+.front5 { --front: #7f0000; color: light-dark(#7f1d1d, #d99a8f); }
+.front6 { --front: #9c009c; color: light-dark(#86198f, #d99ae6); }
+.front7 { --front: #fc7f00; color: light-dark(#a34a08, #ffb066); }
+.front8 { --front: #ff0; color: light-dark(#756300, #f5e663); }
+.front9 { --front: #00fc00; color: light-dark(#2a7a00, #8ff06a); }
+.front10 { --front: #009393; color: light-dark(#0b7285, #5fc9c9); }
+.front11 { --front: #0ff; color: light-dark(#00707f, #7fefff); }
+.front12 { --front: #0000fc; color: light-dark(#2447d8, #90a9ff); }
+.front13 { --front: #f0f; color: light-dark(#b5157f, #ff9ae6); }
+.front14 { --front: #7f7f7f; color: light-dark(#5f6b6d, #a5b0b1); }
+.front15 { --front: #d2d2d2; color: light-dark(#677274, #d2d2d2); }
+.back0 { background: #fff; color: var(--front); }
+.back1 { background: #000; color: var(--front); }
+.back2 { background: #00007f; color: var(--front); }
+.back3 { background: #009300; color: var(--front); }
+.back4 { background: #f00; color: var(--front); }
+.back5 { background: #7f0000; color: var(--front); }
+.back6 { background: #9c009c; color: var(--front); }
+.back7 { background: #fc7f00; color: var(--front); }
+.back8 { background: #ff0; color: var(--front); }
+.back9 { background: #00fc00; color: var(--front); }
+.back10 { background: #009393; color: var(--front); }
+.back11 { background: #0ff; color: var(--front); }
+.back12 { background: #0000fc; color: var(--front); }
+.back13 { background: #f0f; color: var(--front); }
+.back14 { background: #7f7f7f; color: var(--front); }
+.back15 { background: #d2d2d2; color: var(--front); }
 
 @media (max-width: 760px) {
   /* Smaller text would make phones zoom in on the input. */
