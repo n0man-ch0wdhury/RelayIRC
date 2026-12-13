@@ -444,10 +444,12 @@ impl History {
         // Senders know what they wrote, unless they have missed an answer.
         let newest = self.newest(&key);
         let up_to_date = self.rooms.get(&key).and_then(|room| room.readers.get(from));
-        if up_to_date.is_some_and(|reader| reader.seen >= newest) {
-            self.mark_seen(&key, from, entry.id);
-        }
+        let up_to_date = up_to_date.is_some_and(|reader| reader.seen >= newest);
+        let id = entry.id;
         self.record(&key, entry);
+        if up_to_date {
+            self.mark_seen(&key, from, id);
+        }
         true
     }
 

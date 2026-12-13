@@ -3,7 +3,7 @@
 use relayirc_proto::PrefixRef;
 
 use super::*;
-use crate::history::{Entry, Position, Selection, Settings, micros};
+use crate::history::{Entry, Position, Selection, Settings, micros, other_party};
 
 /// Clients are asked to confirm what they received at most this often.
 pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
@@ -99,11 +99,14 @@ impl Hub {
                     return false;
                 };
                 let newer = |key: &String| history.newest(key) > client.confirmed;
+                let private = user.account.as_deref().map(irc_lower);
+                let private = private.map(|account| history.conversations(&account));
                 user.account.is_some()
                     && client.confirmed >= client.asked
                     // Occasionally without a reason, so that members of a quiet
                     // channel do not look long gone.
                     && (user.channels.iter().any(newer)
+                        || private.iter().flatten().any(newer)
                         || now - client.confirmed > micros(RECEIPT_REFRESH))
             })
             .map(|(&id, _)| id)
@@ -135,18 +138,16 @@ impl Hub {
 
     /// Stores how far a logged-in client has read in each of its channels.
     pub(super) fn save_position(&mut self, id: ClientId) {
+        let keys = self.reading(id);
+        let Some(account) = self.account_of(id).map(irc_lower) else {
+            return;
+        };
         let (Some(history), Some(client)) = (&mut self.history, self.clients.get(&id)) else {
             return;
         };
-        let Some(user) = self.users.get(&client.user) else {
-            return;
-        };
-        if let Some(account) = &user.account {
-            let account = irc_lower(account);
-            for key in &user.channels {
-                if !client.replayed.contains_key(key) {
-                    history.mark_seen(key, &account, client.confirmed);
-                }
+        for key in keys {
+            if !client.replayed.contains_key(&key) {
+                history.mark_seen(&key, &account, client.confirmed);
             }
         }
     }
@@ -166,8 +167,10 @@ impl Hub {
                 let registry = self.registry.as_ref();
                 registry.is_some_and(|registry| registry.is_registered(key))
             };
+            let accounts = self.accounts.as_ref();
+            let is_account = |key: &str| accounts.is_some_and(|a| a.keys.contains(key));
             history.sweep(now, |key| {
-                self.channels.contains_key(key) || registered(key)
+                self.channels.contains_key(key) || registered(key) || is_account(key)
             });
             self.metrics.history_messages.set(history.len());
         }
@@ -191,17 +194,63 @@ impl Hub {
         let Some(account) = self.account_of(id).map(irc_lower) else {
             return;
         };
-        let (Some(history), Some(channel), Some(client)) = (
-            &mut self.history,
-            self.channels.get(key),
-            self.clients.get_mut(&id),
-        ) else {
+        if let Some(history) = &mut self.history {
+            history.add_reader(key, &account, now);
+        }
+        if let Some(lines) = self.missed_lines(id, key, at_least) {
+            self.deliver(id, lines.into());
+            self.request_receipt(id);
+        }
+    }
+
+    /// Sends a client the private messages it has missed, and at least the given
+    /// number from each conversation.
+    pub(super) fn replay_private(&mut self, id: ClientId, recent: bool) {
+        let Some(account) = self.account_of(id).map(irc_lower) else {
             return;
         };
+        let history = self.history.as_ref();
+        let keys = history.map(|history| history.conversations(&account));
+        let at_least = if recent { RECENT } else { 0 };
+        // In one piece, as there can be more of them than fit the SendQ.
+        let mut lines = String::new();
+        for key in keys.unwrap_or_default() {
+            lines.extend(self.missed_lines(id, &key, at_least));
+        }
+        if !lines.is_empty() {
+            self.deliver(id, lines.into());
+            self.request_receipt(id);
+        }
+    }
+
+    /// How a client sees a channel or conversation.
+    fn view(&self, id: ClientId, key: &str) -> Option<View> {
+        if let Some(channel) = self.channels.get(key) {
+            return Some(View {
+                name: channel.name.clone(),
+                own: None,
+            });
+        }
+        let user = self.identity(id)?;
+        let account = irc_lower(user.account.as_deref()?);
+        let other = other_party(key, &account)?;
+        let online = self.online_as(other).and_then(|user| self.users.get(&user));
+        Some(View {
+            name: online.map_or(other, User::nick).into(),
+            own: Some((account, user.nick().into())),
+        })
+    }
+
+    /// What a client has to be sent about missed messages, if anything. Notes
+    /// that they are on their way, or that it will ask for them.
+    fn missed_lines(&mut self, id: ClientId, key: &str, at_least: usize) -> Option<String> {
+        let now = self.next_message_id();
+        let account = self.account_of(id).map(irc_lower)?;
+        let view = self.view(id, key)?;
+        let (history, client) = (self.history.as_ref()?, self.clients.get_mut(&id)?);
         // Left over if the client has been here before.
         client.unfetched.remove(key);
         client.replayed.remove(key);
-        history.add_reader(key, &account, now);
         let mut missed = history.missed(key, &account, now);
         // Both are the end of the same list.
         if missed.len() < at_least
@@ -211,7 +260,7 @@ impl Hub {
             missed = page.entries;
         }
         if missed.is_empty() {
-            return;
+            return None;
         }
 
         if client.caps.chathistory {
@@ -219,13 +268,11 @@ impl Hub {
             let missed = missed.iter().map(|entry| entry.id).collect();
             client.unfetched.insert(key.into(), missed);
             client.replayed.insert(key.into(), MessageId::MAX);
-            return;
+            return None;
         }
         let server = &self.config.server_name;
-        let lines = batch(&missed, false, &channel.name, server, client.caps, now);
         client.replayed.insert(key.into(), now);
-        self.deliver(id, lines.into());
-        self.request_receipt(id);
+        Some(batch(&missed, &[], false, &view, server, client.caps, now))
     }
 
     /// Ends an account's interest in a channel.
@@ -240,12 +287,22 @@ impl Hub {
     }
 }
 
-/// Lines that hand over stored messages. `id` is a new message ID, which makes
+/// A channel, or a conversation as one of the two people sees it.
+struct View {
+    /// The channel, or the other person.
+    name: String,
+    /// In conversations, one's own account and nickname.
+    own: Option<(String, String)>,
+}
+
+/// Lines that hand over stored messages. Those in `missed`, in order, are marked
+/// as new to the account. `id` is a new message ID, which makes
 /// the name of the batch unique.
 fn batch(
     entries: &[&Entry],
+    missed: &[MessageId],
     end: bool,
-    channel: &str,
+    view: &View,
     server: &str,
     caps: Caps,
     id: MessageId,
@@ -258,13 +315,19 @@ fn batch(
             .param(format!("{sign}{name}"))
     };
     if caps.batch {
-        let mut start = marker('+').param("chathistory").param(channel);
+        let mut start = marker('+').param("chathistory").param(&view.name);
         if end && caps.message_tags {
             start.tags.push(Tag::new("draft/chathistory-end", ""));
         }
         messages.push(start);
     }
-    messages.extend(entries.iter().map(|e| replayed(e, channel, caps, &name)));
+    messages.extend(entries.iter().map(|entry| {
+        let mut message = replayed(entry, view, caps, &name);
+        if caps.message_tags && missed.contains(&entry.id) {
+            message.tags.push(Tag::new("relayirc/missed", ""));
+        }
+        message
+    }));
     if caps.batch {
         messages.push(marker('-'));
     }
@@ -386,21 +449,33 @@ impl Hub {
         limit: usize,
     ) -> Option<()> {
         let now = self.next_message_id();
-        let key = irc_lower(target);
-        let channel = self.channels.get(&key)?;
+        let key = if target.starts_with('#') {
+            irc_lower(target)
+        } else {
+            self.conversation_with(id, target)?
+        };
         let user = self.identity(id)?;
-        if !user.channels.contains(&key) {
+        if target.starts_with('#') && !user.channels.contains(&key) {
             return None;
         }
         let account = irc_lower(user.account.as_deref()?);
+        let view = self.view(id, &key)?;
         let client = self.clients.get_mut(&id)?;
         let history = self.history.as_ref()?;
         let page = history.page(&key, &account, selection, limit, now)?;
         let server = &self.config.server_name;
+        let missed: Vec<MessageId> = match client.unfetched.get(&key) {
+            Some(unfetched) => {
+                let ids = page.entries.iter().map(|entry| entry.id);
+                ids.filter(|id| unfetched.contains(id)).collect()
+            }
+            None => Vec::new(),
+        };
         let lines = batch(
             &page.entries,
+            &missed,
             page.end,
-            &channel.name,
+            &view,
             server,
             client.caps,
             now,
@@ -424,24 +499,26 @@ impl Hub {
         Some(())
     }
 
-    /// Lists the client's channels whose newest message is within a range.
+    /// Lists the client's channels and conversations whose newest message is
+    /// within a range.
     fn send_targets(&mut self, id: ClientId, range: Selection, limit: usize) {
         let now = self.next_message_id();
+        let keys = self.reading(id);
         let (Some(client), Some(user), Some(history)) =
             (self.clients.get(&id), self.identity(id), &self.history)
         else {
             return;
         };
-        let mut targets: Vec<(MessageId, &str)> = Vec::new();
+        let mut targets: Vec<(MessageId, String)> = Vec::new();
         if let Some(account) = user.account.as_deref().map(irc_lower) {
-            for key in &user.channels {
+            for key in &keys {
                 let newest = history
                     .page(key, &account, Selection::Latest(None), 1, now)
                     .and_then(|page| page.entries.last().map(|entry| entry.id));
-                if let (Some(newest), Some(channel)) = (newest, self.channels.get(key))
+                if let (Some(newest), Some(view)) = (newest, self.view(id, key))
                     && range.contains(newest)
                 {
-                    targets.push((newest, &channel.name));
+                    targets.push((newest, view.name));
                 }
             }
         }
@@ -485,12 +562,19 @@ impl Hub {
     }
 }
 
-fn replayed(entry: &Entry, channel: &str, caps: Caps, batch: &str) -> Message {
+fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> Message {
     let time = DateTime::from_timestamp_micros(entry.id).unwrap_or_default();
     let source = PrefixRef::parse(&entry.source);
-    let mut message = Message::new(&entry.command).param(channel);
+    // Conversations go by the names that people have now, so that a client puts
+    // old and new messages together.
+    let (from, to) = match &view.own {
+        None => (source.name, &*view.name),
+        Some((account, nick)) if entry.account.as_ref() == Some(account) => (&**nick, &*view.name),
+        Some((_, nick)) => (&*view.name, &**nick),
+    };
+    let mut message = Message::new(&entry.command).param(to);
     message.prefix = Some(Prefix {
-        name: source.name.into(),
+        name: from.into(),
         user: source.user.map(Into::into),
         host: source.host.map(Into::into),
     });

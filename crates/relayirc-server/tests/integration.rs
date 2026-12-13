@@ -1556,6 +1556,198 @@ async fn messages_not_asked_for_still_count_as_missed() {
     assert!(alice.pending().await.is_empty(), "has everything now");
 }
 
+// --- Private history ----------------------------------------------------------
+
+impl Client {
+    /// Creates an account that keeps private messages.
+    async fn keeper(server: &TestServer, nick: &str) -> Self {
+        let mut client = Self::create_account(server, nick).await;
+        assert_eq!(client.ask("HISTORY on").await.params[1], "ON");
+        client
+    }
+
+    async fn quit(mut self) {
+        self.send("QUIT").await;
+        self.rest().await;
+    }
+
+    /// Logs in and returns what arrives after the message of the day.
+    async fn back(server: &TestServer, nick: &str, caps: &str) -> (Self, Vec<Message>) {
+        let mut client = Self::connect(server).await;
+        client.ask(&format!("CAP REQ :sasl {caps}")).await;
+        client.send(&format!("NICK {nick}\r\nUSER u 0 * :u")).await;
+        assert_eq!(client.login(nick, "password").await, "903");
+        client.send("CAP END").await;
+        client.until("376").await;
+        let seen = client.pending().await;
+        (client, seen)
+    }
+}
+
+fn stored_messages(dir: &tempfile::TempDir) -> i64 {
+    let db = rusqlite::Connection::open(dir.path().join("irc.db")).unwrap();
+    db.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn private_messages_wait_for_people_who_are_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::keeper(&server, "alice").await;
+    let bob = Client::keeper(&server, "Bob").await;
+    bob.quit().await;
+    let away = alice.ask("PRIVMSG bob :are you there?").await;
+    assert_eq!((&*away.command, &*away.params[1]), ("301", "bob"));
+    assert!(away.params[2].starts_with("Offline"), "{away:?}");
+    alice.send("NOTICE bob :psst").await;
+    assert!(alice.pending().await.is_empty(), "never an answer");
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let (bob, seen) = Client::back(&server, "bob", TAGS).await;
+    assert_eq!(seen[0].params[1..], ["chathistory", "alice"]);
+    assert_eq!(
+        summary(&seen[1..3]),
+        ["PRIVMSG bob are you there?", "NOTICE bob psst"]
+    );
+    assert_eq!(nick_of(&seen[1]), "alice");
+    bob.quit().await;
+    let (mut bob, seen) = Client::back(&server, "bob", TAGS).await;
+    assert!(seen.is_empty(), "only once");
+
+    // The conversation goes on under another name, and reaches all devices.
+    bob.ask("NICK robert").await;
+    let (mut alice, seen) = Client::back(&server, "alice", TAGS).await;
+    assert!(seen.is_empty(), "nobody has answered");
+    alice.send("PRIVMSG bob :hi again").await;
+    let hi = bob.recv().await;
+    assert_eq!(hi.params, ["robert", "hi again"]);
+    bob.send("PRIVMSG alice :hello").await;
+    alice.until("PRIVMSG").await;
+    let (_phone, seen) = Client::back(&server, "alice", TAGS).await;
+    assert_eq!(seen[0].params[2], "robert");
+    assert_eq!(
+        summary(&seen[1..5]),
+        [
+            "PRIVMSG robert are you there?",
+            "NOTICE robert psst",
+            "PRIVMSG robert hi again",
+            "PRIVMSG alice hello",
+        ]
+    );
+    let from: Vec<&str> = seen[1..5].iter().map(nick_of).collect();
+    assert_eq!(from, ["alice", "alice", "alice", "robert"]);
+}
+
+#[tokio::test]
+async fn private_messages_are_kept_only_if_both_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(alice.ask("HISTORY").await.params[1], "OFF", "the default");
+    assert_eq!(guest.ask("HISTORY on").await.params[1], "NOT_LOGGED_IN");
+    for (bad, about) in [
+        ("soon", "number"),
+        ("8d", "between"),
+        ("1h later", "second"),
+    ] {
+        let fail = alice.ask(&format!("HISTORY {bad}")).await;
+        assert_eq!(fail.params[..2], ["HISTORY", "INVALID_PARAMS"]);
+        assert!(fail.params[3].contains(about), "{fail:?}");
+    }
+
+    bob.send("PRIVMSG alice :neither").await;
+    bob.ask("HISTORY 2h").await;
+    for (from, line) in [
+        (&mut bob, "PRIVMSG alice :only bob"),
+        (&mut alice, "PRIVMSG bob :only bob as well"),
+        (&mut guest, "PRIVMSG bob :a guest"),
+    ] {
+        from.send(line).await;
+        from.pending().await;
+    }
+    alice.pending().await;
+    assert_eq!(
+        alice.ask("HISTORY 1h seen").await.params[..4],
+        ["HISTORY", "ON", "alice", "1h"]
+    );
+    bob.pending().await;
+    bob.quit().await;
+    // Nobody can tell whether bob exists, except those he may hear from.
+    assert_eq!(guest.ask("PRIVMSG bob :x").await.command, "401");
+    assert_eq!(alice.ask("PRIVMSG bob :kept").await.command, "301");
+    let (mut bob, seen) = Client::back(&server, "bob", TAGS).await;
+    assert_eq!(texts(&seen), ["kept"]);
+
+    // The end of it for either is the end for both.
+    alice.send("PRIVMSG bob :kept too").await;
+    bob.until("PRIVMSG").await;
+    assert_eq!(alice.ask("HISTORY off").await.params[1], "OFF");
+    alice.send("PRIVMSG bob :not kept").await;
+    bob.until("PRIVMSG").await;
+    bob.quit().await;
+    assert_eq!(alice.ask("PRIVMSG bob :lost").await.command, "401");
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    assert_eq!(stored_messages(&dir), 0);
+    let server = start_with_accounts(&dir).await;
+    let (mut alice, _) = Client::back(&server, "alice", TAGS).await;
+    assert_eq!(alice.ask("HISTORY").await.params[1], "OFF");
+    let (mut bob, seen) = Client::back(&server, "bob", TAGS).await;
+    assert!(seen.is_empty());
+    assert_eq!(bob.ask("HISTORY").await.params[3], "2h");
+}
+
+#[tokio::test]
+async fn clients_can_ask_for_private_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::keeper(&server, "alice").await;
+    let mut bob = Client::keeper(&server, "bob").await;
+    let eve = Client::keeper(&server, "eve").await;
+    alice.send("PRIVMSG bob :one\r\nPRIVMSG bob :two").await;
+    for _ in 0..2 {
+        bob.until("PRIVMSG").await;
+    }
+    bob.confirm().await;
+    bob.quit().await;
+    eve.quit().await;
+    alice.ask("PRIVMSG bob :three").await;
+
+    let (mut bob, seen) = Client::back(&server, "bob", ASKS).await;
+    assert!(seen.is_empty(), "only on request");
+    let all = "timestamp=2000-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z";
+    bob.send(&format!("CHATHISTORY TARGETS {all} 9")).await;
+    let seen = bob.pending().await;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[1].params[..2], ["TARGETS", "alice"]);
+    for attempt in 0..2 {
+        bob.send("CHATHISTORY LATEST ALICE * 50").await;
+        let seen = bob.pending().await;
+        assert_eq!(texts(&seen), ["one", "two", "three"]);
+        let missed: Vec<bool> = seen[1..4]
+            .iter()
+            .map(|m| m.tags.iter().any(|tag| tag.key == "relayirc/missed"))
+            .collect();
+        assert_eq!(missed, [false, false, attempt == 0]);
+    }
+
+    let (mut eve, _) = Client::back(&server, "eve", ASKS).await;
+    eve.send(&format!("CHATHISTORY TARGETS {all} 9")).await;
+    assert_eq!(eve.pending().await.len(), 2, "nothing to see");
+    for target in ["alice", "bob", "eve", "nobody", ":alice bob"] {
+        let line = format!("CHATHISTORY LATEST {target} * 50");
+        assert_eq!(eve.ask(&line).await.command, "FAIL", "{target}");
+        eve.pending().await;
+    }
+    let line = "CHATHISTORY LATEST #x:alice * 50";
+    assert_eq!(eve.ask(line).await.params[1], "INVALID_TARGET");
+}
+
 #[tokio::test]
 async fn unconfirmed_messages_are_replayed_after_a_dead_connection() {
     let dir = tempfile::tempdir().unwrap();

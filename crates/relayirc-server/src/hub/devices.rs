@@ -31,6 +31,7 @@ impl Hub {
         self.welcome(id);
         self.show_state(id);
         self.send_motd(id);
+        self.replay_private(id, true);
     }
 
     /// Turns a guest, who has just logged in, into another device of the user
@@ -72,6 +73,7 @@ impl Hub {
         for channel in channels {
             self.join(id, &[channel]);
         }
+        self.replay_private(id, true);
     }
 
     /// Refuses a device if the user has too many.

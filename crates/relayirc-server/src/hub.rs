@@ -15,6 +15,7 @@ mod messaging;
 mod operators;
 mod ownership;
 mod presence;
+mod private;
 mod queries;
 mod registration;
 
@@ -518,6 +519,7 @@ impl Hub {
             "AUTHENTICATE" => self.authenticate(id, args),
             "REGISTER" => self.register(id, args),
             "PASSWD" => self.change_password(id, args),
+            "HISTORY" if registered => self.private_history(id, args),
             "PING" => self.ping(id, args),
             "PONG" => self.receipt(id, args),
             "QUIT" => {

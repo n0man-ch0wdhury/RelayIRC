@@ -255,6 +255,7 @@ impl Hub {
         info!(id, client = user.prefix().to_string(), "registered");
         self.welcome(id);
         self.send_motd(id);
+        self.replay_private(id, false);
         self.grant_operator(id);
     }
 
