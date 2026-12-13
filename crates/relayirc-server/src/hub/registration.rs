@@ -41,14 +41,18 @@ impl Hub {
                 let version = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
                 // That version includes it.
                 client.caps.cap_notify |= version >= 302;
-                let list: Vec<&str> = Caps::NAMES
+                let mut list: Vec<String> = Caps::NAMES
                     .into_iter()
                     .filter(|name| offered(name))
                     .map(|name| match name {
-                        "sasl" if version >= 302 => "sasl=PLAIN",
-                        name => name,
+                        "sasl" if version >= 302 => "sasl=PLAIN".into(),
+                        name => name.into(),
                     })
                     .collect();
+                // Not to be requested: older clients would try.
+                if let Some((port, time)) = self.config.sts.filter(|_| version >= 302) {
+                    list.push(format!("sts=port={port},duration={}", time.as_secs()));
+                }
                 answer(nick, "LS", list.join(" "))
             }
             Some("LIST") => answer(nick, "LIST", client.caps.enabled().join(" ")),

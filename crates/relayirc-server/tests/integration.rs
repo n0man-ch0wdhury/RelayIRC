@@ -751,6 +751,21 @@ async fn labeled_responses() {
 }
 
 #[tokio::test]
+async fn strict_transport_security() {
+    let server = start(Config {
+        sts: Some((6697, Duration::from_secs(86400))),
+        ..config()
+    })
+    .await;
+    let mut client = Client::connect(&server).await;
+    let offered = client.ask("CAP LS 302").await.params[2].clone();
+    assert!(offered.ends_with(" sts=port=6697,duration=86400"));
+    assert_eq!(client.ask("CAP REQ sts").await.params[1], "NAK");
+    let mut old = Client::connect(&server).await;
+    assert!(!old.ask("CAP LS").await.params[2].contains("sts"));
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

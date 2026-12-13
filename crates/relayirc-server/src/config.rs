@@ -30,6 +30,9 @@ pub struct Config {
     pub web_client: bool,
     /// Proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed.
     pub ws_proxies: Vec<Network>,
+    /// Tells clients to use TLS from now on: the port, and for how long to
+    /// insist on it. A time of zero ends that.
+    pub sts: Option<(u16, Duration)>,
     /// Simultaneous connections, registered or not.
     pub max_clients: usize,
     /// Queue entries a client may fall behind by before it is dropped.
@@ -62,6 +65,7 @@ impl Default for Config {
             ws_origins: Vec::new(),
             web_client: false,
             ws_proxies: Vec::new(),
+            sts: None,
             max_clients: 1024,
             sendq: 256,
             rate: 5.0,
