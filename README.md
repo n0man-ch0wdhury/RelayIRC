@@ -191,6 +191,25 @@ do not know about editing show the new text as another message.
 You can change a message for a day, or for as long as the server stores it if you are logged in. Without
 stored messages, a restart of the server ends that.
 
+### Formatting and spoilers
+
+| Type | To get |
+|---|---|
+| `**text**`, `*text*` | **Bold**, *italic*; Ctrl+B and Ctrl+I on the web page |
+| `~~text~~` | ~~Struck out~~ |
+| `` `text` `` | `As it is`, for code |
+| `\|\|text\|\|` | A spoiler: hidden until the reader asks for it |
+| `/color <colour> <text>` | A message in a colour, such as `red`; a wrong name lists them all |
+
+Marks count only around whole words, so `2*3*4` stays as it is. Write `\*` for a star that should never count.
+Other IRC clients see the formatting too, and most show a spoiler as a block of colour that can be selected.
+
+On the web page, click a spoiler to read it; in the terminal client, `/reveal` shows those of a conversation.
+They stay covered in quotes, search results and notifications. Anyone can read them who wants to: do not use
+them for secrets.
+
+A line marks where new messages begin, if some came while you were not looking.
+
 ### Searching
 
 `/search <words>` finds messages in the conversation you are looking at that contain all of the words, also as
