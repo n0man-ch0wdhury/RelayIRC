@@ -1,6 +1,7 @@
 //! RelayIRC terminal client: argument parsing and the event loop.
 
 mod app;
+mod link;
 mod net;
 mod ui;
 
@@ -19,7 +20,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::timeout;
 
 use crate::app::{App, Identity};
-use crate::net::{Address, Connection, NetEvent};
+use crate::link::{Link, LinkEvent, Target};
+use crate::net::{Address, NetEvent};
 
 /// Network events handled between redraws, at most.
 const EVENT_BATCH: usize = 500;
@@ -93,19 +95,25 @@ async fn main() -> Result<()> {
     ensure!(io::stdout().is_terminal(), "this program needs a terminal");
 
     let address = Address::parse(&args.server, if args.tls { 6697 } else { 6667 })?;
-    let connection = net::connect(&address, args.tls, args.tls_ca.as_ref()).await?;
+    let target = Target {
+        address,
+        tls: args.tls,
+        ca_file: args.tls_ca,
+    };
+    // The first failure ends the program: it is most likely a typing error.
+    let connection = target.clone().connect().await?;
     let identity = Identity {
         nick: args.nick,
         user,
         password: args.password.filter(|p| !p.is_empty()),
         channels,
     };
-    let app = App::new(&address.host, &identity);
+    let app = App::new(&target.address.host, &identity);
 
     // `init` also restores the terminal if the program panics.
     let terminal = ratatui::init();
     let pasting = execute!(io::stdout(), EnableBracketedPaste);
-    let result = run(terminal, app, connection).await;
+    let result = run(terminal, app, Link::new(target, connection)).await;
     if pasting.is_ok() {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
     }
@@ -113,11 +121,7 @@ async fn main() -> Result<()> {
     result
 }
 
-async fn run(mut terminal: DefaultTerminal, mut app: App, connection: Connection) -> Result<()> {
-    let Connection {
-        mut events,
-        outgoing,
-    } = connection;
+async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Result<()> {
     let mut keys = EventStream::new();
     let terminated = termination();
     tokio::pin!(terminated);
@@ -125,7 +129,9 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, connection: Connection
     while !app.should_quit {
         for message in app.take_outgoing() {
             // Never wait here: a stalled network must not freeze the screen.
-            if let Err(TrySendError::Full(_)) = outgoing.try_send(message) {
+            if let Some(connection) = link.connection()
+                && let Err(TrySendError::Full(_)) = connection.outgoing.try_send(message)
+            {
                 app.error("The connection is stalled; a message was not sent");
             }
         }
@@ -142,39 +148,49 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, connection: Connection
                 Some(Err(error)) => return Err(error).context("cannot read the keyboard"),
                 None => break,
             },
-            Some(event) = events.recv() => {
-                handle(&mut app, event);
+            event = link.next() => {
+                handle(&mut app, &mut link, event);
                 // Redraw once for a burst of messages, not once for each.
                 for _ in 0..EVENT_BATCH {
-                    let Ok(event) = events.try_recv() else { break };
-                    handle(&mut app, event);
+                    let Some(connection) = link.connection() else { break };
+                    let Ok(event) = connection.events.try_recv() else { break };
+                    handle(&mut app, &mut link, LinkEvent::Net(event));
                 }
             }
             () = &mut terminated => break,
         }
+        if app.take_reconnect() {
+            app.on_link("Reconnecting");
+            link.connect_now();
+        }
     }
 
     // Deliver QUIT, then give the server a moment to close the connection.
-    for message in app.take_outgoing() {
-        let _ = outgoing.try_send(message);
-    }
-    drop(outgoing);
-    let closed = async {
-        while let Some(event) = events.recv().await {
-            if matches!(event, NetEvent::Closed(_)) {
-                break;
-            }
+    if let Some(connection) = link.connection() {
+        for message in app.take_outgoing() {
+            let _ = connection.outgoing.try_send(message);
         }
-    };
-    let _ = timeout(Duration::from_secs(1), closed).await;
+        let closed = async {
+            while let Some(event) = connection.events.recv().await {
+                if matches!(event, NetEvent::Closed(_)) {
+                    break;
+                }
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), closed).await;
+    }
     Ok(())
 }
 
-fn handle(app: &mut App, event: NetEvent) {
+fn handle(app: &mut App, link: &mut Link, event: LinkEvent) {
     match event {
-        NetEvent::Message(message) => app.on_message(&message),
-        NetEvent::Closed(reason) => app.on_closed(&reason),
+        LinkEvent::Net(NetEvent::Message(message)) => return app.on_message(&message),
+        LinkEvent::Net(NetEvent::Closed(reason)) => app.on_closed(&reason),
+        LinkEvent::Connected => return app.on_reconnected(),
+        LinkEvent::Failed(reason) => app.on_link(reason),
     }
+    let delay = link.retry_later().as_secs_f64().ceil();
+    app.on_link(format!("Reconnecting in {delay} seconds"));
 }
 
 /// Resolves on SIGTERM or SIGHUP, so that the terminal is restored on the way

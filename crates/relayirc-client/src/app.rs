@@ -2,7 +2,7 @@
 //! messages to send come out through [`App::take_outgoing`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,7 +19,7 @@ const WANTED_CAPS: [&str; 4] = [
     "multi-prefix",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 14] = [
+const COMMANDS: [(&str, &str, &str); 15] = [
     ("/help", "", "show this list"),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
@@ -36,6 +36,7 @@ const COMMANDS: [(&str, &str, &str); 14] = [
         "leave a channel or close a conversation",
     ),
     ("/quit", "[reason]", "disconnect and exit"),
+    ("/reconnect", "", "connect again now"),
     ("/topic", "[#channel] [text]", "show or change the topic"),
     ("/whois", "<nick>", "look someone up"),
 ];
@@ -241,7 +242,13 @@ pub struct App {
     pub connected: bool,
     pub should_quit: bool,
     registered: bool,
-    autojoin: Vec<String>,
+    user: String,
+    password: Option<String>,
+    /// Channels to be in, joined again after every reconnection.
+    channels: Vec<String>,
+    /// Keys of channels being joined again, which must not take the focus.
+    rejoining: HashSet<String>,
+    reconnect: bool,
     echo: bool,
     offered_caps: Vec<String>,
     support: Support,
@@ -263,7 +270,11 @@ impl App {
             connected: true,
             should_quit: false,
             registered: false,
-            autojoin: identity.channels.clone(),
+            user: identity.user.clone(),
+            password: identity.password.clone(),
+            channels: identity.channels.clone(),
+            rejoining: HashSet::new(),
+            reconnect: false,
             echo: false,
             offered_caps: Vec::new(),
             support: Support::default(),
@@ -273,19 +284,23 @@ impl App {
             outgoing: Vec::new(),
         };
         app.info(0, "Connected. Type /help for commands.");
-        app.send(Message::new("CAP").param("LS").param("302"));
-        if let Some(password) = &identity.password {
-            app.send(Message::new("PASS").trailing(password));
+        app.register();
+        app
+    }
+
+    fn register(&mut self) {
+        self.send(Message::new("CAP").param("LS").param("302"));
+        if let Some(password) = self.password.clone() {
+            self.send(Message::new("PASS").trailing(password));
         }
-        app.send(Message::new("NICK").param(&identity.nick));
-        app.send(
+        self.send(Message::new("NICK").param(&self.nick));
+        self.send(
             Message::new("USER")
-                .param(&identity.user)
+                .param(&self.user)
                 .param("0")
                 .param("*")
-                .trailing(&identity.user),
+                .trailing(&self.user),
         );
-        app
     }
 
     pub fn take_outgoing(&mut self) -> Vec<Message> {
@@ -334,7 +349,8 @@ impl App {
         if index == 0 {
             return;
         }
-        self.buffers.remove(index);
+        let buffer = self.buffers.remove(index);
+        self.want_channel(&buffer.name, false);
         if self.active >= index {
             self.switch(self.active - 1);
         }
@@ -377,10 +393,70 @@ impl App {
 
     pub fn on_closed(&mut self, reason: &str) {
         self.connected = false;
+        self.registered = false;
         for index in 0..self.buffers.len() {
-            self.buffers[index].members.clear();
-            self.buffers[index].joined = false;
-            self.note(index, LineKind::Error, format!("Disconnected: {reason}"));
+            let buffer = &mut self.buffers[index];
+            buffer.members.clear();
+            let was_joined = std::mem::take(&mut buffer.joined);
+            if index == self.active {
+                self.error(format!("Disconnected: {reason}"));
+            } else if index == 0 || was_joined {
+                // An event, so that losing the link does not mark everything unread.
+                self.event(index, format!("Disconnected: {reason}"));
+            }
+        }
+    }
+
+    /// Reports progress in reconnecting, out of the way of conversations.
+    pub fn on_link(&mut self, text: impl AsRef<str>) {
+        self.event(0, text);
+    }
+
+    /// Starts a new session on a new connection, keeping buffers and history.
+    pub fn on_reconnected(&mut self) {
+        self.connected = true;
+        self.echo = false;
+        self.offered_caps.clear();
+        self.support = Support::default();
+        // Anything still queued was meant for the old session.
+        self.outgoing.clear();
+        self.event(0, "Reconnected");
+        self.register();
+    }
+
+    /// Whether the user asked to reconnect since the last call.
+    pub fn take_reconnect(&mut self) -> bool {
+        std::mem::take(&mut self.reconnect)
+    }
+
+    /// Adds or removes a channel from those to join on connecting.
+    fn want_channel(&mut self, name: &str, wanted: bool) {
+        self.channels.retain(|c| !irc_eq(c, name));
+        if wanted {
+            self.channels.push(name.into());
+        }
+    }
+
+    /// Joins every wanted channel, with as few messages as possible.
+    fn join_channels(&mut self) {
+        self.rejoining = self
+            .channels
+            .iter()
+            .filter(|c| self.find(c).is_some())
+            .map(|c| irc_lower(c))
+            .collect();
+        let mut batches: Vec<String> = Vec::new();
+        for channel in &self.channels {
+            match batches.last_mut() {
+                Some(batch) if batch.len() + channel.len() < 400 => {
+                    batch.push(',');
+                    batch.push_str(channel);
+                }
+                _ => batches.push(channel.clone()),
+            }
+        }
+        for batch in batches {
+            self.send(Message::new("JOIN").param(batch));
         }
     }
 
@@ -401,7 +477,10 @@ impl App {
                     let index = self.open(arg(0), BufferKind::Channel);
                     self.buffers[index].joined = true;
                     self.buffers[index].members.clear();
-                    self.switch(index);
+                    self.want_channel(arg(0), true);
+                    if !self.rejoining.remove(&irc_lower(arg(0))) {
+                        self.switch(index);
+                    }
                     index
                 } else if let Some(index) = self.find(arg(0)) {
                     index
@@ -430,6 +509,7 @@ impl App {
                 if irc_eq(victim, &self.nick) {
                     self.buffers[index].members.clear();
                     self.buffers[index].joined = false;
+                    self.want_channel(arg(0), false);
                     let text = format!("You were kicked by {from}{reason}. /join to return");
                     self.note(index, LineKind::Error, text);
                 } else {
@@ -666,9 +746,7 @@ impl App {
                 self.registered = true;
                 self.nick = arg(0).into();
                 self.info(0, arg(1));
-                for channel in std::mem::take(&mut self.autojoin) {
-                    self.send(Message::new("JOIN").param(channel));
-                }
+                self.join_channels();
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
             RPL_NAMREPLY => {
@@ -908,8 +986,8 @@ impl App {
             }
         };
 
-        if !self.connected && !matches!(name.as_str(), "/quit" | "/help" | "/part") {
-            return self.error("Not connected. /quit and start again to reconnect");
+        if !self.connected && !matches!(name.as_str(), "/quit" | "/help" | "/part" | "/reconnect") {
+            return self.error("Not connected. /reconnect to try now");
         }
         let message = match name.as_str() {
             "/help" => {
@@ -920,12 +998,19 @@ impl App {
                 return self.info(self.active, keys);
             }
             "/quit" => return self.quit(args),
+            "/reconnect" if self.connected => return self.error("Already connected"),
+            "/reconnect" => {
+                self.reconnect = true;
+                return;
+            }
             "/join" if !first.is_empty() => {
                 let channel = if first.starts_with('#') {
                     first.to_owned()
                 } else {
                     format!("#{first}")
                 };
+                // Asked for by hand, so it may take the focus.
+                self.rejoining.remove(&irc_lower(&channel));
                 let message = Message::new("JOIN").param(channel);
                 match split_word(after_first).0 {
                     "" => message,
@@ -1031,7 +1116,7 @@ impl App {
         let buffer = self.active_buffer();
         match buffer.kind {
             _ if !self.connected => {
-                self.error("Not connected. /quit and start again to reconnect");
+                self.error("Not connected. /reconnect to try now");
             }
             BufferKind::Server => self.error("Join a channel first, for example /join #lobby"),
             BufferKind::Channel if !buffer.joined => {
@@ -1373,6 +1458,53 @@ mod tests {
             assert!(enter(&mut app, input).is_empty(), "{input}");
             assert_eq!(last(&app, 1).kind, LineKind::Error, "{input}");
         }
+    }
+
+    #[test]
+    fn reconnecting_restores_the_session() {
+        let mut app = joined();
+        feed(&mut app, ":me!u@h JOIN #d");
+        feed(&mut app, ":me!u@h JOIN #left");
+        feed(&mut app, ":me!u@h PART #left");
+        feed(&mut app, ":me!u@h JOIN #kicked");
+        feed(&mut app, ":op!u@h KICK #kicked me");
+        feed(&mut app, ":me!u@h NICK newme");
+        app.switch(1);
+        sent(&mut app);
+        app.on_closed("gone");
+        assert_eq!(last(&app, 1).text, "Disconnected: gone");
+        assert!(app.buffers.iter().all(|b| b.unread == 0));
+        assert!(enter(&mut app, "lost?").is_empty());
+        assert!(enter(&mut app, "/reconnect").is_empty());
+        assert!(app.take_reconnect() && !app.take_reconnect());
+
+        app.on_reconnected();
+        assert_eq!(
+            sent(&mut app),
+            ["CAP LS 302", "NICK newme", "USER me 0 * :me"]
+        );
+        // Dropped again before rejoining: nothing may be forgotten.
+        feed(&mut app, ":s 001 newme :Welcome");
+        assert_eq!(sent(&mut app), ["JOIN #c,#d"]);
+        app.on_closed("again");
+        app.on_reconnected();
+        feed(&mut app, ":s 001 newme :Welcome");
+        assert_eq!(sent(&mut app).last().unwrap(), "JOIN #c,#d");
+        feed(&mut app, ":newme!u@h JOIN #c");
+        feed(&mut app, ":newme!u@h JOIN #d");
+        assert_eq!(app.active, 1, "rejoining leaves the focus alone");
+        assert_eq!(enter(&mut app, "back"), ["PRIVMSG #c :back"]);
+    }
+
+    #[test]
+    fn channels_closed_while_offline_stay_closed() {
+        let mut app = joined();
+        app.on_closed("gone");
+        enter(&mut app, "/part");
+        app.on_reconnected();
+        sent(&mut app);
+        feed(&mut app, ":s 001 me :Welcome");
+        assert!(sent(&mut app).is_empty());
     }
 
     #[test]
