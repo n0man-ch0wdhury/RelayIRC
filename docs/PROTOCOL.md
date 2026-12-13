@@ -69,7 +69,7 @@ of `[]\~`.
 | `PASSWD <password>` | Changes the password of the account one is logged in to. Sent twice, see below. Specific to RelayIRC |
 | `PING <token>`, `PONG` | |
 | `QUIT [reason]` | |
-| `JOIN <#a[,#b]>` | `JOIN 0` leaves every channel. The creator becomes operator |
+| `JOIN <#a[,#b]> [password[,password]]` | `JOIN 0` leaves every channel. The creator becomes operator |
 | `PART <#a[,#b]> [reason]` | |
 | `TOPIC <#channel> [text]` | Empty text clears the topic |
 | `KICK <#channel> <nick[,nick]> [reason]` | Operators |
@@ -215,7 +215,7 @@ capability.
 
 Accounts named when the server is started. They receive `MODE <nick> +o` and `381` after the welcome, or
 on logging in later. Each may act in any channel as if an operator of it, without being a member, and may
-join despite `+i` and `+b`. `WHO` and `USERHOST` mark them with `*`, and `WHOIS` with `313`.
+join despite `+i`, `+k`, `+l` and `+b`. `WHO` and `USERHOST` mark them with `*`, and `WHOIS` with `313`.
 
 `KLINE` with a nickname bans the user's address, or the /64 network for IPv6. Ranges must be /8 or smaller
 for IPv4, and /16 for IPv6. `KLINE` and `UNKLINE` are answered with a `NOTICE`. A banned client receives
@@ -231,9 +231,12 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 | `+o <nick>` | Operator |
 | `+v <nick>` | Voice: may speak under `+m` or a ban |
 | `+b <mask>` | Ban from joining and speaking. Without a mask, lists bans |
-| `+i` | Invitation required. An invitation works once and does not override a ban |
+| `+i` | Invitation required. An invitation works once. It also overrides `+k`, but neither a ban nor `+l` |
 | `+m` | Only operators and voiced members may speak |
 | `+n` | Only members may speak |
+| `+s` | Secret: hidden from everyone but members and server operators |
+| `+k <password>` | Password for joining, up to 30 characters without commas. Only members and server operators see it; others see `*` |
+| `+l <number>` | The most members there may be |
 | `+t` | Only operators may change the topic |
 | `+r` | Registered to the account of the operator who set it. `-r`: the owner |
 | `+a <account>` | Permanent operator. Only the owner can change it. Without an account, lists them |
@@ -242,6 +245,9 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 
 `r` and `a` exist only on a server with a database. `H` and `D` exist only on a server with history, and apply to messages sent after the change.
 
+Outsiders get the same answers about a secret channel as about one that does not exist. They can still join it
+if they know its name, and `JOIN` then tells them why if they may not.
+
 Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
 `bob!*@*`.
 
@@ -249,8 +255,8 @@ A channel ceases to exist when its last member leaves, and its modes with it, ex
 `D`, which are remembered for 30 days. Kept messages remain.
 Operator status is not passed on.
 
-A registered channel keeps its name, modes, topic and bans. Its owner and permanent operators become
-operators on joining, and may join despite `+i` and `+b`; nobody else becomes one by being first. An
+A registered channel keeps its name, modes, topic and bans, including its password, which is not encrypted. Its owner and permanent operators become
+operators on joining, and may join despite `+i`, `+k`, `+l` and `+b`; nobody else becomes one by being first. An
 account can own 20 channels, with 20 permanent operators each. A channel unused for 90 days is released.
 
 ## Numeric replies
@@ -301,15 +307,17 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 462 | `ERR_ALREADYREGISTERED` | `USER` or `PASS` after registration |
 | 464 | `ERR_PASSWDMISMATCH` | Also disconnects |
 | 465 | `ERR_YOUREBANNEDCREEP` | Banned from the server; also disconnects |
+| 471 | `ERR_CHANNELISFULL` | `+l` |
 | 472 | `ERR_UNKNOWNMODE` | |
 | 473, 474 | `ERR_INVITEONLYCHAN`, `ERR_BANNEDFROMCHAN` | |
+| 475 | `ERR_BADCHANNELKEY` | Missing or wrong password |
 | 478 | `ERR_BANLISTFULL` | |
 | 481 | `ERR_NOPRIVILEGES` | For server operators only |
 | 482 | `ERR_CHANOPRIVSNEEDED` | Not an operator, or not the owner |
 | 491 | `ERR_NOOPERHOST` | `OPER`, without an operator's account |
 | 904 | `ERR_SASLFAIL` | Login refused or not available |
 | 905, 906, 907 | `ERR_SASLTOOLONG`, `ERR_SASLABORTED`, `ERR_SASLALREADY` | |
-| 696 | `ERR_INVALIDMODEPARAM` | Invalid time for `+H` |
+| 696 | `ERR_INVALIDMODEPARAM` | Invalid parameter for `+H`, `+k` or `+l` |
 | 501, 502 | `ERR_UMODEUNKNOWNFLAG`, `ERR_USERSDONTMATCH` | |
 
 ## Disconnection
