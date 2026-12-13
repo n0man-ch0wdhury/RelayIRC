@@ -1,5 +1,6 @@
 //! `PRIVMSG`, `NOTICE` and `TAGMSG`.
 
+use super::changes::Place;
 use super::*;
 
 /// Targets allowed in one command.
@@ -73,7 +74,7 @@ impl Hub {
                 .filter(|_| !target.starts_with('#'))
                 .and_then(|_| self.stored_for(id, target));
             let mut offline = false;
-            let (name, mut recipients) = if target.starts_with('#') {
+            let (name, mut recipients, place) = if target.starts_with('#') {
                 let Some(channel) = self.channels.get(&irc_lower(target)) else {
                     fail(self, ERR_NOSUCHCHANNEL, &[target], "No such channel");
                     continue;
@@ -92,23 +93,31 @@ impl Hub {
                     continue;
                 }
                 let others = channel.members.keys().filter(|&&user| user != sender);
-                (channel.name.clone(), self.devices(others))
+                let place = Place::Channel(irc_lower(target));
+                (channel.name.clone(), self.devices(others), place)
             } else if let Some(recipient) = self.find_user(target) {
-                let (nick, away) = {
+                let (nick, away, account) = {
                     let user = &self.users[&recipient];
-                    (user.nick().to_owned(), user.away.clone())
+                    let account = user.account.as_deref().map(irc_lower);
+                    (user.nick().to_owned(), user.away.clone(), account)
                 };
                 if let Some(reason) = away.filter(|_| loud) {
                     self.error(id, RPL_AWAY, &[&nick], &reason);
                 }
-                (nick, self.devices([&recipient]))
+                let user = Some(recipient);
+                let place = Place::Person { user, account };
+                (nick, self.devices([&recipient]), place)
             } else if let Some(account) = &stored_for {
                 // Perhaps online, but under another name.
                 let user = self.online_as(account);
                 offline = user.is_none();
                 let name = user.and_then(|user| self.users.get(&user)).map(User::nick);
                 let name = name.unwrap_or(target).to_owned();
-                (name, self.devices(user.as_ref()))
+                let place = Place::Person {
+                    user,
+                    account: Some(account.clone()),
+                };
+                (name, self.devices(user.as_ref()), place)
             } else {
                 fail(self, ERR_NOSUCHNICK, &[target], "No such nick/channel");
                 continue;
@@ -147,6 +156,7 @@ impl Hub {
             }
             if !tag_only {
                 self.metrics.messages.add(1);
+                self.remember_sent(id, id_of_message, place);
             }
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
             if let Some(text) = text {

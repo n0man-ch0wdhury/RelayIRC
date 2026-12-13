@@ -2066,6 +2066,154 @@ async fn replies_and_reactions_are_stored() {
     }
 }
 
+/// The ID of the only message in an answer.
+fn id_of(messages: &[Message]) -> String {
+    let ids = messages.iter().flat_map(|m| &m.tags);
+    let mut ids = ids.filter(|tag| tag.key == "msgid");
+    let id = ids.next().expect("a message").value.clone();
+    assert!(ids.next().is_none());
+    id
+}
+
+#[tokio::test]
+async fn deleting_messages() {
+    let server = start(config()).await;
+    let caps = "CAP REQ :echo-message message-tags draft/message-redaction";
+    let mut op = Client::register(&server, "op").await;
+    let mut alice = Client::register(&server, "alice").await;
+    let mut bob = Client::register(&server, "bob").await;
+    let mut old = Client::register(&server, "old").await;
+    for client in [&mut op, &mut alice, &mut bob] {
+        client.ask(caps).await;
+    }
+    assert_eq!(old.ask("REDACT #c 1").await.command, "421");
+    for client in [&mut op, &mut alice, &mut bob, &mut old] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    for client in [&mut op, &mut alice, &mut bob] {
+        client.pending().await;
+    }
+    alice.send("PRIVMSG #c :oops").await;
+    let id = id_of(&alice.pending().await);
+    old.pending().await;
+    bob.pending().await;
+    op.pending().await;
+
+    let fail = bob.ask(&format!("REDACT #c {id}")).await;
+    assert_eq!(fail.params[..4], ["REDACT", "REDACT_FORBIDDEN", "#c", &id]);
+    for (command, code) in [
+        ("REDACT #c 1", "UNKNOWN_MSGID"),
+        ("REDACT #c x", "UNKNOWN_MSGID"),
+        ("REDACT #none 1", "INVALID_TARGET"),
+        ("REDACT nobody 1", "INVALID_TARGET"),
+    ] {
+        assert_eq!(bob.ask(command).await.params[1], code);
+    }
+    // Not even its author finds it in the wrong place.
+    let wrong = alice.ask(&format!("REDACT bob {id}")).await;
+    assert_eq!(wrong.params[1], "UNKNOWN_MSGID");
+
+    // Names do not matter.
+    alice.send("NICK alicia").await;
+    let long = "x".repeat(300);
+    alice.send(&format!("REDACT #C {id} :{long}")).await;
+    for client in [&mut alice, &mut bob, &mut op] {
+        let seen = client.pending().await;
+        let deleted = seen.last().unwrap();
+        assert_eq!(deleted.command, "REDACT");
+        assert_eq!(nick_of(deleted), "alicia");
+        assert_eq!(deleted.params, ["#c", &id, &long[..200]]);
+    }
+    assert!(old.pending().await.iter().all(|m| m.command == "NICK"));
+    let again = alice.ask(&format!("REDACT #c {id}")).await;
+    assert_eq!(again.params[1], "UNKNOWN_MSGID");
+
+    // Operators may delete what others wrote.
+    bob.send("PRIVMSG #c :spam").await;
+    let id = id_of(&bob.pending().await);
+    op.pending().await;
+    op.send(&format!("REDACT #c {id}")).await;
+    let seen = bob.pending().await;
+    assert_eq!((nick_of(&seen[0]), &*seen[0].command), ("op", "REDACT"));
+    assert_eq!(seen[0].params, ["#c", &id]);
+
+    // Nobody but the author may, in private.
+    alice.pending().await;
+    bob.send("PRIVMSG alicia :psst").await;
+    let id = id_of(&bob.pending().await);
+    alice.pending().await;
+    let refused = alice.ask(&format!("REDACT bob {id}")).await;
+    assert_eq!(refused.params[1], "UNKNOWN_MSGID");
+    bob.send(&format!("REDACT alicia {id}")).await;
+    let seen = alice.pending().await;
+    assert_eq!(seen[0].params, ["alicia", &id]);
+    assert_eq!(bob.pending().await.len(), 1);
+}
+
+#[tokio::test]
+async fn deleted_messages_leave_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let caps = format!("{ASKS} draft/event-playback draft/message-redaction");
+    let mut alice = Client::keeper(&server, "alice").await;
+    let mut bob = Client::keeper(&server, "bob").await;
+    let request = "CAP REQ :echo-message message-tags draft/message-redaction";
+    alice.ask(request).await;
+    for client in [&mut alice, &mut bob] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.until("JOIN").await;
+    bob.confirm().await;
+    bob.quit().await;
+    alice.pending().await;
+    let mut ids = Vec::new();
+    for target in ["#c", "bob"] {
+        for text in ["first", "second"] {
+            alice.send(&format!("PRIVMSG {target} :{text}")).await;
+            let seen = alice.pending().await;
+            ids.push(id_of(&seen));
+            let react = format!(
+                "@+reply={};+draft/react=x TAGMSG {target}",
+                ids[ids.len() - 1]
+            );
+            alice.send(&react).await;
+            alice.pending().await;
+        }
+    }
+    alice.send(&format!("REDACT #c {} :typo", ids[0])).await;
+    alice.pending().await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    // The author is still known, by account.
+    let server = start_with_accounts(&dir).await;
+    let (mut alice, _) = Client::back(&server, "alice", &caps).await;
+    alice.send(&format!("REDACT bob {}", ids[2])).await;
+    alice.pending().await;
+    let (mut bob, _) = Client::back(&server, "bob", &caps).await;
+    let (mut old, _) = Client::back(&server, "bob", ASKS).await;
+    for client in [&mut bob, &mut old] {
+        client.send("JOIN #c").await;
+    }
+    bob.pending().await;
+    old.pending().await;
+    for (target, deleted) in [("#c", 0), ("alice", 2)] {
+        let line = format!("CHATHISTORY LATEST {target} * 50");
+        bob.send(&line).await;
+        let seen = bob.pending().await;
+        let seen = &seen[1..seen.len() - 1];
+        let commands: Vec<&str> = seen.iter().map(|m| &*m.command).collect();
+        assert_eq!(commands, ["PRIVMSG", "TAGMSG", "REDACT"]);
+        assert_eq!(texts(seen), ["second"]);
+        assert_eq!(seen[2].params[1], ids[deleted]);
+        assert_eq!(seen[2].params.get(2).is_some(), deleted == 0);
+        old.send(&line).await;
+        assert_eq!(texts(&old.pending().await), ["second"]);
+    }
+}
+
 #[tokio::test]
 async fn clients_can_ask_for_private_conversations() {
     let dir = tempfile::tempdir().unwrap();

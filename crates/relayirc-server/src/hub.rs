@@ -8,6 +8,7 @@
 //! delivery, client removal, and the operator check they all share.
 
 mod accounts;
+mod changes;
 mod channels;
 mod devices;
 mod history;
@@ -39,7 +40,7 @@ use tracing::{debug, info, warn};
 use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
-use crate::history::{History, MessageId};
+use crate::history::{Extras, History, MessageId};
 use crate::metrics::Metrics;
 use crate::registry::Registry;
 use crate::session::{Close, Peer};
@@ -116,10 +117,11 @@ struct Caps {
     cap_notify: bool,
     extended_monitor: bool,
     labeled_response: bool,
+    redaction: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 22] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -141,6 +143,7 @@ impl Caps {
         "cap-notify",
         "extended-monitor",
         "labeled-response",
+        "draft/message-redaction",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -174,13 +177,17 @@ impl Caps {
             "cap-notify" => Some(&mut self.cap_notify),
             "extended-monitor" => Some(&mut self.extended_monitor),
             "labeled-response" => Some(&mut self.labeled_response),
+            "draft/message-redaction" => Some(&mut self.redaction),
             _ => None,
         }
     }
 
-    /// Whether stored reactions can be shown to the client.
-    fn reactions(self) -> bool {
-        self.event_playback && self.message_tags
+    /// What the client can be shown of the history besides messages.
+    fn extras(self) -> Extras {
+        Extras {
+            reactions: self.event_playback && self.message_tags,
+            deletions: self.redaction,
+        }
     }
 
     fn enabled(mut self) -> Vec<&'static str> {
@@ -455,6 +462,8 @@ pub struct Hub {
     registry: Option<Registry>,
     /// The last message ID given out.
     last_message: MessageId,
+    /// Who sent the latest messages, to let them change those.
+    sent: BTreeMap<MessageId, changes::Sent>,
     /// Recent login and registration attempts by network.
     attempts: HashMap<String, accounts::Attempts>,
     /// The answer to the current command, if that has a label.
@@ -481,6 +490,7 @@ impl Hub {
             history: None,
             registry: None,
             last_message: 0,
+            sent: BTreeMap::new(),
             attempts: HashMap::new(),
             response: None,
             overflowed: Vec::new(),
@@ -504,6 +514,7 @@ impl Hub {
                 _ = sweep.tick() => {
                     self.drop_unregistered();
                     self.forget_attempts();
+                    self.forget_sent();
                     self.sweep_history();
                     self.sweep_registry();
                 }
@@ -590,6 +601,7 @@ impl Hub {
             "UNKLINE" => self.unban_network(id, args),
             "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
+            "REDACT" => self.redact(id, args),
             "AWAY" => self.away(id, args),
             "MONITOR" => self.monitor(id, args),
             "SETNAME" => self.set_name(id, args),

@@ -66,13 +66,14 @@ impl Hub {
         text: &str,
     ) {
         let source = self.hostmask(sender);
+        let account = self.account_of(sender).map(irc_lower);
         let (Some(history), Some(channel)) = (&mut self.history, self.channels.get(key)) else {
             return;
         };
         if let Some(retention) = channel.retention {
             let entry = Entry {
                 id,
-                account: None,
+                account,
                 source,
                 command: command.into(),
                 tags,
@@ -258,7 +259,7 @@ impl Hub {
         // Left over if the client has been here before.
         client.unfetched.remove(key);
         client.replayed.remove(key);
-        let mut missed = history.missed(key, &account, client.caps.reactions(), now);
+        let mut missed = history.missed(key, &account, client.caps.extras(), now);
         // Both are the end of the same list.
         if missed.len() < at_least
             && !client.caps.chathistory
@@ -267,7 +268,7 @@ impl Hub {
                 &account,
                 Selection::Latest(None),
                 at_least,
-                client.caps.reactions(),
+                client.caps.extras(),
                 now,
             )
         {
@@ -385,22 +386,9 @@ impl Hub {
         }
         let subcommand = args.first().map_or("", String::as_str);
         if let Err((code, context, text)) = self.answer_chathistory(id, args) {
-            // Both may be anything, and must not break the grammar.
-            let middle = |text: &str| {
-                let valid = !text.is_empty() && !text.starts_with(':') && !text.contains(' ');
-                if valid { text } else { "*" }.to_owned()
-            };
-            let mut fail = Message::new("FAIL")
-                .from(Prefix::server(&self.config.server_name))
-                .param("CHATHISTORY")
-                .param(code)
-                .param(middle(subcommand));
-            if let Some(context) = context {
-                fail = fail.param(middle(&context));
-            }
-            let mut reply = self.reply(id);
-            reply.message(&fail.trailing(text));
-            self.send(id, reply);
+            let context = [Some(subcommand), context.as_deref()];
+            let context: Vec<&str> = context.into_iter().flatten().collect();
+            self.fail(id, "CHATHISTORY", code, &context, text);
         }
     }
 
@@ -476,14 +464,7 @@ impl Hub {
         let view = self.view(id, &key)?;
         let client = self.clients.get_mut(&id)?;
         let history = self.history.as_ref()?;
-        let page = history.page(
-            &key,
-            &account,
-            selection,
-            limit,
-            client.caps.reactions(),
-            now,
-        )?;
+        let page = history.page(&key, &account, selection, limit, client.caps.extras(), now)?;
         let server = &self.config.server_name;
         let missed: Vec<MessageId> = match client.unfetched.get(&key) {
             Some(unfetched) => {
@@ -507,6 +488,8 @@ impl Hub {
             for entry in &page.entries {
                 unfetched.remove(&entry.id);
             }
+            // Some may have been deleted in the meantime.
+            unfetched.retain(|&id| history.contains(&key, id));
             complete = unfetched.is_empty();
         }
         if complete {
@@ -539,7 +522,7 @@ impl Hub {
                         &account,
                         Selection::Latest(None),
                         1,
-                        client.caps.reactions(),
+                        client.caps.extras(),
                         now,
                     )
                     .and_then(|page| page.entries.last().map(|entry| entry.id));
@@ -619,6 +602,15 @@ fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> Message {
     }
     if entry.command == "TAGMSG" {
         return message;
+    }
+    if entry.command == "REDACT" {
+        let (id, reason) = entry.text.split_once(' ').unwrap_or((&entry.text, ""));
+        let message = message.param(id);
+        return if reason.is_empty() {
+            message
+        } else {
+            message.trailing(reason)
+        };
     }
     if caps.server_time {
         return message.trailing(&entry.text);
