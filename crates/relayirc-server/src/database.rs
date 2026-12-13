@@ -4,11 +4,17 @@ use std::fs::OpenOptions;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::error;
+
+/// Changes written in one transaction.
+const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -45,6 +51,13 @@ const MIGRATIONS: [&str; 4] = [
         until_seen INTEGER NOT NULL,    -- also delete once everyone has it
         content    BLOB NOT NULL        -- encrypted sender, command and text
     ) STRICT;",
+    "CREATE TABLE server_bans (
+        network TEXT PRIMARY KEY, -- address or CIDR range
+        reason  TEXT NOT NULL,
+        set_by  TEXT NOT NULL,    -- account
+        set_at  INTEGER NOT NULL, -- Unix seconds
+        expires INTEGER           -- Unix seconds; NULL is never
+    ) STRICT;",
 ];
 
 /// Opens the database, creating or upgrading it if necessary.
@@ -77,6 +90,42 @@ fn prepare(mut db: Connection) -> Result<Connection> {
     tx.pragma_update(None, "user_version", current)?;
     tx.commit()?;
     Ok(db)
+}
+
+/// Starts a thread that applies queued changes, several per transaction. It
+/// ends once the sender is dropped and everything is written.
+pub fn start_writer<S: Send + 'static>(
+    mut db: Connection,
+    capacity: usize,
+    write: impl Fn(&Transaction, &S) -> Result<()> + Send + 'static,
+) -> (mpsc::Sender<S>, JoinHandle<()>) {
+    let (changes, mut queue) = mpsc::channel(capacity);
+    let writer = tokio::task::spawn_blocking(move || {
+        while let Some(first) = queue.blocking_recv() {
+            let mut batch = vec![first];
+            while batch.len() < MAX_BATCH
+                && let Ok(change) = queue.try_recv()
+            {
+                batch.push(change);
+            }
+            if let Err(error) = write_batch(&mut db, &batch, &write) {
+                error!(%error, "cannot save to the database");
+            }
+        }
+    });
+    (changes, writer)
+}
+
+fn write_batch<S>(
+    db: &mut Connection,
+    batch: &[S],
+    write: impl Fn(&Transaction, &S) -> Result<()>,
+) -> Result<()> {
+    let tx = db.transaction()?;
+    for change in batch {
+        write(&tx, change)?;
+    }
+    Ok(tx.commit()?)
 }
 
 #[cfg(test)]

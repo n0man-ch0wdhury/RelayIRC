@@ -1458,3 +1458,57 @@ async fn operators_can_kill_and_step_into_channels() {
     let lines = bad.rest().await;
     assert_eq!(lines.last().unwrap(), "ERROR :Killed by root: spam");
 }
+
+/// Connects from another loopback address, to look like another machine.
+async fn connect_from(server: &TestServer, address: &str) -> Client {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket
+        .bind(format!("{address}:0").parse().unwrap())
+        .unwrap();
+    Client::over(socket.connect(server.addr).await.unwrap())
+}
+
+#[cfg(target_os = "linux")] // elsewhere, only 127.0.0.1 is set up
+#[tokio::test]
+async fn server_bans_disconnect_and_keep_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(&dir).await;
+    let mut root = log_in(&server, "root").await;
+    root.until("381").await;
+    let mut bad = connect_from(&server, "127.9.0.1").await;
+    bad.send("NICK bad\r\nUSER bad 0 * :x").await;
+    bad.until("376").await;
+    assert_eq!(bad.ask("KLINE root").await.command, "481");
+    assert_eq!(bad.ask("STATS k").await.command, "481");
+
+    for refused in ["root", "127.0.0.0/8", "nonsense", "0.0.0.0/0"] {
+        let notice = root.ask(&format!("KLINE {refused} :x")).await;
+        assert!(notice.params[1].starts_with("Cannot ban"), "{notice:?}");
+    }
+    root.send("KLINE 2h bad :spam").await;
+    let lines = bad.rest().await;
+    assert_eq!(lines.last().unwrap(), "ERROR :Banned: spam");
+    assert!(root.recv().await.params[1].contains("disconnected 1"));
+    root.ask("KLINE 127.8.0.0/16").await;
+
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    let server = restart_with_operator(&dir).await;
+    for (address, reason) in [("127.9.0.1", "Banned: spam"), ("127.8.1.2", "Banned")] {
+        let lines = connect_from(&server, address).await.rest().await;
+        assert!(lines[0].contains(" 465 "), "{lines:?}");
+        assert_eq!(lines[1], format!("ERROR :{reason}"));
+    }
+    let mut root = log_in(&server, "root").await;
+    root.until("381").await;
+    let entry = root.ask("STATS k").await;
+    assert_eq!(entry.params[2], "127.9.0.1");
+    assert!(entry.params[3].ends_with(", by root: spam"), "{entry:?}");
+    root.until("219").await;
+    let gone = root.ask("UNKLINE 127.9.0.1").await;
+    assert!(gone.params[1].starts_with("Unbanned"));
+    let none = root.ask("UNKLINE 127.9.0.1").await;
+    assert!(none.params[1].starts_with("There is no ban"));
+    let mut back = connect_from(&server, "127.9.0.1").await;
+    assert_eq!(back.ask("PING x").await.command, "PONG");
+}

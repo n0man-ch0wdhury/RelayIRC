@@ -34,6 +34,7 @@ use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
 use crate::history::{History, MessageId};
+use crate::registry::Registry;
 use crate::session::{Close, Peer};
 use history::RECEIPT_INTERVAL;
 
@@ -329,6 +330,8 @@ pub struct Hub {
     /// `None` if the server runs without a database.
     accounts: Option<Accounts>,
     history: Option<History>,
+    /// `None` without a database, as is `history`.
+    registry: Option<Registry>,
     /// The last message ID given out.
     last_message: MessageId,
     /// Recent login and registration attempts by network.
@@ -347,6 +350,7 @@ impl Hub {
             channels: HashMap::new(),
             accounts,
             history: None,
+            registry: None,
             last_message: 0,
             attempts: HashMap::new(),
             overflowed: Vec::new(),
@@ -369,6 +373,7 @@ impl Hub {
                     self.drop_unregistered();
                     self.forget_attempts();
                     self.sweep_history();
+                    self.sweep_registry();
                 }
                 _ = receipts.tick() => self.request_receipts(),
                 event = events.recv() => match event {
@@ -383,7 +388,9 @@ impl Hub {
     fn handle(&mut self, event: HubEvent) {
         match event {
             HubEvent::Connect(new) => {
-                self.clients.insert(new.id, Client::new(new));
+                let id = new.id;
+                self.clients.insert(id, Client::new(new));
+                self.refuse_banned(id);
             }
             HubEvent::Command { id, message } => self.dispatch(id, message),
             HubEvent::Reject { id, reason } => match reason {
@@ -434,6 +441,9 @@ impl Hub {
             "INVITE" => self.invite(id, args),
             "OPER" => self.oper(id),
             "KILL" => self.kill(id, args),
+            "KLINE" => self.ban_network(id, args),
+            "UNKLINE" => self.unban_network(id, args),
+            "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),

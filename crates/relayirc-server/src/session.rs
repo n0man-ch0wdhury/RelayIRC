@@ -6,6 +6,7 @@
 //! signals `close`, so there is a single teardown path.
 
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -51,6 +52,7 @@ async fn closed(signal: &mut CloseSignal) -> Close {
 /// Who is on the other end of a connection.
 #[derive(Debug, Clone)]
 pub struct Peer {
+    pub address: IpAddr,
     /// The address as shown in hostmasks.
     pub host: String,
     /// The address, or the /64 network for IPv6, where single addresses are

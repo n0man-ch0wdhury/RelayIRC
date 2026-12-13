@@ -25,6 +25,7 @@ use crate::config::Config;
 use crate::database;
 use crate::history::{self, History, MessageId};
 use crate::hub::Hub;
+use crate::registry::Registry;
 use crate::session::{self, Peer};
 use crate::vault::Vault;
 
@@ -42,6 +43,7 @@ pub struct Server {
     listeners: Vec<Listener>,
     accounts: Option<(AccountStore, HashSet<String>)>,
     history: Option<(History, JoinHandle<()>, MessageId)>,
+    registry: Option<(Registry, JoinHandle<()>)>,
 }
 
 impl Server {
@@ -51,6 +53,7 @@ impl Server {
             listeners: Vec::new(),
             accounts: None,
             history: None,
+            registry: None,
         }
     }
 
@@ -84,7 +87,8 @@ impl Server {
             );
         }
         self.accounts = Some((store, keys));
-        // A connection of its own, since it is used by another thread.
+        // Each part has its own connection, since each has its own thread.
+        self.registry = Some(Registry::start(database::open(path)?)?);
         let db = database::open(path)?;
         if self.config.history.is_none() {
             return history::erase(&db);
@@ -121,10 +125,15 @@ impl Server {
             .accounts
             .map(|(store, keys)| Accounts::start(store, keys, hub_tx.clone()));
         let mut hub = Hub::new(self.config.clone(), accounts);
-        let history_writer = self.history.map(|(history, writer, newest)| {
+        let mut writers = Vec::new();
+        if let Some((history, writer, newest)) = self.history {
             hub.use_history(history, newest);
-            writer
-        });
+            writers.push(writer);
+        }
+        if let Some((registry, writer)) = self.registry {
+            hub.use_registry(registry);
+            writers.push(writer);
+        }
         let hub = tokio::spawn(hub.run(hub_rx, shutdown.clone()));
         let slots = Arc::new(Semaphore::new(self.config.max_clients));
         let sessions = TaskTracker::new();
@@ -177,7 +186,7 @@ impl Server {
 
         acceptors.wait().await;
         let _ = hub.await;
-        if let Some(writer) = history_writer {
+        for writer in writers {
             // The hub is gone, so this only waits for the last writes.
             let _ = writer.await;
         }
@@ -208,6 +217,7 @@ async fn serve(
     }
     let ip = peer.ip().to_canonical();
     let mut client = Peer {
+        address: ip,
         host: host_string(ip),
         network: network_string(ip),
         secure: false,
