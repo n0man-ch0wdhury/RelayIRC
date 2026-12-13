@@ -19,9 +19,8 @@ impl Hub {
         };
         if names == "0" {
             let keys: Vec<String> = self
-                .clients
-                .get(&id)
-                .map(|c| c.channels.iter().cloned().collect())
+                .identity(id)
+                .map(|u| u.channels.iter().cloned().collect())
                 .unwrap_or_default();
             for key in keys {
                 self.part_one(id, &key, None);
@@ -39,13 +38,13 @@ impl Hub {
         }
         let key = irc_lower(name);
         let hostmask = self.hostmask(id);
-        let Some(client) = self.clients.get_mut(&id) else {
+        let (Some(own), Some(user)) = (self.user_id(id), self.identity(id)) else {
             return;
         };
-        if client.channels.contains(&key) {
+        if user.channels.contains(&key) {
             return;
         }
-        if client.channels.len() >= MAX_CHANNELS_PER_CLIENT {
+        if user.channels.len() >= MAX_CHANNELS_PER_CLIENT {
             let text = "You have joined too many channels";
             return self.error(id, ERR_TOOMANYCHANNELS, &[name], text);
         }
@@ -60,13 +59,12 @@ impl Hub {
         }
         let standing = self.has_standing(id, &key);
         let exempt = standing || self.is_server_operator(id);
-        let (Some(channel), Some(client)) =
-            (self.channels.get_mut(&key), self.clients.get_mut(&id))
+        let (Some(channel), Some(user)) = (self.channels.get_mut(&key), self.users.get_mut(&own))
         else {
             return;
         };
         let empty = channel.members.is_empty();
-        if let Err(denied) = channel.check_join(id, &hostmask)
+        if let Err(denied) = channel.check_join(own, &hostmask)
             && !exempt
         {
             if empty {
@@ -79,18 +77,18 @@ impl Hub {
             return self.error(id, code, &[name], text);
         }
 
-        client.channels.insert(key.clone());
-        client.invites.remove(&key);
+        user.channels.insert(key.clone());
+        user.invites.remove(&key);
         let member = Member {
             op: standing || empty && channel.ownership.is_none(),
             voice: false,
         };
-        channel.members.insert(id, member);
-        channel.invited.remove(&id);
+        channel.members.insert(own, member);
+        channel.invited.remove(&own);
         let name = channel.name.clone();
 
-        self.announce_join(id, &key, &name);
-        self.announce_if_away(id, &key);
+        self.announce_join(own, &key, &name);
+        self.announce_if_away(own, &key);
         let mut reply = self.reply(id);
         if self.channels[&key].topic.is_some() {
             self.add_topic(&mut reply, &key);
@@ -112,7 +110,7 @@ impl Hub {
     }
 
     fn part_one(&mut self, id: ClientId, key: &str, reason: Option<&str>) {
-        let Some(channel) = self.channels.get(key) else {
+        let (Some(user), Some(channel)) = (self.user_id(id), self.channels.get(key)) else {
             return;
         };
         let mut part = Message::new("PART")
@@ -122,8 +120,8 @@ impl Hub {
             part = part.trailing(reason);
         }
         self.broadcast_channel(key, &part);
-        self.stop_reading(id, key);
-        self.leave_channel(id, key);
+        self.stop_reading(user, key);
+        self.leave_channel(user, key);
     }
 
     fn add_topic(&self, reply: &mut Reply, key: &str) {
@@ -187,13 +185,12 @@ impl Hub {
             let Some(victim) = self.require_target(id, &key, nick) else {
                 continue;
             };
-            let own_nick = self.clients.get(&id).map_or("", Client::nick);
             let reason = args.get(2).filter(|r| !r.is_empty());
-            let reason = reason.map_or(own_nick, String::as_str);
+            let reason = reason.map_or(self.nick_of(id), String::as_str);
             let kick = Message::new("KICK")
                 .from(self.prefix(id))
                 .param(&self.channels[&key].name)
-                .param(self.clients.get(&victim).map_or("*", Client::nick))
+                .param(self.users.get(&victim).map_or("*", User::nick))
                 .trailing(truncate_utf8(reason, MAX_KICK_LEN));
             self.announce(id, &key, &kick);
             self.stop_reading(victim, &key);
@@ -203,7 +200,7 @@ impl Hub {
 
     /// Resolves the nickname of a channel member, sending 401 or 441 if there
     /// is none.
-    fn require_target(&mut self, id: ClientId, key: &str, nick: &str) -> Option<ClientId> {
+    fn require_target(&mut self, id: ClientId, key: &str, nick: &str) -> Option<UserId> {
         let Some(target) = self.find_user(nick) else {
             self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel");
             return None;
@@ -232,7 +229,7 @@ impl Hub {
             return self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel");
         };
         let (Some(channel), Some(invitee)) =
-            (self.channels.get_mut(&key), self.clients.get_mut(&target))
+            (self.channels.get_mut(&key), self.users.get_mut(&target))
         else {
             return;
         };
@@ -248,7 +245,7 @@ impl Hub {
             .from(self.prefix(id))
             .param(nick)
             .param(name);
-        self.broadcast([target], &invite);
+        self.broadcast(self.devices([&target]), &invite);
     }
 
     pub(super) fn mode(&mut self, id: ClientId, args: &[String]) {
@@ -261,35 +258,35 @@ impl Hub {
 
     fn user_mode(&mut self, id: ClientId, nick: &str, args: &[String]) {
         match self.find_user(nick) {
-            Some(target) if target == id => {}
+            Some(target) if Some(target) == self.user_id(id) => {}
             Some(_) => {
                 let text = "Can't change mode for other users";
                 return self.error(id, ERR_USERSDONTMATCH, &[], text);
             }
             None => return self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel"),
         }
-        let Some(client) = self.clients.get_mut(&id) else {
+        let Some(user) = self.identity_mut(id) else {
             return;
         };
         let Some(changes) = args.first() else {
-            let invisible = if client.invisible { "i" } else { "" };
-            let operator = if client.operator { "o" } else { "" };
+            let invisible = if user.invisible { "i" } else { "" };
+            let operator = if user.operator { "o" } else { "" };
             let modes = format!("+{invisible}{operator}");
             return self.numeric(id, RPL_UMODEIS, &[&modes], None);
         };
-        let before = [(client.invisible, 'i'), (client.operator, 'o')];
+        let before = [(user.invisible, 'i'), (user.operator, 'o')];
         let (mut adding, mut unknown) = (true, false);
         for letter in changes.chars() {
             match letter {
                 '+' | '-' => adding = letter == '+',
-                'i' => client.invisible = adding,
+                'i' => user.invisible = adding,
                 // Can be given up, but not taken.
-                'o' => client.operator &= adding,
+                'o' => user.operator &= adding,
                 _ => unknown = true,
             }
         }
         let mut changed = String::new();
-        for ((was, letter), is) in before.into_iter().zip([client.invisible, client.operator]) {
+        for ((was, letter), is) in before.into_iter().zip([user.invisible, user.operator]) {
             if is != was {
                 changed.push(if is { '+' } else { '-' });
                 changed.push(letter);
@@ -297,10 +294,11 @@ impl Hub {
         }
         if !changed.is_empty() {
             let change = Message::new("MODE")
-                .from(client.prefix())
-                .param(client.nick())
+                .from(user.prefix())
+                .param(user.nick())
                 .trailing(changed);
-            self.broadcast([id], &change);
+            let devices = user.devices.clone();
+            self.broadcast(devices, &change);
         }
         if unknown {
             self.error(id, ERR_UMODEUNKNOWNFLAG, &[], "Unknown MODE flag");
@@ -478,7 +476,7 @@ impl Hub {
             return None;
         }
         *flag = adding;
-        Some(self.clients.get(&target).map(|c| c.nick().to_owned()))
+        Some(self.users.get(&target).map(|u| u.nick().to_owned()))
     }
 
     /// Applies `±b`, with the same return convention as `set_member_mode`.

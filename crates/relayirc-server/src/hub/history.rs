@@ -92,12 +92,15 @@ impl Hub {
             .clients
             .iter()
             .filter(|(_, client)| {
+                let Some(user) = self.users.get(&client.user) else {
+                    return false;
+                };
                 let newer = |key: &String| history.newest(key) > client.confirmed;
-                client.account.is_some()
+                user.account.is_some()
                     && client.confirmed >= client.asked
                     // Occasionally without a reason, so that members of a quiet
                     // channel do not look long gone.
-                    && (client.channels.iter().any(newer)
+                    && (user.channels.iter().any(newer)
                         || now - client.confirmed > micros(RECEIPT_REFRESH))
             })
             .map(|(&id, _)| id)
@@ -132,9 +135,12 @@ impl Hub {
         let (Some(history), Some(client)) = (&mut self.history, self.clients.get(&id)) else {
             return;
         };
-        if let Some(account) = &client.account {
+        let Some(user) = self.users.get(&client.user) else {
+            return;
+        };
+        if let Some(account) = &user.account {
             let account = irc_lower(account);
-            for key in &client.channels {
+            for key in &user.channels {
                 if !client.replayed.contains_key(key) {
                     history.mark_seen(key, &account, client.confirmed);
                 }
@@ -168,14 +174,14 @@ impl Hub {
     /// already was, sends what it has missed, unless it will ask for that.
     pub(super) fn replay_missed(&mut self, id: ClientId, key: &str) {
         let now = self.next_message_id();
+        let Some(account) = self.account_of(id).map(irc_lower) else {
+            return;
+        };
         let (Some(history), Some(channel), Some(client)) = (
             &mut self.history,
             self.channels.get(key),
             self.clients.get_mut(&id),
         ) else {
-            return;
-        };
-        let Some(account) = client.account.as_deref().map(irc_lower) else {
             return;
         };
         // Left over if the client has been here before.
@@ -201,15 +207,17 @@ impl Hub {
         self.request_receipt(id);
     }
 
-    /// Ends an account's interest in a channel, unless another of its sessions
-    /// is still there.
-    pub(super) fn stop_reading(&mut self, id: ClientId, key: &str) {
-        let Some(account) = self.clients.get(&id).and_then(|c| c.account.as_deref()) else {
+    /// Ends an account's interest in a channel, unless it is also there under
+    /// another name.
+    pub(super) fn stop_reading(&mut self, id: UserId, key: &str) {
+        let user = self.users.get(&id);
+        let Some(account) = user.and_then(|u| u.account.as_deref()) else {
             return;
         };
         let account = irc_lower(account);
-        let elsewhere = self.member_ids(key).into_iter().any(|member| {
-            member != id && self.clients.get(&member).is_some_and(|c| c.owns(&account))
+        let elsewhere = self.channels.get(key).is_some_and(|channel| {
+            let mut others = channel.members.keys().filter(|&&member| member != id);
+            others.any(|member| self.users.get(member).is_some_and(|u| u.owns(&account)))
         });
         if !elsewhere && let Some(history) = &mut self.history {
             history.remove_reader(key, &account);
@@ -365,11 +373,12 @@ impl Hub {
         let now = self.next_message_id();
         let key = irc_lower(target);
         let channel = self.channels.get(&key)?;
-        let client = self.clients.get_mut(&id)?;
-        if !client.channels.contains(&key) {
+        let user = self.identity(id)?;
+        if !user.channels.contains(&key) {
             return None;
         }
-        let account = irc_lower(client.account.as_deref()?);
+        let account = irc_lower(user.account.as_deref()?);
+        let client = self.clients.get_mut(&id)?;
         let history = self.history.as_ref()?;
         let page = history.page(&key, &account, selection, limit, now)?;
         let server = &self.config.server_name;
@@ -403,12 +412,14 @@ impl Hub {
     /// Lists the client's channels whose newest message is within a range.
     fn send_targets(&mut self, id: ClientId, range: Selection, limit: usize) {
         let now = self.next_message_id();
-        let (Some(client), Some(history)) = (self.clients.get(&id), &self.history) else {
+        let (Some(client), Some(user), Some(history)) =
+            (self.clients.get(&id), self.identity(id), &self.history)
+        else {
             return;
         };
         let mut targets: Vec<(MessageId, &str)> = Vec::new();
-        if let Some(account) = client.account.as_deref().map(irc_lower) {
-            for key in &client.channels {
+        if let Some(account) = user.account.as_deref().map(irc_lower) {
+            for key in &user.channels {
                 let newest = history
                     .page(key, &account, Selection::Latest(None), 1, now)
                     .and_then(|page| page.entries.last().map(|entry| entry.id));

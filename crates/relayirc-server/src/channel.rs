@@ -6,7 +6,7 @@ use std::time::Duration;
 use relayirc_proto::{irc_eq, irc_lower};
 
 use crate::history::format_retention;
-use crate::hub::ClientId;
+use crate::hub::UserId;
 
 pub const MAX_BANS: usize = 100;
 pub const MAX_MASK_LEN: usize = 100;
@@ -126,9 +126,9 @@ pub struct Channel {
     /// `None` unless registered.
     pub ownership: Option<Ownership>,
     pub bans: Vec<Ban>,
-    pub members: BTreeMap<ClientId, Member>,
-    /// Clients with an unused invitation.
-    pub invited: HashSet<ClientId>,
+    pub members: BTreeMap<UserId, Member>,
+    /// Users with an unused invitation.
+    pub invited: HashSet<UserId>,
 }
 
 impl Channel {
@@ -152,7 +152,7 @@ impl Channel {
         }
     }
 
-    pub fn is_op(&self, id: ClientId) -> bool {
+    pub fn is_op(&self, id: UserId) -> bool {
         self.members.get(&id).is_some_and(|m| m.op)
     }
 
@@ -166,7 +166,7 @@ impl Channel {
         }
     }
 
-    /// `hostmask` is the client's full `nick!user@host`.
+    /// `hostmask` is the user's full `nick!user@host`.
     pub fn is_banned(&self, hostmask: &str) -> bool {
         !self.bans.is_empty() && {
             let folded = irc_lower(hostmask);
@@ -177,7 +177,7 @@ impl Channel {
     }
 
     /// An invitation overrides `+i` but not a ban.
-    pub fn check_join(&self, id: ClientId, hostmask: &str) -> Result<(), JoinDenied> {
+    pub fn check_join(&self, id: UserId, hostmask: &str) -> Result<(), JoinDenied> {
         if self.is_banned(hostmask) {
             Err(JoinDenied::Banned)
         } else if self.modes.invite_only && !self.invited.contains(&id) {
@@ -187,7 +187,7 @@ impl Channel {
         }
     }
 
-    pub fn can_speak(&self, id: ClientId, hostmask: &str) -> bool {
+    pub fn can_speak(&self, id: UserId, hostmask: &str) -> bool {
         match self.members.get(&id) {
             Some(m) if m.op || m.voice => true,
             Some(_) => !self.modes.moderated && !self.is_banned(hostmask),
@@ -290,27 +290,30 @@ mod tests {
     #[test]
     fn speaking_rules() {
         let mut c = Channel::new("#c", 0);
-        c.members.insert(1, Member::default());
+        c.members.insert(UserId(1), Member::default());
         c.members.insert(
-            2,
+            UserId(2),
             Member {
                 op: false,
                 voice: true,
             },
         );
-        assert!(c.can_speak(1, "a!b@c"));
-        assert!(!c.can_speak(9, "x!y@z"), "+n blocks outsiders");
+        assert!(c.can_speak(UserId(1), "a!b@c"));
+        assert!(!c.can_speak(UserId(9), "x!y@z"), "+n blocks outsiders");
         c.modes.moderated = true;
-        assert!(!c.can_speak(1, "a!b@c"));
-        assert!(c.can_speak(2, "v!b@c"));
+        assert!(!c.can_speak(UserId(1), "a!b@c"));
+        assert!(c.can_speak(UserId(2), "v!b@c"));
         c.modes.moderated = false;
         c.bans.push(Ban {
             mask: "A!*@*".into(),
             set_by: "op".into(),
             set_at: 0,
         });
-        assert!(!c.can_speak(1, "a!b@c"), "bans are case-insensitive");
-        assert!(c.can_speak(2, "a!b@c"), "voice overrides a ban");
-        assert_eq!(c.check_join(3, "a!b@c"), Err(JoinDenied::Banned));
+        assert!(
+            !c.can_speak(UserId(1), "a!b@c"),
+            "bans are case-insensitive"
+        );
+        assert!(c.can_speak(UserId(2), "a!b@c"), "voice overrides a ban");
+        assert_eq!(c.check_join(UserId(3), "a!b@c"), Err(JoinDenied::Banned));
     }
 }

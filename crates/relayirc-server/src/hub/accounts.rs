@@ -25,6 +25,7 @@ pub(super) struct Attempts {
 impl Hub {
     pub(super) fn authenticate(&mut self, id: ClientId, args: &[String]) {
         let available = self.accounts.is_some();
+        let logged_in = self.account_of(id).is_some();
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
@@ -34,7 +35,7 @@ impl Hub {
         if !available || !client.peer.private {
             return self.error(id, ERR_SASLFAIL, &[], "Login is not available here");
         }
-        if client.account.is_some() {
+        if logged_in {
             return self.error(id, ERR_SASLALREADY, &[], "You are already logged in");
         }
         if client.account_busy {
@@ -83,21 +84,21 @@ impl Hub {
     /// `REGISTER <account> <email> <password>`, from the IRCv3 draft. The
     /// account must be the current nickname, and the email is not used.
     pub(super) fn register(&mut self, id: ClientId, args: &[String]) {
-        let Some(client) = self.clients.get(&id) else {
+        let (Some(client), Some(user)) = (self.clients.get(&id), self.identity(id)) else {
             return;
         };
         let [account, _email, password, ..] = args else {
             return self.need_more_params(id, "REGISTER");
         };
-        let nick = client.nick().to_owned();
-        let refusal = if !client.registered {
+        let nick = user.nick().to_owned();
+        let refusal = if !user.registered {
             Some(("COMPLETE_CONNECTION_REQUIRED", "Finish connecting first"))
         } else if self.accounts.is_none() {
             Some(("TEMPORARILY_UNAVAILABLE", "This server has no accounts"))
         } else if !client.peer.private {
             let text = "Connect with TLS to register, so that your password stays secret";
             Some(("TEMPORARILY_UNAVAILABLE", text))
-        } else if client.account.is_some() {
+        } else if user.account.is_some() {
             Some(("ALREADY_AUTHENTICATED", "You are already logged in"))
         } else if account != "*" && irc_lower(account) != irc_lower(&nick) {
             let text = "You can only register your current nickname";
@@ -132,7 +133,7 @@ impl Hub {
         let Some(password) = args.first() else {
             return self.need_more_params(id, "PASSWD");
         };
-        let Some(account) = client.account.clone() else {
+        let Some(account) = self.account_of(id).map(str::to_owned) else {
             let text = "Log in first";
             return self.account_command_failed(id, "PASSWD", "NOT_LOGGED_IN", "*", text);
         };
@@ -165,9 +166,9 @@ impl Hub {
         let key = irc_lower(account);
         let others: Vec<ClientId> = self
             .clients
-            .iter()
-            .filter(|&(&other, client)| other != id && client.owns(&key))
-            .map(|(&other, _)| other)
+            .keys()
+            .copied()
+            .filter(|&other| other != id && self.identity(other).is_some_and(|u| u.owns(&key)))
             .collect();
         for other in others {
             self.remove(other, "Password changed", true);
@@ -236,9 +237,9 @@ impl Hub {
         info!(id, account = name, "logged in");
         let text = format!("You are now logged in as {name}");
         self.error(id, RPL_LOGGEDIN, &[&hostmask, &name], &text);
-        if let Some(client) = self.clients.get_mut(&id) {
-            client.account = Some(name);
-            let channels: Vec<String> = client.channels.iter().cloned().collect();
+        if let Some(user) = self.identity_mut(id) {
+            user.account = Some(name);
+            let channels: Vec<String> = user.channels.iter().cloned().collect();
             for key in channels {
                 self.restore_standing(id, &key);
                 self.replay_missed(id, &key);
@@ -319,6 +320,11 @@ impl Hub {
             client.account_busy = sent;
         }
         sent
+    }
+
+    /// The account that a client is logged in to.
+    pub(super) fn account_of(&self, id: ClientId) -> Option<&str> {
+        self.identity(id)?.account.as_deref()
     }
 
     pub(super) fn is_account(&self, name: &str) -> bool {
