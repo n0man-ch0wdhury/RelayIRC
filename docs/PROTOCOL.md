@@ -60,14 +60,19 @@ of `[]\~`.
 | `TOPIC <#channel> [text]` | Empty text clears the topic |
 | `KICK <#channel> <nick[,nick]> [reason]` | Operators |
 | `INVITE <nick> <#channel>` | Members; operators if `+i` |
-| `MODE <#channel> [modes] [params]` | Operators, except to view |
-| `MODE <nick> [modes]` | Only for oneself; `i` hides from `WHO` |
+| `MODE <#channel> [modes] [params]` | Operators, except to view; some modes only for the owner |
+| `MODE <nick> [modes]` | Only for oneself; `i` hides from `WHO`, `-o` gives up server operator status |
 | `PRIVMSG <target[,target]> <text>` | |
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `TAGMSG <target>` | |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
 | `WHO [#channel or mask]`, `WHOIS <nick>`, `USERHOST <nick>...` | |
 | `MOTD` | |
+| `OPER` | Answers `381` to an operator, else `491`: the status comes with the account |
+| `KILL <nick> [reason]` | Server operators |
+| `KLINE [time] <nick, address or range> [reason]` | Server operators. The time is in minutes, or has a unit: `m`, `h` or `d` |
+| `UNKLINE <address or range>` | Server operators |
+| `STATS k` | Server operators. Lists bans as `216 <nick> K <range> :<details>` |
 
 ## Accounts
 
@@ -119,6 +124,17 @@ connection ends before that, they are sent again with the same `msgid`, so clien
 
 There is no command to request older messages.
 
+## Server operators
+
+Accounts named when the server is started. They receive `MODE <nick> +o` and `381` after the welcome, or
+on logging in later. Each may act in any channel as if an operator of it, without being a member, and may
+join despite `+i` and `+b`. `WHO` and `USERHOST` mark them with `*`, and `WHOIS` with `313`.
+
+`KLINE` with a nickname bans the user's address, or the /64 network for IPv6. Ranges must be /8 or smaller
+for IPv4, and /16 for IPv6. `KLINE` and `UNKLINE` are answered with a `NOTICE`. A banned client receives
+`465` and `ERROR :Banned: <reason>` on connecting, before any other reply. On TLS ports, this follows the
+handshake.
+
 ## Channel modes
 
 New channels start as `+nt`, with `+H` and `+D` as configured on the server.
@@ -132,10 +148,12 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 | `+m` | Only operators and voiced members may speak |
 | `+n` | Only members may speak |
 | `+t` | Only operators may change the topic |
+| `+r` | Registered to the account of the operator who set it. `-r`: the owner |
+| `+a <account>` | Permanent operator. Only the owner can change it. Without an account, lists them |
 | `+H <time>` | Keep messages for `1m` to `7d`, at most 500. `-H` keeps none |
 | `+D` | Delete kept messages once every account they are kept for has received them |
 
-`H` and `D` exist only on a server with history, and apply to messages sent after the change.
+`r` and `a` exist only on a server with a database. `H` and `D` exist only on a server with history, and apply to messages sent after the change.
 
 Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
 `bob!*@*`.
@@ -143,6 +161,10 @@ Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expan
 A channel ceases to exist when its last member leaves, and its modes with it, except `H` and
 `D`, which are remembered for 30 days. Kept messages remain.
 Operator status is not passed on.
+
+A registered channel keeps its name, modes, topic and bans. Its owner and permanent operators become
+operators on joining, and may join despite `+i` and `+b`; nobody else becomes one by being first. An
+account can own 20 channels, with 20 permanent operators each. A channel unused for 90 days is released.
 
 ## Numeric replies
 
@@ -164,7 +186,9 @@ Operator status is not passed on.
 | 321-323 | `RPL_LISTSTART`, `RPL_LIST`, `RPL_LISTEND` | | 671 | `RPL_WHOISSECURE` |
 | 324 | `RPL_CHANNELMODEIS` | | 900 | `RPL_LOGGEDIN` |
 | 330 | `RPL_WHOISACCOUNT` | | 903 | `RPL_SASLSUCCESS` |
-| | | | 908 | `RPL_SASLMECHS` |
+| 216, 219 | `RPL_STATSKLINE`, `RPL_ENDOFSTATS` | | 908 | `RPL_SASLMECHS` |
+| 313 | `RPL_WHOISOPERATOR` | | 910, 911 | `RPL_AUTOOPLIST`, `RPL_ENDOFAUTOOPLIST` |
+| 381 | `RPL_YOUREOPER` | | | |
 
 ## Errors
 
@@ -187,10 +211,13 @@ Operator status is not passed on.
 | 461 | `ERR_NEEDMOREPARAMS` | |
 | 462 | `ERR_ALREADYREGISTERED` | `USER` or `PASS` after registration |
 | 464 | `ERR_PASSWDMISMATCH` | Also disconnects |
+| 465 | `ERR_YOUREBANNEDCREEP` | Banned from the server; also disconnects |
 | 472 | `ERR_UNKNOWNMODE` | |
 | 473, 474 | `ERR_INVITEONLYCHAN`, `ERR_BANNEDFROMCHAN` | |
 | 478 | `ERR_BANLISTFULL` | |
-| 482 | `ERR_CHANOPRIVSNEEDED` | |
+| 481 | `ERR_NOPRIVILEGES` | For server operators only |
+| 482 | `ERR_CHANOPRIVSNEEDED` | Not an operator, or not the owner |
+| 491 | `ERR_NOOPERHOST` | `OPER`, without an operator's account |
 | 904 | `ERR_SASLFAIL` | Login refused or not available |
 | 905, 906, 907 | `ERR_SASLTOOLONG`, `ERR_SASLABORTED`, `ERR_SASLALREADY` | |
 | 696 | `ERR_INVALIDMODEPARAM` | Invalid time for `+H` |
@@ -200,4 +227,4 @@ Operator status is not passed on.
 
 The server's last line is `ERROR :<reason>`: `Quit: ...`, `Ping timeout`, `Max SendQ exceeded`,
 `Registration timeout`, `Bad password`, `Too many failed logins`, `Replaced by the account owner`,
-`Password changed`, `Line too long`, `Server full` or `Server shutting down`.
+`Password changed`, `Killed by <nick>: ...`, `Banned: ...`, `Line too long`, `Server full` or `Server shutting down`.

@@ -35,7 +35,8 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
-| `--db` | none | SQLite file for accounts and history; without it, both are off |
+| `--db` | none | SQLite file for accounts, history, bans and registered channels; without it, these are off |
+| `--operator` | none | Account that is a server operator; may be repeated |
 | `--history` | `24h` | How long to keep messages: `1m` to `7d`, or `off` |
 | `--history-key` | the `--db` file plus `.key` | Key that encrypts kept messages; created if missing |
 | `--history-until-seen` | off | Delete kept messages once every member has them |
@@ -81,7 +82,8 @@ Channel operators can choose for their own channel. This applies to new messages
 | `/mode +D`, `/mode -D` | Delete messages once seen, or not |
 
 These settings are remembered when the channel empties or the server restarts, until it has been unused for
-30 days. Whoever joins an empty channel becomes its operator, though, and can change them.
+30 days. Whoever joins an empty channel becomes its operator, though, and can change them, unless the
+channel is [registered](#registered-channels).
 
 Messages are kept for accounts that joined the channel and did not leave it with `/part`. Guests get no
 history, and "everyone" does not include them. At most 500 messages per channel are kept. Private messages
@@ -93,6 +95,47 @@ Stored messages are encrypted: sender and text, but not channel names and times.
 elsewhere. Whoever has both files can read the messages, and so can the running server. Without the key,
 the server refuses to start; restore it, or start once with `--history off`, which deletes all stored
 messages.
+
+### Registered channels
+
+Normally a channel belongs to whoever joins it first, and is forgotten when it empties. To keep one, log
+in, join it, and as its operator use `/mode +r`:
+
+| | |
+|---|---|
+| `/mode +r`, `/mode -r` | Register the channel to your account; release it |
+| `/mode +a bob`, `/mode -a bob` | Make the account `bob` a permanent operator, or not |
+| `/mode +a` | List the owner and the permanent operators |
+
+The owner and permanent operators get operator status whenever they join, even if the channel is
+invite-only or they are banned. Nobody else gets it for being first. The topic, modes and bans are kept
+while the channel is empty and across restarts. An account can own 20 channels. A channel that nobody has
+used for 90 days is released.
+
+### Server operators
+
+Server operators look after the whole server. Register an account first, then restart with its name:
+
+```sh
+./target/release/relayirc-server --db irc.db --operator alice
+```
+
+Logging in to that account is enough to become an operator, so give it a good password.
+
+| | |
+|---|---|
+| `/kill <nick> [reason]` | Disconnect someone |
+| `/kline [time] <nick or address> [reason]` | Ban an address, or a range such as `192.0.2.0/24`, and disconnect everyone there. The time is like `30m`, `12h` or `7d`; without one, the ban is permanent |
+| `/kline` | List bans |
+| `/unkline <address>` | Lift a ban |
+
+They can also join any channel and use `/kick`, `/mode`, `/topic` and `/invite` in channels they are not
+in, for example `/mode #lobby -r` to release a channel. All of this is written to the server's log. Other
+members see it too, and `/whois` shows who is a server operator. `/mode <your nick> -o` gives the status up
+until the next login.
+
+Bans go by address, so people who share one are banned together, and a banned person can return from
+another address. A ban that would include a connected server operator is refused.
 
 ### TLS with a self-signed certificate
 
@@ -118,6 +161,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/topic [#channel] [text]` | Show or change the topic |
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
+| `/kill`, `/kline`, `/unkline` | For [server operators](#server-operators) |
 | `/list`, `/names [#channel]` | List channels; refresh members |
 | `/register <password>`, `/passwd <new password>` | Create an account for your nickname; change its password |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
@@ -128,7 +172,7 @@ Where the channel is optional, it defaults to the one on screen. `//text` sends 
 If the connection drops, the client reconnects by itself, waiting from 2 seconds up to 2 minutes between
 attempts. It returns to your channels and takes your nickname back when the server releases it. If you
 are logged in, you also get the channel messages you missed. It stops trying if the server rejects the server
-password, or if you log in to the same account elsewhere.
+password, if you log in to the same account elsewhere, or if a server operator disconnects you.
 
 | Key | |
 |---|---|
@@ -199,7 +243,7 @@ is forbidden.
 
 ## Not included
 
-History for private messages, server-to-server links, and server operators.
+History for private messages, and server-to-server links.
 
 ## License
 
