@@ -59,6 +59,7 @@ of `[]\~`.
 | `labeled-response` | Answers a command with a `label` tag in one message or batch with the same label, or `ACK`. Requires `batch` |
 | `draft/message-redaction` | The server accepts `REDACT`, and sends it when a message is [deleted](#editing-and-deleting) |
 | `relayirc/edit` | None on live messages: tells that the server checks [`+draft/edit`](#editing-and-deleting). Stored changes are included in history. Requires `message-tags` |
+| `soju.im/search` | The server accepts [`SEARCH`](#searching). Requires history |
 | `standard-replies` | None: the server uses `FAIL` and `NOTE` only for commands that define them |
 | `cap-notify` | None, as capabilities never change. On after `CAP LS 302` |
 | `sts` | Not to be requested. Shown after `CAP LS 302` if the server runs with `--sts` |
@@ -91,6 +92,7 @@ of `[]\~`.
 | `PRIVMSG <target[,target]> <text>` | |
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
+| `SEARCH <attributes>` | [Finds messages](#searching) in the history |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
 | `SETNAME <realname>` | Up to 100 bytes |
@@ -225,6 +227,29 @@ Only members who are logged in can request messages of a channel, and only those
 channel. Everyone else gets `FAIL CHATHISTORY INVALID_TARGET`. Missed messages that are not requested still
 count as missed, so they are not deleted under `+D`, and are sent to the account's next client without the
 capability.
+
+### Searching
+
+```text
+C: SEARCH in=#lobby;from=bob;text=late\slunch;limit=20
+S: :irc.relayirc.local BATCH +search1767268860000000 soju.im/search
+S: @batch=search1767268860000000;msgid=1767268800000000;time=2026-01-01T12:00:00.000Z :bob!~bob@127.0.0.1 PRIVMSG #lobby :A late lunch?
+S: :irc.relayirc.local BATCH -search1767268860000000
+```
+
+This follows the [extension](https://codeberg.org/emersion/soju/src/branch/master/doc/ext/search.md) of the soju
+bouncer. The attributes are written and escaped like message tags, and all must fit:
+
+- `in`: a channel that the user is in, or a person. Without it, all of the account's channels and conversations.
+- `from`: a nickname at the time of the message, the present nickname of its author, or an account.
+- `text`: words that each occur in the message, in any order and case, also within other words.
+- `after`, `before`: times as in the `time` tag, inclusive. With `after`, the oldest messages are found first
+  if there are too many, otherwise the latest.
+- `limit`: up to 100, by default 50.
+
+Only messages are found that `CHATHISTORY` would show. The order is from old to new. Problems are reported with
+`FAIL SEARCH` and `INVALID_PARAMS`, `NOT_LOGGED_IN` or `INTERNAL_ERROR`. The last one includes a second search
+within a second, counted per user.
 
 ### Replies, reactions and typing
 

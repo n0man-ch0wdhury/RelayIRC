@@ -191,6 +191,17 @@ do not know about editing show the new text as another message.
 You can change a message for a day, or for as long as the server stores it if you are logged in. Without
 stored messages, a restart of the server ends that.
 
+### Searching
+
+`/search <words>` finds messages in the conversation you are looking at that contain all of the words, also as
+parts of longer ones. Add `from:nick` for those of one person. In the server's own window, or with "Everywhere"
+on the web page, it looks in all conversations. The web page also has a button for it, and takes you to a
+message when you choose it.
+
+It looks at what your client has loaded and, if you are logged in, at what the server keeps for you: nothing
+from before you joined a channel, and nothing older than the [history](#message-history). Without an account,
+only the first.
+
 ### Registered channels
 
 Normally a channel belongs to whoever joins it first, and is forgotten when it empties. To keep one, log
