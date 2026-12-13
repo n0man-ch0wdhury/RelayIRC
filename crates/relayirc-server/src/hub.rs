@@ -34,6 +34,7 @@ use crate::channel::Channel;
 use crate::config::Config;
 use crate::history::{History, MessageId};
 use crate::session::{Close, Peer};
+use history::RECEIPT_INTERVAL;
 
 pub type ClientId = u64;
 
@@ -149,11 +150,13 @@ struct Client {
     channels: HashSet<String>,
     /// Keys of channels holding an unused invitation for this client.
     invites: HashSet<String>,
-    /// The newest message this client has certainly received, judging by what
-    /// it has sent since.
+    /// The client has certainly received all messages up to this ID.
     confirmed: MessageId,
-    /// Keys of channels whose missed messages were sent but not yet confirmed.
-    replayed: HashSet<String>,
+    /// The ID in the last `PING` that asked for confirmation.
+    asked: MessageId,
+    /// When missed messages were sent to each channel, as an ID. Until that is
+    /// confirmed, `confirmed` says nothing about those older messages.
+    replayed: HashMap<String, MessageId>,
     connected: Instant,
     signed_on: i64,
     last_spoke: Instant,
@@ -184,7 +187,8 @@ impl Client {
             channels: HashSet::new(),
             invites: HashSet::new(),
             confirmed: 0,
-            replayed: HashSet::new(),
+            asked: 0,
+            replayed: HashMap::new(),
             connected: now,
             signed_on: 0,
             last_spoke: now,
@@ -351,6 +355,8 @@ impl Hub {
             .clamp(Duration::from_millis(50), Duration::from_secs(5));
         let mut sweep = tokio::time::interval(period);
         sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut receipts = tokio::time::interval(period.min(RECEIPT_INTERVAL));
+        receipts.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -360,6 +366,7 @@ impl Hub {
                     self.forget_attempts();
                     self.sweep_history();
                 }
+                _ = receipts.tick() => self.request_receipts(),
                 event = events.recv() => match event {
                     Some(event) => self.handle(event),
                     None => return,
@@ -394,7 +401,6 @@ impl Hub {
             return;
         };
         let registered = client.registered;
-        self.confirm_received(id);
         let command = message.command.to_ascii_uppercase();
         let args = &message.params;
         match command.as_str() {
@@ -406,7 +412,7 @@ impl Hub {
             "REGISTER" => self.register(id, args),
             "PASSWD" => self.change_password(id, args),
             "PING" => self.ping(id, args),
-            "PONG" => {}
+            "PONG" => self.receipt(id, args),
             "QUIT" => {
                 let reason = args.first().map_or("", String::as_str);
                 self.remove(id, format!("Quit: {reason}").trim_end(), true);
@@ -672,10 +678,6 @@ impl Hub {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
             self.server_notice(id, "Server shutting down");
-            // What is queued will still be delivered.
-            if self.clients.get(&id).is_some_and(|c| !c.overflowed) {
-                self.confirm_received(id);
-            }
             self.save_position(id);
         }
         for client in self.clients.into_values() {

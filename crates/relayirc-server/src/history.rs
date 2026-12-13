@@ -10,11 +10,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
+
+use crate::vault::Vault;
 
 pub const MIN_RETENTION: Duration = Duration::from_secs(60);
 pub const MAX_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -22,8 +24,12 @@ pub const MAX_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_ENTRIES: usize = 500;
 /// Channels remembered per account.
 const MAX_CHANNELS_PER_READER: usize = 100;
-/// Accounts not seen in a channel for this long are no longer its readers.
-const READER_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Channels whose settings are remembered.
+const MAX_SETTINGS: usize = 10_000;
+/// Accounts not seen in a channel for this long are no longer its readers, and
+/// the settings of a channel unused for this long are forgotten.
+const LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
 /// Changes written in one transaction.
@@ -88,8 +94,21 @@ struct Room {
     readers: HashMap<String, MessageId>,
 }
 
+/// What channel operators have chosen with `+H` and `+D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub retention: Option<Duration>,
+    pub until_seen: bool,
+}
+
 #[derive(Debug)]
 enum Save {
+    Settings {
+        channel: String,
+        settings: Settings,
+        used: i64,
+    },
+    ForgetSettings(String),
     Message {
         channel: String,
         entry: Entry,
@@ -109,6 +128,8 @@ enum Save {
 pub struct History {
     /// By case-folded channel name.
     rooms: HashMap<String, Room>,
+    /// Settings and when they were last in use, also by channel.
+    settings: HashMap<String, (Settings, i64)>,
     saves: mpsc::Sender<Save>,
 }
 
@@ -116,12 +137,17 @@ impl History {
     /// Loads what is still current and starts the writer, which ends once the
     /// history is dropped and everything is written. Also returns the highest
     /// ID in use.
-    pub fn start(db: Connection, now: i64) -> Result<(Self, JoinHandle<()>, MessageId)> {
+    pub fn start(
+        mut db: Connection,
+        vault: Vault,
+        now: i64,
+    ) -> Result<(Self, JoinHandle<()>, MessageId)> {
         // A crash may lose the last moments, which is fine for chat and saves
         // waiting for the disk on every message.
         db.pragma_update(None, "synchronous", "NORMAL")?;
         // Overwrite deleted messages rather than leave them in the file.
         db.pragma_update(None, "secure_delete", true)?;
+        encrypt_old(&mut db, &vault)?;
         db.execute("DELETE FROM messages WHERE expires <= ?1", [now])?;
 
         let mut rooms: HashMap<String, Room> = HashMap::new();
@@ -137,35 +163,106 @@ impl History {
         drop(rows);
         drop(query);
         let mut query = db.prepare(
-            "SELECT channel, id, source, command, text, expires, until_seen
-             FROM messages ORDER BY id",
+            "SELECT channel, id, expires, until_seen, content FROM messages ORDER BY id",
         )?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            let entry = Entry {
-                id: row.get(1)?,
-                source: row.get(2)?,
-                command: row.get(3)?,
-                text: row.get(4)?,
-                expires: row.get(5)?,
-                until_seen: row.get(6)?,
-            };
-            newest = newest.max(entry.id);
-            let room = rooms.entry(row.get(0)?).or_default();
+            let channel: String = row.get(0)?;
+            let id = row.get(1)?;
+            let entry = unseal(&vault, &channel, id, row.get(4)?)
+                .map(|(source, command, text)| {
+                    Ok::<_, rusqlite::Error>(Entry {
+                        id,
+                        source,
+                        command,
+                        text,
+                        expires: row.get(2)?,
+                        until_seen: row.get(3)?,
+                    })
+                })
+                .context("cannot decrypt stored messages")??;
+            newest = newest.max(id);
+            let room = rooms.entry(channel).or_default();
             room.entries.push_back(entry);
         }
         drop(rows);
         drop(query);
 
+        let mut settings = HashMap::new();
+        let mut query =
+            db.prepare("SELECT channel, retention, until_seen, used FROM channel_settings")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let seconds: Option<u32> = row.get(1)?;
+            let chosen = Settings {
+                retention: seconds.map(|s| Duration::from_secs(s.into())),
+                until_seen: row.get(2)?,
+            };
+            settings.insert(row.get(0)?, (chosen, row.get(3)?));
+        }
+        drop(rows);
+        drop(query);
+
         let (saves, queue) = mpsc::channel(SAVE_QUEUE);
-        let writer = tokio::task::spawn_blocking(move || write_saves(db, queue));
-        Ok((Self { rooms, saves }, writer, newest))
+        let writer = tokio::task::spawn_blocking(move || write_saves(db, &vault, queue));
+        let history = Self {
+            rooms,
+            settings,
+            saves,
+        };
+        Ok((history, writer, newest))
     }
 
     fn save(&self, save: Save) {
         // Memory stays right either way; only a restart would notice.
         if self.saves.try_send(save).is_err() {
             warn!("the disk is too slow; some history will not survive a restart");
+        }
+    }
+
+    /// What was chosen for a channel, if anything was.
+    pub fn settings(&self, channel: &str) -> Option<Settings> {
+        self.settings.get(channel).map(|(settings, _)| *settings)
+    }
+
+    /// Remembers what was chosen for a channel. False if there is no room,
+    /// since dropping another channel's choice could undo its `-H`.
+    pub fn set_settings(&mut self, channel: &str, settings: Settings, now: i64) -> bool {
+        if self.settings.len() >= MAX_SETTINGS && !self.settings.contains_key(channel) {
+            return false;
+        }
+        self.settings.insert(channel.into(), (settings, now));
+        self.save(Save::Settings {
+            channel: channel.into(),
+            settings,
+            used: now,
+        });
+        true
+    }
+
+    /// Keeps the settings of channels in use, and forgets those long unused.
+    fn sweep_settings(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
+        let mut saves = Vec::new();
+        self.settings.retain(|channel, (settings, used)| {
+            if in_use(channel) {
+                if *used / MICROS_PER_DAY != now / MICROS_PER_DAY {
+                    *used = now;
+                    saves.push(Save::Settings {
+                        channel: channel.clone(),
+                        settings: *settings,
+                        used: now,
+                    });
+                }
+                return true;
+            }
+            let keep = *used > now.saturating_sub(micros(LIFETIME));
+            if !keep {
+                saves.push(Save::ForgetSettings(channel.clone()));
+            }
+            keep
+        });
+        for save in saves {
+            self.save(save);
         }
     }
 
@@ -248,15 +345,23 @@ impl History {
             return;
         }
         *seen = id;
-        // Without a message in between, the old position on disk is as good.
+        // Without a message in between, the old position on disk is as good,
+        // except that it must not grow so old that the reader is forgotten.
         let newest = room.entries.partition_point(|entry| entry.id <= id);
-        if newest > 0 && room.entries[newest - 1].id > before {
+        let new_day = id / MICROS_PER_DAY != before / MICROS_PER_DAY;
+        if new_day || newest > 0 && room.entries[newest - 1].id > before {
             self.save(Save::Reader {
                 channel: channel.into(),
                 account: account.into(),
                 seen: id,
             });
         }
+    }
+
+    /// The ID of the newest message kept for a channel, or 0.
+    pub fn newest(&self, channel: &str) -> MessageId {
+        let newest = self.rooms.get(channel).and_then(|r| r.entries.back());
+        newest.map_or(0, |entry| entry.id)
     }
 
     /// What an account has not received yet, oldest first.
@@ -273,13 +378,15 @@ impl History {
             .collect()
     }
 
-    /// Deletes messages that have expired or have been seen by everyone.
-    pub fn sweep(&mut self, now: i64) {
+    /// Deletes messages that have expired or have been seen by everyone, and
+    /// whatever else is out of date. `in_use` tells which channels exist.
+    pub fn sweep(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
+        self.sweep_settings(now, in_use);
         let mut deleted = Vec::new();
         let mut gone = Vec::new();
         let mut emptied = Vec::new();
         for (channel, room) in &mut self.rooms {
-            let forgotten = now.saturating_sub(micros(READER_LIFETIME));
+            let forgotten = now.saturating_sub(micros(LIFETIME));
             room.readers.retain(|account, seen| {
                 let keep = *seen > forgotten;
                 if !keep {
@@ -311,7 +418,93 @@ impl History {
     }
 }
 
-fn write_saves(mut db: Connection, mut queue: mpsc::Receiver<Save>) {
+/// Deletes all messages, for a server that is told to keep none.
+pub fn erase(db: &Connection) -> Result<()> {
+    db.pragma_update(None, "secure_delete", true)?;
+    db.execute_batch("DELETE FROM messages; DELETE FROM plain_messages;")?;
+    Ok(())
+}
+
+/// Whether there are messages that only an existing key can open.
+pub fn has_encrypted(db: &Connection) -> Result<bool> {
+    Ok(
+        db.query_row("SELECT EXISTS (SELECT * FROM messages)", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// Takes over messages from before they were encrypted.
+fn encrypt_old(db: &mut Connection, vault: &Vault) -> Result<()> {
+    let tx = db.transaction()?;
+    let mut query = tx.prepare(
+        "SELECT channel, id, source, command, text, expires, until_seen FROM plain_messages",
+    )?;
+    let mut rows = query.query([])?;
+    let mut moved = false;
+    while let Some(row) = rows.next()? {
+        let channel: String = row.get(0)?;
+        let entry = Entry {
+            id: row.get(1)?,
+            source: row.get(2)?,
+            command: row.get(3)?,
+            text: row.get(4)?,
+            expires: row.get(5)?,
+            until_seen: row.get(6)?,
+        };
+        write_message(&tx, vault, &channel, &entry)?;
+        moved = true;
+    }
+    drop(rows);
+    drop(query);
+    if moved {
+        tx.execute("DELETE FROM plain_messages", [])?;
+    }
+    tx.commit()?;
+    if moved {
+        // The write-ahead log may still hold them as well.
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+/// Ties an encrypted message to its place in the database.
+fn seal_context(channel: &str, id: MessageId) -> String {
+    format!("{id} {channel}")
+}
+
+fn unseal(
+    vault: &Vault,
+    channel: &str,
+    id: MessageId,
+    content: Vec<u8>,
+) -> Result<(String, String, String)> {
+    let content = vault.unseal(&seal_context(channel, id), content)?;
+    let mut parts = content.splitn(3, '\0').map(str::to_owned);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(source), Some(command), Some(text)) => Ok((source, command, text)),
+        _ => Err(anyhow!("incomplete message")),
+    }
+}
+
+fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) -> Result<()> {
+    let content = [&*entry.source, &*entry.command, &*entry.text].join("\0");
+    let content = vault.seal(&seal_context(channel, entry.id), &content)?;
+    tx.prepare_cached(
+        "INSERT INTO messages (id, channel, expires, until_seen, content)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        entry.id,
+        channel,
+        entry.expires,
+        entry.until_seen,
+        content
+    ])?;
+    Ok(())
+}
+
+fn write_saves(mut db: Connection, vault: &Vault, mut queue: mpsc::Receiver<Save>) {
     while let Some(first) = queue.blocking_recv() {
         let mut batch = vec![first];
         while batch.len() < SAVE_BATCH
@@ -319,35 +512,39 @@ fn write_saves(mut db: Connection, mut queue: mpsc::Receiver<Save>) {
         {
             batch.push(save);
         }
-        let written = db.transaction().and_then(|tx| {
-            for save in &batch {
-                write(&tx, save)?;
-            }
-            tx.commit()
-        });
-        if let Err(error) = written {
+        if let Err(error) = write_batch(&mut db, vault, &batch) {
             error!(%error, "cannot save history");
         }
     }
 }
 
-fn write(tx: &Transaction, save: &Save) -> rusqlite::Result<()> {
+fn write_batch(db: &mut Connection, vault: &Vault, batch: &[Save]) -> Result<()> {
+    let tx = db.transaction()?;
+    for save in batch {
+        write(&tx, vault, save)?;
+    }
+    Ok(tx.commit()?)
+}
+
+fn write(tx: &Transaction, vault: &Vault, save: &Save) -> Result<()> {
     match save {
-        Save::Message { channel, entry } => {
+        Save::Settings {
+            channel,
+            settings,
+            used,
+        } => {
+            let seconds = settings.retention.map(|time| time.as_secs() as i64);
             tx.prepare_cached(
-                "INSERT INTO messages (id, channel, source, command, text, expires, until_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "REPLACE INTO channel_settings (channel, retention, until_seen, used)
+                 VALUES (?1, ?2, ?3, ?4)",
             )?
-            .execute(params![
-                entry.id,
-                channel,
-                entry.source,
-                entry.command,
-                entry.text,
-                entry.expires,
-                entry.until_seen
-            ])?;
+            .execute(params![channel, seconds, settings.until_seen, used])?;
         }
+        Save::ForgetSettings(channel) => {
+            tx.prepare_cached("DELETE FROM channel_settings WHERE channel = ?1")?
+                .execute([channel])?;
+        }
+        Save::Message { channel, entry } => write_message(tx, vault, channel, entry)?,
         Save::Delete(ids) => {
             let mut delete = tx.prepare_cached("DELETE FROM messages WHERE id = ?1")?;
             for id in ids {
@@ -374,6 +571,7 @@ fn write(tx: &Transaction, save: &Save) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
     use crate::database;
+    use crate::vault::test_vault;
 
     fn entry(id: MessageId, expires: i64, until_seen: bool) -> Entry {
         Entry {
@@ -418,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn readers_get_what_they_missed() {
-        let (mut history, _, _) = History::start(database::in_memory(), 0).unwrap();
+        let (mut history, _, _) = History::start(database::in_memory(), test_vault(), 0).unwrap();
         history.record("#c", entry(1, 100, false));
         history.add_reader("#c", "alice", 1);
         assert!(
@@ -439,24 +637,24 @@ mod tests {
 
     #[tokio::test]
     async fn disappearing_messages_wait_for_every_reader() {
-        let (mut history, _, _) = History::start(database::in_memory(), 0).unwrap();
+        let (mut history, _, _) = History::start(database::in_memory(), test_vault(), 0).unwrap();
         history.add_reader("#c", "alice", 0);
         history.add_reader("#c", "bob", 0);
         history.record("#c", entry(1, 100, true));
         history.record("#c", entry(2, 100, false));
         history.mark_seen("#c", "alice", 2);
-        history.sweep(10);
+        history.sweep(10, |_| true);
         assert_eq!(missed(&history, "bob", 10), [1, 2]);
         history.mark_seen("#c", "bob", 1);
-        history.sweep(10);
+        history.sweep(10, |_| true);
         assert_eq!(history.rooms["#c"].entries.len(), 1);
-        history.sweep(100);
+        history.sweep(100, |_| true);
         assert!(history.rooms["#c"].entries.is_empty());
     }
 
     #[tokio::test]
     async fn the_number_of_messages_is_limited() {
-        let (mut history, _, _) = History::start(database::in_memory(), 0).unwrap();
+        let (mut history, _, _) = History::start(database::in_memory(), test_vault(), 0).unwrap();
         history.add_reader("#c", "alice", 0);
         for id in 1..=MAX_ENTRIES as i64 + 5 {
             history.record("#c", entry(id, i64::MAX, false));
@@ -466,10 +664,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_last_while_the_channel_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || database::open(&dir.path().join("irc.db")).unwrap();
+        let (mut history, writer, _) = History::start(open(), test_vault(), 0).unwrap();
+        let nothing = Settings {
+            retention: None,
+            until_seen: true,
+        };
+        let hour = Settings {
+            retention: Some(Duration::from_secs(3600)),
+            until_seen: false,
+        };
+        assert!(history.set_settings("#used", nothing, 0));
+        assert!(history.set_settings("#unused", hour, 0));
+        history.sweep(micros(LIFETIME) - 1, |channel| channel == "#used");
+        assert_eq!(history.settings("#unused"), Some(hour));
+        drop(history);
+        writer.await.unwrap();
+
+        let (mut history, _, _) = History::start(open(), test_vault(), 0).unwrap();
+        assert_eq!(history.settings("#unused"), Some(hour));
+        history.sweep(micros(LIFETIME), |_| false);
+        assert_eq!(history.settings("#used"), Some(nothing));
+        assert_eq!(history.settings("#unused"), None);
+
+        while history.settings.len() < MAX_SETTINGS {
+            let name = format!("#{}", history.settings.len());
+            history.settings.insert(name, (hour, 0));
+        }
+        assert!(!history.set_settings("#new", hour, 0));
+        assert!(history.set_settings("#used", hour, 0));
+    }
+
+    #[tokio::test]
     async fn history_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let open = || database::open(&dir.path().join("irc.db")).unwrap();
-        let (mut history, writer, newest) = History::start(open(), 0).unwrap();
+        let (mut history, writer, newest) = History::start(open(), test_vault(), 0).unwrap();
         assert_eq!(newest, 0);
         history.add_reader("#c", "alice", 0);
         history.add_reader("#c", "bob", 0);
@@ -483,7 +715,7 @@ mod tests {
         drop(history);
         writer.await.unwrap();
 
-        let (history, _, newest) = History::start(open(), 20).unwrap();
+        let (history, _, newest) = History::start(open(), test_vault(), 20).unwrap();
         assert_eq!(newest, 3);
         assert_eq!(missed(&history, "alice", 20), [3]);
         assert_eq!(missed(&history, "bob", 20), [1, 3]);
@@ -493,5 +725,40 @@ mod tests {
             .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2, "expired and unread messages are deleted on disk");
+    }
+
+    #[tokio::test]
+    async fn messages_on_disk_are_encrypted_including_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || database::open(&dir.path().join("irc.db")).unwrap();
+        open()
+            .execute_batch(
+                "INSERT INTO plain_messages VALUES
+                     (1, '#c', 'a!b@c', 'PRIVMSG', 'message 1', 100, 0);
+                 INSERT INTO readers VALUES ('#c', 'alice', 0);",
+            )
+            .unwrap();
+        for id in [2, 3] {
+            let (mut history, writer, _) = History::start(open(), test_vault(), 0).unwrap();
+            assert_eq!(history.missed("#c", "alice", 0)[0], &entry(1, 100, false));
+            history.record("#c", entry(id, 100, false));
+            drop(history);
+            writer.await.unwrap();
+        }
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let found = |text: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+            for secret in ["message 1", "message 2", "a!b@c"] {
+                assert!(!found(secret.as_bytes()), "{secret}");
+            }
+        }
+
+        let db = open();
+        assert!(has_encrypted(&db).unwrap());
+        db.execute("UPDATE messages SET content = x'00'", [])
+            .unwrap();
+        assert!(History::start(open(), test_vault(), 0).is_err());
+        erase(&db).unwrap();
+        assert!(!has_encrypted(&db).unwrap());
     }
 }

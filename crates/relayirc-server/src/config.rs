@@ -1,5 +1,6 @@
 //! Server settings, independent of how they were supplied.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -13,6 +14,9 @@ pub struct Config {
     /// How long new channels keep messages for members who are away. `None`
     /// turns history off. Needs a database.
     pub history: Option<Duration>,
+    /// The file with the key that kept messages are encrypted with, created if
+    /// missing. By default the database's name followed by `.key`.
+    pub history_key: Option<PathBuf>,
     /// Whether new channels delete messages once every member has them.
     pub history_until_seen: bool,
     /// Simultaneous connections, registered or not.
@@ -42,6 +46,7 @@ impl Default for Config {
             password: None,
             history: Some(Duration::from_secs(24 * 3600)),
             history_until_seen: false,
+            history_key: None,
             max_clients: 1024,
             sendq: 256,
             rate: 5.0,

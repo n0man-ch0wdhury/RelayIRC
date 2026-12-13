@@ -113,8 +113,9 @@ S: :irc.relayirc.local BATCH -history1
 Each tag requires its capability. Without `server-time`, the text starts with the time instead, as in
 `[01-01 12:00 UTC] hi alice`.
 
-Messages count as received once the client sends anything after them, such as `PONG`. If a connection
-breaks before that, they are sent again with the same `msgid`, so clients can drop duplicates.
+To find out what has arrived, the server sends logged-in clients `PING :<number>` after such messages, at
+most about once per second. Messages count as received once the client answers `PONG :<number>`. If the
+connection ends before that, they are sent again with the same `msgid`, so clients can drop duplicates.
 
 There is no command to request older messages.
 
@@ -139,7 +140,8 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
 `bob!*@*`.
 
-A channel ceases to exist when its last member leaves, and its modes with it. Kept messages remain.
+A channel ceases to exist when its last member leaves, and its modes with it, except `H` and
+`D`, which are remembered for 30 days. Kept messages remain.
 Operator status is not passed on.
 
 ## Numeric replies

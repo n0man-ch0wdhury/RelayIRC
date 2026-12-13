@@ -1,2 +1,5 @@
 /target
 *.pem
+*.db
+*.db-*
+*.db.key
