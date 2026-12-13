@@ -125,6 +125,14 @@ fn find_client(headers: &HeaderMap, peer: Client, config: &Config) -> Client {
             ..peer
         };
     }
+    if forwarded.is_empty() {
+        // Either not through the proxy, or it does not say for whom. Being
+        // local means nothing then, but encryption does.
+        return Client {
+            private: peer.secure,
+            ..peer
+        };
+    }
     // Each proxy appends the address it saw, so only the end can be trusted.
     let mut address = peer.address;
     for hop in forwarded.into_iter().rev() {
@@ -288,7 +296,13 @@ mod tests {
         assert_eq!(from("10.2.2.2", &split).0, "203.0.113.5");
         let junk = ("x-forwarded-for", "6.6.6.6, unknown");
         assert_eq!(from("127.0.0.1", &[junk]).0, "127.0.0.1");
-        // Without the header, it is the proxy's own health check, or a mistake.
+        // Without the header, all we know is our own connection.
+        let direct = Client {
+            address: IpAddr::from([127, 0, 0, 1]),
+            secure: true,
+            private: true,
+        };
+        assert_eq!(find_client(&headers(&[]), direct, &config), direct);
         assert_eq!(from("127.0.0.1", &[]), result("127.0.0.1", false, false));
 
         // Not a proxy we know.
