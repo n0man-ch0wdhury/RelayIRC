@@ -21,9 +21,10 @@ let heard = 0;
 function connect() {
   clearTimeout(retryTimer);
   retryAt = 0;
-  const url = new URL('./', location.href);
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const current = new WebSocket(url.href.split(/[?#]/)[0], ['text.ircv3.net']);
+  // Next to this file, rather than where the address bar says.
+  const url = new URL('./', import.meta.url);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const current = new WebSocket(url, ['text.ircv3.net']);
   socket = current;
   heard = Date.now();
   current.onopen = () => client.opened();
@@ -207,7 +208,8 @@ function drawBuffers() {
   }));
   $('buffers').children[position]?.firstChild.focus();
   $('elsewhere').hidden = !client.buffers.some((b) => b !== client.active && b.unread);
-  document.title = `${mentions ? `(${mentions}) ` : ''}${client.active.name} – RelayIRC`;
+  const count = mentions ? `(${mentions}) ` : '';
+  document.title = `${count}${client.active.name} – RelayIRC`;
 }
 
 let membersDrawn = '';
@@ -233,8 +235,9 @@ function drawLink() {
   $('link').hidden = client.registered;
   if (client.registered) return;
   const wait = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-  const text = client.refused ? `Disconnected: ${client.refused}.`
-    : retryAt ? `Disconnected. Trying again in ${wait} s.` : 'Connecting…';
+  let text = 'Connecting…';
+  if (client.refused) text = `Disconnected: ${client.refused}.`;
+  else if (retryAt) text = `Disconnected. Trying again in ${wait} s.`;
   if ($('link-text').textContent !== text) $('link-text').textContent = text;
   $('retry').hidden = Boolean(socket);
 }
@@ -365,6 +368,11 @@ line.addEventListener('keydown', (event) => {
     return;
   }
   completion = null;
+  if (event.key === 'PageUp' || event.key === 'PageDown') {
+    event.preventDefault();
+    log.scrollBy(0, log.clientHeight * (event.key === 'PageUp' ? -0.9 : 0.9));
+    return;
+  }
   if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
     event.preventDefault();
     const next = recalled + (event.key === 'ArrowUp' ? -1 : 1);

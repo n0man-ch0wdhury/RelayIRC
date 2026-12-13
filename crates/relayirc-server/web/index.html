@@ -43,12 +43,12 @@
     <section id="conversation">
       <header>
         <button id="show-buffers" type="button" aria-label="Conversations" aria-expanded="false">☰<span id="elsewhere" hidden></span></button>
-        <h2 id="name"></h2>
+        <h2 id="name">RelayIRC</h2>
         <p id="topic"></p>
         <button id="show-members" type="button" aria-label="Members" aria-expanded="false"><span id="count"></span></button>
       </header>
-      <p id="link" role="status" hidden><span id="link-text"></span> <button id="retry" type="button">Try now</button></p>
-      <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
+      <div id="link" hidden><output id="link-text"></output> <button id="retry" type="button">Try now</button></div>
+      <div id="log" role="log" aria-label="Messages"></div>
       <button id="newer" type="button" hidden>New messages ↓</button>
       <form id="compose">
         <input id="line" aria-label="Message" autocomplete="off" enterkeyhint="send">
