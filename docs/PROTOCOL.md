@@ -51,6 +51,15 @@ of `[]\~`.
 | `account-tag` | Adds an `account` tag to messages from users who are logged in, except replayed ones |
 | `extended-join` | `JOIN` includes the account, or `*`, and the real name |
 | `sasl` | Login with `AUTHENTICATE`; only `PLAIN`. Requires accounts |
+| `setname` | Sends `SETNAME` when someone in a shared channel, or oneself, changes their real name |
+| `invite-notify` | Sends `INVITE` when someone is invited to a channel one is in |
+| `userhost-in-names` | `NAMES` shows `nick!user@host` |
+| `no-implicit-names` | Leaves out the member list after `JOIN` |
+| `extended-monitor` | Sends `AWAY`, `ACCOUNT` and `SETNAME`, if enabled, also for those on one's `MONITOR` list |
+| `labeled-response` | Answers a command with a `label` tag in one message or batch with the same label, or `ACK`. Requires `batch` |
+| `standard-replies` | None: the server uses `FAIL` and `NOTE` only for commands that define them |
+| `cap-notify` | None, as capabilities never change. On after `CAP LS 302` |
+| `sts` | Not to be requested. Shown after `CAP LS 302` if the server runs with `--sts` |
 | `draft/account-registration` | The server accepts `REGISTER`. Requires accounts |
 | `draft/event-playback` | Stored reactions are included in history. Requires history and `message-tags` |
 | `draft/chathistory` | The server accepts `CHATHISTORY`, and does not send missed messages by itself. Requires history |
@@ -81,6 +90,8 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
+| `SETNAME <realname>` | Up to 100 bytes |
+| `MONITOR + <nick[,nick]>`, `- <nick[,nick]>`, `C`, `L`, `S` | Add, remove, clear, list, or show who is online. Up to 100 nicknames per connection |
 | `AWAY [reason]` | Without a reason, no longer away. Counts once all [devices](#several-devices) are away |
 | `WHO [#channel or mask] [%fields[,token]]` | With fields, answers `354` as in WHOX |
 | `WHOIS <nick>`, `USERHOST <nick>...` | |
@@ -214,19 +225,20 @@ capability.
 
 ### Replies, reactions and typing
 
-All client-only tags are relayed. These follow IRCv3 drafts and are used by the included clients:
+All client-only tags are relayed. `+reply` and `+typing` are IRCv3 standards and reactions a draft. They are used by the included clients:
 
 ```text
-C: @+draft/reply=1767268800000000 PRIVMSG #lobby :in ten minutes
-C: @+draft/reply=1767268800000000;+draft/react=👍 TAGMSG #lobby
-C: @+draft/reply=1767268800000000;+draft/unreact=👍 TAGMSG #lobby
+C: @+reply=1767268800000000 PRIVMSG #lobby :in ten minutes
+C: @+reply=1767268800000000;+draft/react=👍 TAGMSG #lobby
+C: @+reply=1767268800000000;+draft/unreact=👍 TAGMSG #lobby
 C: @+typing=active TAGMSG #lobby
 ```
 
-`+draft/reply`, `+draft/react` and `+draft/unreact` are stored with a message if their values have at most
-64 bytes. A `TAGMSG` is stored only if it has `+draft/reply` and one of the other two. It is replayed to
+`+reply`, `+draft/react` and `+draft/unreact` are stored with a message if their values have at most
+64 bytes. A `TAGMSG` is stored only if it has `+reply` and one of the other two. It is replayed to
 clients with `draft/event-playback`, with its `msgid`; the newest one for each person and emoji counts. The
-server does not check that the message answered exists.
+server does not check that the message answered exists. `+draft/reply`, the older name of `+reply`, is treated
+the same, and the included clients understand both.
 
 ## Server operators
 
@@ -300,7 +312,8 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 330 | `RPL_WHOISACCOUNT` | | 903 | `RPL_SASLSUCCESS` |
 | 216, 219 | `RPL_STATSKLINE`, `RPL_ENDOFSTATS` | | 908 | `RPL_SASLMECHS` |
 | 313 | `RPL_WHOISOPERATOR` | | 910, 911 | `RPL_AUTOOPLIST`, `RPL_ENDOFAUTOOPLIST` |
-| 381 | `RPL_YOUREOPER` | | | |
+| 381 | `RPL_YOUREOPER` | | 730, 731 | `RPL_MONONLINE`, `RPL_MONOFFLINE` |
+| | | | 732, 733 | `RPL_MONLIST`, `RPL_ENDOFMONLIST` |
 
 ## Errors
 
@@ -335,6 +348,7 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 904 | `ERR_SASLFAIL` | Login refused or not available |
 | 905, 906, 907 | `ERR_SASLTOOLONG`, `ERR_SASLABORTED`, `ERR_SASLALREADY` | |
 | 696 | `ERR_INVALIDMODEPARAM` | Invalid parameter for `+H`, `+k` or `+l` |
+| 734 | `ERR_MONLISTFULL` | |
 | 501, 502 | `ERR_UMODEUNKNOWNFLAG`, `ERR_USERSDONTMATCH` | |
 
 ## Disconnection

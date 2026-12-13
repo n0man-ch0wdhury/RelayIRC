@@ -34,6 +34,17 @@ Run administrative commands as the same user, so that the database stays accessi
 sudo -u relayirc relayirc-server --db /var/lib/relayirc/irc.db set-password alice
 ```
 
+### Insisting on TLS
+
+With `--sts 30`, the server tells clients that support it (IRCv3 strict transport security) to switch to TLS,
+and to accept nothing else for 30 days, counted from their last visit. Use it only if
+
+- the certificate is from an authority that clients trust, for the name they connect to, and will be renewed
+  in time: otherwise they **cannot connect at all** until the time is over,
+- the TLS port is open. If clients see another one than in `--tls-bind`, as behind Docker, add `--sts-port`.
+
+Start with `--sts 1`. To go back, run with `--sts 0` for as long as you had announced, still with TLS.
+
 ## Docker
 
 `deploy/compose.yaml` runs the published image, or one built from this repository. Put `cert.pem` and

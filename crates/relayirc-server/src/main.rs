@@ -53,6 +53,22 @@ struct Args {
     #[arg(long, requires = "tls_cert", env = "RELAYIRC_TLS_ONLY")]
     tls_only: bool,
 
+    /// Tell clients to connect only with TLS for this many days. They will
+    /// refuse anything else, so the certificate must be, and stay, one that they
+    /// trust. 0 takes it back
+    #[arg(
+        long,
+        value_name = "DAYS",
+        requires = "tls_cert",
+        value_parser = clap::value_parser!(u32).range(..=3650),
+        env = "RELAYIRC_STS"
+    )]
+    sts: Option<u32>,
+
+    /// The TLS port as clients see it, for --sts [default: that of --tls-bind]
+    #[arg(long, value_name = "PORT", requires = "sts", env = "RELAYIRC_STS_PORT")]
+    sts_port: Option<u16>,
+
     /// WebSocket listen address without TLS, for use behind a proxy
     #[arg(long, value_name = "ADDRESS", env = "RELAYIRC_WS_BIND")]
     ws_bind: Option<SocketAddr>,
@@ -242,6 +258,10 @@ impl Args {
             ws_origins: self.ws_origin.clone(),
             web_client: self.web_client,
             ws_proxies: self.ws_proxy.clone(),
+            sts: self.sts.map(|days| {
+                let port = self.sts_port.unwrap_or(self.tls_bind.port());
+                (port, Duration::from_secs(u64::from(days) * 24 * 3600))
+            }),
             max_clients: self.max_clients as usize,
             rate: self.rate.into(),
             burst: self.burst.into(),

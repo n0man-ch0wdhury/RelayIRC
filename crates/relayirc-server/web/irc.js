@@ -5,6 +5,7 @@
 const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
+  'invite-notify', 'setname',
 ];
 const MAX_LINES = 2000;
 /** While typing, others are told this often, and believe it for twice as long. */
@@ -31,6 +32,7 @@ export const COMMANDS = {
   list: ['', 'list channels'],
   me: ['<action>', 'describe an action'],
   mode: ['[target] [modes] [params]', 'show or change modes'],
+  monitor: ['[nick]', 'be told when someone comes and goes, or list them'],
   msg: ['<target> [text]', 'send or open a private message'],
   nick: ['<nick>', 'change your nickname'],
   part: ['[#channel] [reason]', 'leave a channel or close a conversation'],
@@ -39,10 +41,12 @@ export const COMMANDS = {
   react: ['<emoji> [nick]', 'react to the latest message, or take it back'],
   register: ['<password>', 'create an account for your nickname'],
   reply: ['<nick> <text>', 'answer the latest message of someone'],
+  setname: ['<name>', 'change your real name'],
   topic: ['[#channel] [text]', 'show or change the topic'],
   typing: ['<on|off>', 'whether others see that you are typing'],
   unignore: ['<nick>', 'show again what someone writes'],
   unkline: ['<address>', 'lift a server ban'],
+  unmonitor: ['<nick>', 'no longer be told'],
   whois: ['<nick>', 'look someone up'],
 };
 
@@ -103,6 +107,9 @@ export function build(command, ...params) {
   });
   return [command, ...parts].join(' ');
 }
+
+/** What a message answers. The second is the name from before the standard was final. */
+const repliesTo = (tags) => tags.get('+reply') ?? tags.get('+draft/reply') ?? '';
 
 /** Puts client-only tags in front of a command. */
 function withTags(tags, line) {
@@ -236,6 +243,8 @@ export class Client {
     this.channels = [...options.channels];
     /** People whose messages are hidden, by name. */
     this.ignored = new Map((options.ignored ?? []).map((nick) => [lower(nick), nick]));
+    /** People we want to hear about, by name, and whether they are online. */
+    this.monitored = new Map((options.monitored ?? []).map((nick) => [lower(nick), { nick, online: null }]));
     /** Whether to tell others that we are typing. */
     this.tellTyping = options.typing !== false;
     /** Called with what may be worth a notification: a buffer and a line. */
@@ -274,6 +283,7 @@ export class Client {
     this.starting = null;
     /** Batches of earlier messages being received, by name. */
     this.batches = new Map();
+    this.canMonitor = false;
     this.status = [['o', '@'], ['v', '+']];
     this.alwaysParam = 'bk';
     this.setParam = 'l';
@@ -376,6 +386,42 @@ export class Client {
     if (!TEXTS.includes(kind) || own || hidden) return;
     buffer.unread += 1;
     buffer.highlight ||= highlight;
+  }
+
+  // --- Who comes and goes
+
+  /** Adds (+) or removes (-) names on the server. */
+  monitor(action, names) {
+    // As many as certainly fit a line.
+    for (let i = 0; this.canMonitor && i < names.length; i += 10) {
+      this.send('MONITOR', action, names.slice(i, i + 10).join(','));
+    }
+  }
+
+  onMonitored(names, online) {
+    for (const name of names.split(',')) {
+      const [nick] = name.split('!');
+      const known = this.monitored.get(lower(nick));
+      if (!known || known.online === online) continue;
+      // That someone is not there yet is no news.
+      if (online || known.online !== null) this.info(`${nick} is ${online ? 'online' : 'offline'}`);
+      known.online = online;
+    }
+  }
+
+  changeMonitored(nick, wanted) {
+    if (!nick) {
+      const names = [...this.monitored.values()].map((m) => m.nick + (m.online ? ' (online)' : ''));
+      return this.info(names.length ? `You are told about ${names.join(', ')}` : 'You are not told about anyone');
+    }
+    if (/[,\s!@]/.test(nick)) throw new Error(`'${nick}' is not a valid nickname`);
+    if (!this.canMonitor) throw new Error('This server does not offer that');
+    const key = lower(nick);
+    if (this.monitored.has(key) === wanted) throw new Error(`${nick} is ${wanted ? 'already' : 'not'} on the list`);
+    if (wanted) this.monitored.set(key, { nick, online: null });
+    else this.monitored.delete(key);
+    this.info(wanted ? `You will be told when ${nick} comes and goes` : `You are no longer told about ${nick}`);
+    this.monitor(wanted ? '+' : '-', [nick]);
   }
 
   // --- Ignoring people
@@ -510,7 +556,7 @@ export class Client {
   }
 
   react(buffer, { from, tags }) {
-    const target = tags.get('+draft/reply');
+    const target = repliesTo(tags);
     const on = tags.has('+draft/react');
     const emoji = [...clean(tags.get(on ? '+draft/react' : '+draft/unreact') ?? '')].slice(0, 16).join('');
     if (!target || !emoji) return;
@@ -543,7 +589,7 @@ export class Client {
   toggleReaction(buffer, line, emoji) {
     if (!this.canAnswer(buffer, line)) return;
     const own = this.reactionsTo(buffer, line).some((r) => r.own && r.emoji === emoji);
-    const tags = { '+draft/reply': line.msgid, [own ? '+draft/unreact' : '+draft/react']: emoji };
+    const tags = { '+reply': line.msgid, [own ? '+draft/unreact' : '+draft/react']: emoji };
     this.transmit(withTags(tags, build('TAGMSG', buffer.name)));
   }
 
@@ -706,6 +752,7 @@ export class Client {
         return this.event(channel, `${from} set mode ${params.slice(1).join(' ')}`);
       case 'INVITE':
         if (this.ignores(from)) return;
+        if (!same(arg(0), this.nick)) return this.event(this.find(arg(1)) ?? this.server, `${from} invited ${arg(0)}`);
         return this.info(`${from} invited you to ${arg(1)}. /join ${arg(1)} to accept`);
       case 'REGISTER': case 'PASSWD':
         if (arg(0) === 'CONTINUE') {
@@ -725,6 +772,7 @@ export class Client {
       case 'CHATHISTORY':
         if (arg(0) === 'TARGETS' && !isChannel(arg(1)) && (this.find(arg(1)) || !this.ignores(arg(1)))) this.loadRecent(this.open(arg(1)));
         return;
+      case 'SETNAME': return isMe ? this.info(`Your real name is now ${arg(0)}`) : undefined;
       case 'NOTE': return this.info(params.at(-1) ?? '');
       case 'FAIL':
         if (arg(0) === 'CHATHISTORY') {
@@ -815,7 +863,7 @@ export class Client {
     const stamp = new Date(tags.get('time') ?? Number.NaN);
     const kind = notice ? 'notice' : 'message';
     const own = same(from, this.nick);
-    const replyTo = tags.get('+draft/reply') ?? '';
+    const replyTo = repliesTo(tags);
     const toUs = this.answered(buffer, { replyTo })?.own;
     const line = this.line(action ? 'action' : kind, shown, {
       from: from || 'server',
@@ -907,6 +955,8 @@ export class Client {
       const [lists = '', always = '', set = ''] = value.split(',');
       this.alwaysParam = lists + always;
       this.setParam = set;
+    } else if (name === 'MONITOR') {
+      this.canMonitor = true;
     } else if (name === 'NETWORK') {
       this.server.name = clean(value) || this.server.name;
     }
@@ -988,7 +1038,9 @@ export class Client {
         if (this.starting) this.joinChannels();
         this.starting = null;
         this.loadConversations();
+        this.monitor('+', [...this.monitored.values()].map(({ nick }) => nick));
         return;
+      case 730: case 731: return this.onMonitored(arg(1), code === 730);
       case 900:
         this.account = arg(2);
         return this.info(arg(3), this.server);
@@ -1045,7 +1097,7 @@ export class Client {
     buffer.toldTyping = 0;
     for (const piece of split(text, 512 - overhead)) {
       const body = action ? `${ACTION}${piece}\x01` : piece;
-      this.transmit(withTags({ '+draft/reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
+      this.transmit(withTags({ '+reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
       replyTo = '';
       if (!this.caps.has('echo-message')) {
         this.add(buffer, action ? 'action' : 'message', piece, { from: this.nick });
@@ -1137,6 +1189,9 @@ export class Client {
         return this.send('KLINE', ...(timed ? [first] : []), target, ...optional(reason));
       }
       case 'history': return this.send('HISTORY', ...args.split(/\s+/).filter(Boolean));
+      case 'monitor': return this.changeMonitored(first, true);
+      case 'unmonitor': need(first); return this.changeMonitored(first, false);
+      case 'setname': need(args); return this.send('SETNAME', args);
       case 'list': return this.send('LIST');
       case 'me': need(args); return this.say(this.active, args, true);
       case 'mode': {

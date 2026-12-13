@@ -271,7 +271,7 @@ async fn cap_negotiation_holds_registration_open() {
     assert!(client.pending().await.is_empty());
     let nak = client.ask("CAP REQ :server-time bogus").await;
     assert_eq!(nak.params[1..], ["NAK", "server-time bogus"]);
-    assert_eq!(client.ask("CAP LIST").await.params[2], "");
+    assert_eq!(client.ask("CAP LIST").await.params[2], "cap-notify");
     let ack = client.ask("CAP REQ :server-time multi-prefix").await;
     assert_eq!(ack.params[1..], ["ACK", "server-time multi-prefix"]);
     assert_eq!(client.ask("CAP BOGUS").await.command, "410");
@@ -564,6 +564,205 @@ async fn channels_with_a_password_or_a_limit() {
     );
     let mut dave = Client::register(&server, "dave").await;
     assert_eq!(dave.ask("JOIN #k").await.command, "JOIN");
+}
+
+#[tokio::test]
+async fn smaller_capabilities() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    let mut eve = Client::register(&server, "eve").await;
+    op.until("JOIN").await;
+    assert!(op.ask("CAP LS 302").await.params[2].contains(" setname "));
+    assert_eq!(op.ask("CAP LIST").await.params[2], "cap-notify");
+    let wanted = "invite-notify userhost-in-names no-implicit-names setname standard-replies";
+    assert_eq!(
+        bob.ask(&format!("CAP REQ :{wanted}")).await.params[1],
+        "ACK"
+    );
+
+    bob.send("NAMES #c").await;
+    let mut names: Vec<String> = bob.until("353").await.params[3]
+        .split(' ')
+        .map(Into::into)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["@op!~op@127.0.0.1", "bob!~bob@127.0.0.1"]);
+    bob.until("366").await;
+
+    op.send("INVITE eve #c").await;
+    assert_eq!(op.recv().await.command, "341");
+    assert_eq!(bob.recv().await.params, ["eve", "#c"]);
+    assert_eq!(eve.recv().await.command, "INVITE");
+
+    let renamed = bob.ask("SETNAME :Bob the Builder").await;
+    assert_eq!(renamed.command, "SETNAME");
+    assert_eq!(renamed.params, ["Bob the Builder"]);
+    for bad in [
+        "SETNAME",
+        "SETNAME : ",
+        &format!("SETNAME {}", "x".repeat(101)),
+    ] {
+        assert_eq!(bob.ask(bad).await.params[1], "INVALID_REALNAME");
+    }
+    op.send("SETNAME :\r\nWHOIS bob").await;
+    let whois = op.recv().await;
+    assert_eq!(whois.params.last().unwrap(), "Bob the Builder", "no notice");
+
+    bob.send("JOIN #d").await;
+    assert_eq!(bob.recv().await.command, "JOIN");
+    assert!(bob.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn monitoring_people() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut eve = Client::register(&server, "eve").await;
+    let bob = Client::register(&server, "bob").await;
+    eve.ask("CAP REQ :extended-monitor away-notify account-notify")
+        .await;
+    assert_eq!(eve.ask("MONITOR").await.command, "461");
+    eve.send("MONITOR + Bob,alice,bob,not*valid").await;
+    let seen = eve.pending().await;
+    assert_eq!(
+        summary(&seen),
+        ["730 eve bob!~bob@127.0.0.1", "731 eve alice"]
+    );
+    bob.quit().await;
+    assert_eq!(summary(&[eve.recv().await]), ["731 eve bob"]);
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    for expected in ["730 eve alice!~alice@127.0.0.1", "ACCOUNT alice"] {
+        assert_eq!(summary(&[eve.recv().await]), [expected]);
+    }
+    alice.ask("AWAY :lunch").await;
+    assert_eq!(summary(&[eve.recv().await]), ["AWAY lunch"]);
+    // Another device changes nothing, and neither does the case.
+    let phone = Client::device(&server, "alice", "alice").await;
+    eve.until("AWAY").await;
+    phone.quit().await;
+    eve.until("AWAY").await;
+    alice.send("NICK ALICE\r\nNICK bob").await;
+    alice.until("NICK").await;
+    alice.until("NICK").await;
+    let seen = eve.pending().await;
+    assert_eq!(
+        summary(&seen),
+        ["731 eve ALICE", "730 eve bob!~alice@127.0.0.1"]
+    );
+
+    eve.send("MONITOR - BOB\r\nMONITOR L").await;
+    assert_eq!(
+        summary(&eve.pending().await),
+        ["732 eve alice", "733 eve End of MONITOR list"]
+    );
+    eve.send("MONITOR C\r\nMONITOR S").await;
+    assert!(eve.pending().await.is_empty());
+    let many: Vec<String> = (0..101).map(|n| format!("someone{n}")).collect();
+    for names in many.chunks(40) {
+        eve.send(&format!("MONITOR + {}", names.join(","))).await;
+    }
+    let seen = eve.pending().await;
+    assert_eq!(seen.last().unwrap().command, "734");
+    assert_eq!(seen.last().unwrap().params[1..3], ["100", "someone100"]);
+    let offline = seen.iter().filter(|m| m.command == "731");
+    let offline: usize = offline.map(|m| m.params[1].split(',').count()).sum();
+    assert_eq!(offline, 100);
+}
+
+#[tokio::test]
+async fn labeled_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.ask("CAP REQ :labeled-response message-tags").await;
+    assert!(
+        alice.ask("@label=x PING a").await.tags.is_empty(),
+        "no batch"
+    );
+    alice
+        .ask("CAP REQ :batch echo-message draft/chathistory")
+        .await;
+    let label = |m: &Message| {
+        let tag = m.tags.iter().find(|tag| tag.key == "label");
+        tag.map(|tag| tag.value.clone())
+    };
+    for (line, command) in [
+        ("@label=a\\:b PING x", "PONG"),
+        ("@label=a\\:b PONG x", "ACK"),
+        ("@label=a\\:b NOTICE nobody :x", "ACK"),
+        ("@label=a\\:b WHAT", "421"),
+        ("@label=a\\:b NICK al", "NICK"),
+    ] {
+        let answer = alice.ask(line).await;
+        assert_eq!(
+            (&*answer.command, label(&answer)),
+            (command, Some("a;b".into()))
+        );
+    }
+    let long = format!("@label={} PING x", "x".repeat(65));
+    assert_eq!(label(&alice.ask(&long).await), None);
+
+    // Several lines make a batch.
+    alice.send("@label=1 JOIN #c").await;
+    let seen = alice.pending().await;
+    assert_eq!(label(&seen[0]), Some("1".into()));
+    assert_eq!(seen[0].params[1], "labeled-response");
+    let commands: Vec<&str> = seen.iter().map(|m| &*m.command).collect();
+    assert_eq!(commands, ["BATCH", "JOIN", "353", "366", "BATCH"]);
+    for line in &seen[1..4] {
+        assert_eq!(line.tags[0].value, seen[0].params[0][1..]);
+    }
+    assert_eq!(seen[4].params[0][1..], seen[0].params[0][1..]);
+
+    // To oneself: the message, and its echo as the answer.
+    alice.send("@label=2 PRIVMSG al :hi").await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!((label(&seen[0]), label(&seen[1])), (None, Some("2".into())));
+    assert_eq!(seen[0].params, seen[1].params);
+
+    alice.ask("PRIVMSG #c :one").await;
+    alice.send("@label=3 CHATHISTORY LATEST #c * 9").await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(label(&seen[0]), Some("3".into()));
+    assert_eq!(seen[0].params[1], "chathistory", "not another around it");
+    let bye = alice.ask("@label=4 QUIT").await;
+    assert_eq!((&*bye.command, label(&bye)), ("ACK", Some("4".into())));
+    assert!(alice.rest().await[0].starts_with("ERROR"));
+
+    // An answer is not lost if the connection ends with it.
+    let server = start(Config {
+        password: Some("secret".into()),
+        ..config()
+    })
+    .await;
+    let mut eve = Client::connect(&server).await;
+    eve.ask("CAP REQ :labeled-response batch").await;
+    eve.send("NICK eve\r\nUSER e 0 * :e\r\n@label=5 CAP END")
+        .await;
+    let refused = eve.recv().await;
+    assert_eq!(
+        (&*refused.command, label(&refused)),
+        ("464", Some("5".into()))
+    );
+}
+
+#[tokio::test]
+async fn strict_transport_security() {
+    let server = start(Config {
+        sts: Some((6697, Duration::from_secs(86400))),
+        ..config()
+    })
+    .await;
+    let mut client = Client::connect(&server).await;
+    let offered = client.ask("CAP LS 302").await.params[2].clone();
+    assert!(offered.ends_with(" sts=port=6697,duration=86400"));
+    assert_eq!(client.ask("CAP REQ sts").await.params[1], "NAK");
+    let mut old = Client::connect(&server).await;
+    assert!(!old.ask("CAP LS").await.params[2].contains("sts"));
 }
 
 #[tokio::test]
@@ -1813,8 +2012,8 @@ async fn replies_and_reactions_are_stored() {
     let long = "x".repeat(65);
     for target in ["#c", "bob"] {
         for line in [
-            format!("@+draft/reply=1;+other=x PRIVMSG {target} :an answer"),
-            format!("@+draft/reply=1;+draft/react=a\\sb TAGMSG {target}"),
+            format!("@+reply=1;+other=x PRIVMSG {target} :an answer"),
+            format!("@+reply=1;+draft/react=a\\sb TAGMSG {target}"),
             format!("@+draft/reply=1;+draft/unreact=👍 TAGMSG {target} :text"),
             // Nothing to keep.
             format!("@+typing=active TAGMSG {target}"),
@@ -1851,13 +2050,14 @@ async fn replies_and_reactions_are_stored() {
                 (&*m.command, m.params.len(), tags)
             })
             .collect();
-        let reply = ("+draft/reply", "1");
+        let reply = ("+reply", "1");
+        let draft = ("+draft/reply", "1");
         assert_eq!(
             stored,
             [
                 ("PRIVMSG", 2, vec![reply]),
                 ("TAGMSG", 1, vec![reply, ("+draft/react", "a b")]),
-                ("TAGMSG", 1, vec![reply, ("+draft/unreact", "👍")]),
+                ("TAGMSG", 1, vec![draft, ("+draft/unreact", "👍")]),
             ]
         );
         old.send(&line).await;

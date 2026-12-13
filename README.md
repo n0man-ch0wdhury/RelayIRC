@@ -32,6 +32,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--tls-cert`, `--tls-key` | none | PEM files; giving both enables TLS |
 | `--tls-bind` | `127.0.0.1:6697` | TLS listen address |
 | `--tls-only` | off | No plaintext listener |
+| `--sts`, `--sts-port` | none | Days for which clients should insist on [TLS](docs/DEPLOYMENT.md#insisting-on-tls), and its port if clients see another than `--tls-bind` |
 | `--ws-bind`, `--wss-bind` | none | WebSocket listen addresses, without and with TLS |
 | `--ws-origin` | none | Site whose pages may connect by WebSocket; may be repeated |
 | `--web-client` | off | Serve a web page to chat from, on the WebSocket addresses |
@@ -271,6 +272,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/msg <target> [text]`, `/me <action>` | Private message; action |
 | `/nick <nick>`, `/whois <nick>` | Rename yourself; look someone up |
 | `/ignore [nick]`, `/unignore <nick>` | Hide what someone writes, or list who is ignored; show it again. Start with `--ignore <nick>` to do so from the beginning |
+| `/monitor [nick]`, `/unmonitor <nick>` | Be told when someone comes and goes, or list them; no longer. Start with `--monitor <nick>` to do so from the beginning |
+| `/setname <name>` | Change your real name, which `/whois` shows |
 | `/away [reason]` | Mark yourself as away, or without a reason as back |
 | `/topic [#channel] [text]` | Show or change the topic |
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |

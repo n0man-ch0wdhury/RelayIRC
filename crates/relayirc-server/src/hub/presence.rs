@@ -2,6 +2,7 @@
 //! they are logged in to.
 
 use super::*;
+use crate::hub::registration::MAX_REALNAME_LEN;
 use relayirc_proto::truncate_utf8;
 
 pub const MAX_AWAY_LEN: usize = 200;
@@ -54,13 +55,14 @@ impl Hub {
         {
             user.away = away;
             if user.registered {
-                self.notify_away(id, &self.peers(id));
+                let audience = self.with_monitors(id, self.devices(&self.peers(id)));
+                self.notify_away(id, audience);
             }
         }
     }
 
     /// Tells those who asked for it whether a user is away.
-    fn notify_away<'a>(&mut self, id: UserId, audience: impl IntoIterator<Item = &'a UserId>) {
+    fn notify_away(&mut self, id: UserId, audience: Vec<ClientId>) {
         let Some(user) = self.users.get(&id) else {
             return;
         };
@@ -68,7 +70,7 @@ impl Hub {
         if let Some(reason) = &user.away {
             notice = notice.trailing(reason);
         }
-        let audience = self.with_cap(self.devices(audience), |caps| caps.away_notify);
+        let audience = self.with_cap(audience, |caps| caps.away_notify);
         self.broadcast(audience, &notice);
     }
 
@@ -78,7 +80,8 @@ impl Hub {
             && let Some(channel) = self.channels.get(key)
         {
             let others: Vec<UserId> = channel.members.keys().copied().collect();
-            self.notify_away(id, others.iter().filter(|&&member| member != id));
+            let others = others.iter().filter(|&&member| member != id);
+            self.notify_away(id, self.devices(others));
         }
     }
 
@@ -118,12 +121,43 @@ impl Hub {
         let notice = Message::new("ACCOUNT").from(user.prefix()).param(account);
         let mut audience = self.peers(id);
         audience.insert(id);
-        let audience = self.with_cap(self.devices(&audience), |caps| caps.account_notify);
+        let audience = self.with_monitors(id, self.devices(&audience));
+        let audience = self.with_cap(audience, |caps| caps.account_notify);
+        self.broadcast(audience, &notice);
+    }
+
+    /// `SETNAME <realname>`. Answered only with the capability, as older clients
+    /// expect silence.
+    pub(super) fn set_name(&mut self, id: ClientId, args: &[String]) {
+        let name = args.first().map_or("", |name| name.trim());
+        let answer = self.clients.get(&id).is_some_and(|c| c.caps.setname);
+        if name.is_empty() || name.len() > MAX_REALNAME_LEN {
+            if answer {
+                let fail = Message::new("FAIL")
+                    .from(Prefix::server(&self.config.server_name))
+                    .param("SETNAME")
+                    .param("INVALID_REALNAME")
+                    .trailing(format!("Your name must have 1 to {MAX_REALNAME_LEN} bytes"));
+                let mut reply = self.reply(id);
+                reply.message(&fail);
+                self.send(id, reply);
+            }
+            return;
+        }
+        let (Some(own), Some(user)) = (self.user_id(id), self.identity_mut(id)) else {
+            return;
+        };
+        user.realname = name.into();
+        let notice = Message::new("SETNAME").from(user.prefix()).trailing(name);
+        let mut audience = self.peers(own);
+        audience.insert(own);
+        let audience = self.with_monitors(own, self.devices(&audience));
+        let audience = self.with_cap(audience, |caps| caps.setname);
         self.broadcast(audience, &notice);
     }
 
     /// Those of the given clients that have a capability.
-    fn with_cap(
+    pub(super) fn with_cap(
         &self,
         ids: impl IntoIterator<Item = ClientId>,
         has: impl Fn(Caps) -> bool,

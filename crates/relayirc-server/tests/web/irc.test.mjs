@@ -333,13 +333,13 @@ test('replies and reactions', () => {
   client.input('/react x;\\y ME');
   client.input('/react 👍 nobody');
   assert.equal(last(channel).kind, 'error');
-  assert.deepEqual(take(), ['@+draft/reply=2;+draft/react=👍 TAGMSG #c', '@+draft/reply=1;+draft/react=x\\:\\\\y TAGMSG #c']);
+  assert.deepEqual(take(), ['@+reply=2;+draft/react=👍 TAGMSG #c', '@+reply=1;+draft/react=x\\:\\\\y TAGMSG #c']);
   const shown = (id) => client.reactionsTo(channel, { msgid: id }).map((r) => `${r.emoji} ${r.nicks} ${r.own}`);
-  const react = (id, nick, kind, emoji = '👍') => `@msgid=${id};+draft/reply=2;+draft/${kind}=${emoji} :${nick}!u@h TAGMSG #c`;
+  const react = (id, nick, kind, emoji = '👍') => `@msgid=${id};+reply=2;+draft/${kind}=${emoji} :${nick}!u@h TAGMSG #c`;
   feed(react(3, 'me', 'react'), react(6, 'vic', 'unreact'), react(5, 'vic', 'react'), react(7, 'alice', 'react', '🎉'));
   assert.deepEqual(shown('2'), ['👍 me true', '🎉 alice false'], 'the latest counts, not the last to arrive');
   client.input('/react 👍');
-  assert.deepEqual(take(), ['@+draft/reply=2;+draft/unreact=👍 TAGMSG #c']);
+  assert.deepEqual(take(), ['@+reply=2;+draft/unreact=👍 TAGMSG #c']);
   feed(':alice!u@h NICK carol');
   assert.deepEqual(shown('2')[1], '🎉 carol false');
   client.input('/ignore carol');
@@ -351,13 +351,13 @@ test('replies and reactions', () => {
   client.input('x'.repeat(600));
   client.input('next');
   const [own, long, more, next] = take();
-  assert.equal(own, '@+draft/reply=1 PRIVMSG #c :to myself');
-  assert.ok(long.startsWith('@+draft/reply=1 PRIVMSG #c :xxx'));
+  assert.equal(own, '@+reply=1 PRIVMSG #c :to myself');
+  assert.ok(long.startsWith('@+reply=1 PRIVMSG #c :xxx'));
   assert.ok(more.startsWith('PRIVMSG #c :xxx') && next === 'PRIVMSG #c :next', 'only the first part answers');
   feed('@msgid=9;+draft/reply=1 :vic!u@h PRIVMSG #c :no name');
   assert.equal(last(channel).highlight, true, 'answers to us are like mentions');
   assert.equal(client.answered(channel, last(channel)).text, 'first');
-  feed('@msgid=10;+draft/reply=1;+draft/react=👍 :zed!u@h TAGMSG me');
+  feed('@msgid=10;+reply=1;+draft/react=👍 :zed!u@h TAGMSG me');
   assert.equal(client.buffers.length, 2);
 });
 
@@ -368,7 +368,7 @@ test('pages of nothing but reactions', () => {
   client.account = 'me';
   feed('@msgid=9 :vic!u@h PRIVMSG #c :nine');
   client.loadOlder(channel);
-  feed('BATCH +h chathistory #c', '@batch=h;msgid=7;+draft/reply=5;+draft/react=👍 :vic!u@h TAGMSG #c', 'BATCH -h');
+  feed('BATCH +h chathistory #c', '@batch=h;msgid=7;+reply=5;+draft/react=👍 :vic!u@h TAGMSG #c', 'BATCH -h');
   client.loadOlder(channel);
   assert.deepEqual(take().map((l) => l.split(' ')[3]), ['msgid=9', 'msgid=7']);
   feed('BATCH +h chathistory #c', '@batch=h;msgid=5 :vic!u@h PRIVMSG #c :five', 'BATCH -h');
@@ -410,4 +410,24 @@ test('what is worth a notification', () => {
   feed(':alice!u@h PRIVMSG #c :hello', ':alice!u@h PRIVMSG #c :hello me', ':alice!u@h PRIVMSG me :psst',
     ':vic!u@h PRIVMSG #c :me!', ':me!u@h PRIVMSG alice :yes');
   assert.deepEqual(alerts, ['#c hello me', 'alice psst']);
+});
+
+test('hearing about people', () => {
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  const shown = () => channel.lines.splice(0).map((l) => l.text);
+  shown();
+  client.input('/monitor bob');
+  feed(':s 005 me MONITOR=100 :are supported');
+  client.input('/monitor Bob');
+  feed(':s 731 me :Bob', ':s 730 me :bob!u@h,other!u@h', ':s 730 me :bob!u@h');
+  client.input('/monitor');
+  feed(':s 731 me :bob', ':op!u@h INVITE bob #c');
+  assert.deepEqual(shown(), ['This server does not offer that', 'You will be told when Bob comes and goes',
+    'bob is online', 'You are told about Bob (online)', 'bob is offline', 'op invited bob']);
+  assert.deepEqual(take(), ['MONITOR + Bob']);
+  feed(':s 376 me :End');
+  client.input('/unmonitor bob');
+  client.input('/setname A B');
+  assert.deepEqual(take(), ['MONITOR + Bob', 'MONITOR - bob', 'SETNAME :A B']);
 });
