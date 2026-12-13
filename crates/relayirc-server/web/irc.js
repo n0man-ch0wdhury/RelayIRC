@@ -212,6 +212,8 @@ export class Client {
     this.lineId = 0;
     this.newPassword = null;
     this.rejoining = new Set();
+    /** We have been in our channels before. */
+    this.returning = false;
     this.reset();
   }
 
@@ -223,6 +225,11 @@ export class Client {
     this.absent = new Set();
     this.askedWho = new Set();
     this.inWhois = false;
+    /**
+     * While the server may still tell us about channels that our other devices
+     * are in: the channels we want, in lower case.
+     */
+    this.starting = null;
     /** Batches of earlier messages being received, by name. */
     this.batches = new Map();
     this.status = [['o', '@'], ['v', '+']];
@@ -403,6 +410,23 @@ export class Client {
     if (wanted) this.channels.push(name);
   }
 
+  /** Joins the channels we want, except those that our other devices have left. */
+  joinChannels() {
+    const restored = this.buffers.filter((b) => b.joined);
+    for (const name of this.channels.filter((c) => !this.find(c)?.joined)) {
+      if (this.returning && restored.length) {
+        this.wantChannel(name, false);
+        this.rejoining.delete(lower(name));
+        const buffer = this.find(name);
+        if (buffer) this.event(buffer, 'You left this channel on another device');
+      } else {
+        this.send('JOIN', name);
+      }
+    }
+    if (!this.returning && restored.length && this.active === this.server) this.show(restored[0]);
+    this.returning = true;
+  }
+
   // --- From the server
 
   receive(line) {
@@ -427,7 +451,8 @@ export class Client {
           buffer.joined = true;
           buffer.members.clear();
           this.wantChannel(arg(0), true);
-          if (!this.rejoining.delete(lower(arg(0)))) this.show(buffer);
+          const unasked = this.starting && !this.starting.has(lower(arg(0)));
+          if (!this.rejoining.delete(lower(arg(0))) && !unasked) this.show(buffer);
           if (this.caps.has('away-notify')) {
             this.askedWho.add(lower(arg(0)));
             this.send('WHO', arg(0));
@@ -666,6 +691,8 @@ export class Client {
       case 1: {
         this.registered = true;
         this.everRegistered = true;
+        // Not what we asked for: it is the name our other devices use.
+        if (!same(this.nick, arg(0))) this.wantedNick = arg(0);
         this.nick = arg(0);
         this.info(arg(1), this.server);
         // Owning the nickname, we need not wait for it to be free.
@@ -673,7 +700,8 @@ export class Client {
           this.send('NICK', this.wantedNick);
         }
         if (this.away !== null) this.send('AWAY', this.away);
-        for (const name of this.channels) this.send('JOIN', name);
+        if (this.account) this.starting = new Set(this.channels.map(lower));
+        else this.joinChannels();
         return;
       }
       case 5: return params.slice(1).forEach((token) => this.learn(token));
@@ -720,7 +748,11 @@ export class Client {
       case 366:
         if (channel) channel.namesComplete = true;
         return;
-      case 219: case 321: case 323: case 329: case 333: case 368: case 376: case 911: return;
+      case 219: case 321: case 323: case 329: case 333: case 368: case 911: return;
+      case 376: case 422:
+        if (this.starting) this.joinChannels();
+        this.starting = null;
+        return;
       case 900:
         this.account = arg(2);
         return this.info(arg(3), this.server);
