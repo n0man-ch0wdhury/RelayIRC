@@ -50,6 +50,35 @@ The container sees only what Docker's network passes on. With some setups, such 
 clients seem to come from one address. Then a `/kline` by address would affect everyone, as would the
 limit on login attempts. Check with `/whois`, and use `network_mode: host` if necessary.
 
+## WebSocket behind nginx
+
+The web server handles TLS, and passes connections on to a port that only it can reach:
+
+```sh
+RELAYIRC_WS_BIND=127.0.0.1:8067
+RELAYIRC_WS_ORIGIN=https://chat.example.org
+RELAYIRC_WS_PROXY=127.0.0.1
+```
+
+```nginx
+location /irc {
+    proxy_pass http://127.0.0.1:8067;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # Longer than --ping-interval, after which the server sends something.
+    proxy_read_timeout 120s;
+}
+```
+
+Clients then connect to `wss://chat.example.org/irc`.
+
+`RELAYIRC_WS_PROXY` matters. Without it, all these users would share the proxy's address, so a ban would
+hit everyone. The server then logs a warning and offers no accounts to them. Name only proxies that you
+control, because the server believes whatever addresses they report.
+
 ## Certificates
 
 With [certbot](https://certbot.eff.org), copy each new certificate to where the server can read it and

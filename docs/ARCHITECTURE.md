@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -73,6 +73,15 @@ Writes are cancel-safe, so a blocked socket never delays the close signal.
 
 **Shutdown** (`SIGINT` or `SIGTERM`) stops the listeners, sends every client a `NOTICE` and an `ERROR`,
 and waits for the sockets to flush, up to a limit.
+
+## WebSocket
+
+A session only knows byte streams. For a WebSocket, `websocket` runs the session on one end of an in-memory
+pipe and translates at the other, one message per line. The pipe holds 16 KiB each way, so backpressure
+works as with a socket: a client that stops reading fills the pipe, then its SendQ, and is dropped.
+
+The address behind a proxy is taken from `X-Forwarded-For`, read from the end and only past proxies named
+in the configuration, since a client can put anything at the beginning.
 
 ## Watchdog and rate limit
 

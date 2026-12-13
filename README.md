@@ -32,6 +32,9 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--tls-cert`, `--tls-key` | none | PEM files; giving both enables TLS |
 | `--tls-bind` | `127.0.0.1:6697` | TLS listen address |
 | `--tls-only` | off | No plaintext listener |
+| `--ws-bind`, `--wss-bind` | none | WebSocket listen addresses, without and with TLS |
+| `--ws-origin` | none | Site whose pages may connect by WebSocket; may be repeated |
+| `--ws-proxy` | none | Proxy that reports the actual client's address; may be repeated |
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
@@ -140,6 +143,21 @@ until the next login.
 
 Bans go by address, so people who share one are banned together, and a banned person can return from
 another address. A ban that would include a connected server operator is refused.
+
+### WebSocket
+
+Web pages can connect by WebSocket, following the [IRCv3 specification](https://ircv3.net/specs/extensions/websocket).
+This is for web-based IRC clients; RelayIRC does not include one.
+
+```sh
+./target/release/relayirc-server --tls-cert cert.pem --tls-key key.pem \
+  --wss-bind 0.0.0.0:8443 --ws-origin https://chat.example.org
+```
+
+Browsers are refused unless the page's site is listed with `--ws-origin`. Otherwise any website could use
+its visitors' browsers to reach the server, even on a private network. `--ws-origin '*'` allows all sites.
+
+To run behind a web server such as nginx, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#websocket-behind-nginx).
 
 ### TLS with a self-signed certificate
 
