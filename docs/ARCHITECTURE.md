@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -114,10 +114,19 @@ matters after a restart.
 For each channel there is a list of messages and, for each account, the ID of the last one received. IDs
 are the time in microseconds, adjusted to be unique, so they also order and date the messages.
 
-Being queued for a client does not mean a message arrived. A position therefore advances only when the
-client sends something later, as a dead connection cannot. Messages that were in flight at that moment are
-counted too early, so a few can be lost if the connection breaks just then. In the other direction,
-messages may be repeated, and the client drops those by ID.
+Being queued for a client does not mean a message arrived, and neither does hearing from the client
+afterwards, as it may have spoken before the message reached it. The hub therefore queues a `PING` with an
+ID behind the messages. Clients answer in order, so the matching `PONG` proves that everything before it
+arrived, and only then does the position advance. When in doubt, messages are repeated rather than lost,
+and the client drops duplicates by ID.
+
+The writer thread encrypts each message with AES-256-GCM, bound to its ID and channel. This protects copies
+of the database, not a machine that holds the key as well. Channel names, times and the list of readers
+stay readable, as queries need them. A power failure can lose the last moments of writes.
+
+The settings made with `+H` and `+D` are stored too, because falling back to a default could start keeping
+messages in a channel that had turned it off. For the same reason, a full table refuses new entries instead
+of dropping old ones.
 
 A sweep every few seconds deletes messages that have expired, and under `+D` those that every account has
 received. `secure_delete` makes SQLite overwrite them in the database file.

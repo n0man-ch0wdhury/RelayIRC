@@ -37,6 +37,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
 | `--db` | none | SQLite file for accounts and history; without it, both are off |
 | `--history` | `24h` | How long to keep messages: `1m` to `7d`, or `off` |
+| `--history-key` | the `--db` file plus `.key` | Key that encrypts kept messages; created if missing |
 | `--history-until-seen` | off | Delete kept messages once every member has them |
 | `--max-clients` | 1024 | Simultaneous connections |
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
@@ -79,12 +80,19 @@ Channel operators can choose for their own channel. This applies to new messages
 | `/mode -H` | Keep nothing |
 | `/mode +D`, `/mode -D` | Delete messages once seen, or not |
 
-These settings return to the server's defaults when the channel empties or the server restarts.
+These settings are remembered when the channel empties or the server restarts, until it has been unused for
+30 days. Whoever joins an empty channel becomes its operator, though, and can change them.
 
 Messages are kept for accounts that joined the channel and did not leave it with `/part`. Guests get no
 history, and "everyone" does not include them. At most 500 messages per channel are kept. Private messages
-are never stored. Stored messages are not encrypted, and deleting them on the server does not remove them
-from the screens and logs of people who received them.
+are never stored. Deleting messages on the server does not remove them from the screens and logs of people
+who received them.
+
+Stored messages are encrypted: sender and text, but not channel names and times. The key is in
+`irc.db.key`, next to the database, so back the two up separately, or use `--history-key` to keep the key
+elsewhere. Whoever has both files can read the messages, and so can the running server. Without the key,
+the server refuses to start; restore it, or start once with `--history off`, which deletes all stored
+messages.
 
 ### TLS with a self-signed certificate
 
