@@ -26,6 +26,8 @@ pub struct Config {
     /// Sites whose pages may connect by WebSocket, such as
     /// `https://chat.example.org`, or `*` for any.
     pub ws_origins: Vec<String>,
+    /// Serve the web client on WebSocket listeners.
+    pub web_client: bool,
     /// Proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed.
     pub ws_proxies: Vec<Network>,
     /// Simultaneous connections, registered or not.
@@ -58,6 +60,7 @@ impl Default for Config {
             history_until_seen: false,
             history_key: None,
             ws_origins: Vec::new(),
+            web_client: false,
             ws_proxies: Vec::new(),
             max_clients: 1024,
             sendq: 256,

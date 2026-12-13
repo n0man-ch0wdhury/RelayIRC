@@ -1976,3 +1976,30 @@ async fn websocket_clients_that_stop_reading_are_dropped() {
         .expect("the stuck connection must not hold up the server")
         .unwrap();
 }
+
+#[tokio::test]
+async fn the_web_client_is_served_and_may_connect() {
+    for web_client in [true, false] {
+        let server = start_websocket(Config {
+            web_client,
+            ..config()
+        })
+        .await;
+        let mut browser = Client::connect(&server).await;
+        browser.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let mut page = String::new();
+        let read = browser.reader.read_to_string(&mut page);
+        timeout(PATIENCE, read).await.unwrap().unwrap();
+        assert_eq!(page.contains("<title>RelayIRC</title>"), web_client);
+
+        // Headers live as long as the program, which a test can afford.
+        let own: &'static str = format!("http://{}", server.addr).leak();
+        let own = WebClient::connect(&server, &[("origin", own)]).await;
+        assert_eq!(own.is_ok(), web_client);
+        let other = WebClient::connect(&server, &[("origin", "http://evil.example")]).await;
+        assert!(other.is_err());
+        if let Ok(mut client) = own {
+            client.register("alice").await;
+        }
+    }
+}

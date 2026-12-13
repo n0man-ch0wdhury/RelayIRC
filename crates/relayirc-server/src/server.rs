@@ -29,6 +29,7 @@ use crate::hub::Hub;
 use crate::registry::Registry;
 use crate::session::{self, Peer};
 use crate::vault::Vault;
+use crate::web;
 use crate::websocket::{self, WebSocket};
 
 /// Events waiting for the hub. When full, sessions stop reading their sockets.
@@ -256,11 +257,11 @@ async fn serve(
             let stream = tls.accept(stream).await.context("TLS handshake failed")?;
             Connection::open(stream, client, protocol.websocket, &config)
                 .await
-                .map(Either::Left)
+                .map(|connection| connection.map(Either::Left))
         } else {
             Connection::open(stream, client, protocol.websocket, &config)
                 .await
-                .map(Either::Right)
+                .map(|connection| connection.map(Either::Right))
         }
     };
     let result = tokio::select! {
@@ -268,8 +269,9 @@ async fn serve(
         result = timeout(config.registration_timeout, handshakes) => result,
     };
     match result {
-        Ok(Ok(Either::Left(connection))) => connection.serve(id, hub, config).await,
-        Ok(Ok(Either::Right(connection))) => connection.serve(id, hub, config).await,
+        Ok(Ok(Some(Either::Left(connection)))) => connection.serve(id, hub, config).await,
+        Ok(Ok(Some(Either::Right(connection)))) => connection.serve(id, hub, config).await,
+        Ok(Ok(None)) => {}
         Ok(Err(error)) => debug!(%peer, "{error:#}"),
         Err(_) => debug!(%peer, "handshake timed out"),
     }
@@ -278,22 +280,26 @@ async fn serve(
 /// A connection that is ready for IRC.
 enum Connection<S> {
     Plain(S, websocket::Client),
-    WebSocket(Box<WebSocket<S>>),
+    WebSocket(Box<WebSocket<web::Rewound<S>>>),
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection<S> {
+    /// Performs the WebSocket handshake, if there is to be one. `None` if it was
+    /// only a request for the web client, which has been answered.
     async fn open(
         stream: S,
         client: websocket::Client,
         websocket: bool,
         config: &Config,
-    ) -> anyhow::Result<Self> {
-        Ok(if websocket {
-            let accepted = websocket::accept(stream, client, config).await?;
-            Self::WebSocket(accepted.into())
-        } else {
-            Self::Plain(stream, client)
-        })
+    ) -> anyhow::Result<Option<Self>> {
+        if !websocket {
+            return Ok(Some(Self::Plain(stream, client)));
+        }
+        let Some(stream) = web::serve(stream, config.web_client).await? else {
+            return Ok(None);
+        };
+        let accepted = websocket::accept(stream, client, config).await?;
+        Ok(Some(Self::WebSocket(accepted.into())))
     }
 
     async fn serve(self, id: u64, hub: mpsc::Sender<crate::hub::HubEvent>, config: Arc<Config>) {
