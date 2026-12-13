@@ -1129,6 +1129,11 @@ async fn changing_a_password_ends_other_sessions() {
     assert_eq!(other.login("alice", "password").await, "903");
 
     assert_eq!(alice.ask("PASSWD").await.command, "461");
+    // An open session is not enough.
+    let fail = alice.ask("PASSWD :new password").await;
+    assert_eq!(fail.params[..3], ["PASSWD", "WRONG_PASSWORD", "alice"]);
+    let next = alice.ask("PASSWD password").await;
+    assert_eq!(next.params[..2], ["CONTINUE", "alice"]);
     assert_eq!(alice.ask("PASSWD short").await.params[1], "WEAK_PASSWORD");
     let success = alice.ask("PASSWD :new password").await;
     assert_eq!(success.command, "PASSWD");
@@ -1139,6 +1144,13 @@ async fn changing_a_password_ends_other_sessions() {
     let mut again = Client::register(&server, "again").await;
     assert_eq!(again.login("alice", "password").await, "904");
     assert_eq!(again.login("alice", "new password").await, "903");
+
+    // The confirmation counted only once, and guessing ends the session.
+    for _ in 0..2 {
+        let fail = alice.ask("PASSWD :a guess").await;
+        assert_eq!(fail.params[1], "WRONG_PASSWORD");
+    }
+    assert_eq!(alice.rest().await, ["ERROR :Too many failed logins"]);
 }
 
 // --- History ------------------------------------------------------------------

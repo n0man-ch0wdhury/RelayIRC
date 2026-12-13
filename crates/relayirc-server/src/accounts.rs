@@ -115,6 +115,8 @@ pub struct Job {
 pub enum Action {
     Login,
     Register,
+    /// Checks the current password, before a new one is accepted.
+    ConfirmPassword,
     ChangePassword,
 }
 
@@ -128,6 +130,8 @@ pub enum Outcome {
     /// Something went wrong on our side.
     LoginFailed,
     RegisterFailed(String),
+    PasswordConfirmed(String),
+    PasswordNotConfirmed(String),
     PasswordChanged(String),
     PasswordChangeFailed(String),
 }
@@ -173,6 +177,14 @@ impl AccountStore {
                 Err(error) => {
                     error!(%error, "login failed");
                     Outcome::LoginFailed
+                }
+            },
+            Action::ConfirmPassword => match self.verify(&name, &password) {
+                Ok(Some(name)) => Outcome::PasswordConfirmed(name),
+                Ok(None) => Outcome::PasswordNotConfirmed(name),
+                Err(error) => {
+                    error!(%error, "password check failed");
+                    Outcome::PasswordChangeFailed(name)
                 }
             },
             Action::ChangePassword => match self.set_password(&name, &password) {

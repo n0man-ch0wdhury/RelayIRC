@@ -65,7 +65,7 @@ of `[]\~`.
 | `USER <user> <mode> <unused> <realname>` | Shown as `~user`, since it is not verified |
 | `AUTHENTICATE <mechanism or data>` | Before or after registration |
 | `REGISTER <account> <email> <password>` | The account is `*` or the current nickname; the email is ignored |
-| `PASSWD <new password>` | Changes the password of the account one is logged in to. Specific to RelayIRC |
+| `PASSWD <password>` | Changes the password of the account one is logged in to. Sent twice, see below. Specific to RelayIRC |
 | `PING <token>`, `PONG` | |
 | `QUIT [reason]` | |
 | `JOIN <#a[,#b]>` | `JOIN 0` leaves every channel. The creator becomes operator |
@@ -109,9 +109,18 @@ Creating an account is answered with `REGISTER SUCCESS <account> <text>` and `90
 `ALREADY_AUTHENTICATED`, `ACCOUNT_NAME_MUST_BE_NICK`, `ACCOUNT_EXISTS`, `WEAK_PASSWORD` (under 8 bytes),
 `UNACCEPTABLE_PASSWORD` (over 300) and `TEMPORARILY_UNAVAILABLE`.
 
-`PASSWD` is answered in the same two forms, with `PASSWD` in place of `REGISTER` and the additional code
-`NOT_LOGGED_IN`. It does not ask for the current password, so a logged-in session is enough to change it.
-All other sessions of the account are disconnected.
+To change a password, a client sends the current one and, within two minutes, the new one:
+
+```text
+C: PASSWD :old password
+S: :irc.relayirc.local PASSWD CONTINUE alice :Now send the new password in the same way
+C: PASSWD :new password
+S: :irc.relayirc.local PASSWD SUCCESS alice :Password changed
+```
+
+All other sessions of the account are then disconnected. Failures are answered with `FAIL PASSWD`, with the
+additional codes `NOT_LOGGED_IN` and `WRONG_PASSWORD`. The latter counts as a failed login. Up to version
+0.1.0, the server did not ask for the current password.
 
 A nickname that belongs to an account gives `433` to everyone else. The owner, once logged in, can take it
 with `NICK` even if it is in use; the other session is disconnected.

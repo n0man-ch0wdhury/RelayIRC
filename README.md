@@ -67,8 +67,8 @@ with `--account <name>` and it asks for the password. Other clients can use SASL
 Accounts are only offered over TLS, or to clients on the same machine, so that passwords cannot be
 overheard. Keep a copy of the database file.
 
-`/passwd <new password>` changes your password and disconnects your other sessions. If someone has
-forgotten theirs, reset it on the server, which can keep running:
+To change your password, enter `/passwd <current password>` and then `/passwd <new password>`. This
+disconnects your other sessions. If someone has forgotten theirs, reset it on the server, which can keep running:
 
 ```sh
 ./target/release/relayirc-server --db irc.db set-password alice
@@ -210,7 +210,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
 | `/kill`, `/kline`, `/unkline` | For [server operators](#server-operators) |
 | `/list`, `/names [#channel]` | List channels; refresh members |
-| `/register <password>`, `/passwd <new password>` | Create an account for your nickname; change its password |
+| `/register <password>`, `/passwd <password>` | Create an account for your nickname; change its password, entering the current one first |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
 | `/quit [reason]`, `/help` | Exit; show commands |
 

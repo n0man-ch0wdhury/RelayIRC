@@ -170,6 +170,24 @@ test('commands', () => {
   assert.deepEqual(client.complete('hi al', 5).options, ['alice ']);
 });
 
+test('changing the password', () => {
+  const { client, feed, take } = joined();
+  client.input('/passwd old one');
+  assert.deepEqual(take(), []);
+  assert.match(last(client.active).text, /Log in first/);
+  feed(':s 900 me me!u@h me :in');
+  client.input('/passwd old one');
+  feed(':s PASSWD CONTINUE me :Next');
+  assert.equal(client.login, null, 'the old one is not saved as the new');
+  client.input('/passwd new one');
+  assert.deepEqual(take(), ['PASSWD :old one', 'PASSWD :new one']);
+  feed(':s PASSWD SUCCESS me :Done');
+  assert.deepEqual(client.login, { account: 'me', password: 'new one' });
+  client.input('/passwd wrong');
+  feed(':s FAIL PASSWD WRONG_PASSWORD me :No');
+  assert.equal(client.login.password, 'new one');
+});
+
 test('coming back', () => {
   const { client, feed, take } = joined();
   client.input('/away tea');
