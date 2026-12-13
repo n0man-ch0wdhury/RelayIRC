@@ -115,9 +115,14 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect) {
         .take(height)
         .map(|member| {
             let symbol = member.status.chars().next().unwrap_or(' ');
+            let style = if app.is_absent(&member.nick) {
+                DIM
+            } else {
+                nick_style(&member.nick)
+            };
             Row::from(vec![
                 Span::styled(symbol.to_string(), Style::new().fg(Color::LightGreen)),
-                Span::styled(member.nick.clone(), nick_style(&member.nick)),
+                Span::styled(member.nick.clone(), style),
             ])
         })
         .collect();
@@ -207,6 +212,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         let alert = Style::new().fg(Color::White).bg(Color::Red);
         spans.push(Span::styled(" DISCONNECTED ", alert));
         spans.push(Span::raw(" /reconnect to try now "));
+    }
+    if app.away.is_some() {
+        spans.push(Span::raw("(away) "));
     }
     let scroll = app.active_buffer().scroll;
     if scroll > 0 {

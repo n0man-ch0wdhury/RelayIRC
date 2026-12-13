@@ -4,6 +4,7 @@ use super::*;
 use crate::channel::{MAX_BANS, MAX_MASK_LEN};
 use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
 use crate::hub::messaging::MAX_TARGETS;
+use crate::hub::presence::MAX_AWAY_LEN;
 use relayirc_proto::names::{MAX_CHANNEL_LEN, MAX_NICK_LEN};
 use relayirc_proto::{is_valid_nick, truncate_utf8};
 
@@ -270,8 +271,10 @@ impl Hub {
                 format!("CHANNELLEN={MAX_CHANNEL_LEN}"),
                 format!("TOPICLEN={MAX_TOPIC_LEN}"),
                 format!("KICKLEN={MAX_KICK_LEN}"),
+                format!("AWAYLEN={MAX_AWAY_LEN}"),
                 format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),
                 "UTF8ONLY".into(),
+                "WHOX".into(),
             ],
         ] {
             let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();

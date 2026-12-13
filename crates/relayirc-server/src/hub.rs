@@ -13,6 +13,7 @@ mod history;
 mod messaging;
 mod operators;
 mod ownership;
+mod presence;
 mod queries;
 mod registration;
 
@@ -88,17 +89,25 @@ struct Caps {
     echo_message: bool,
     multi_prefix: bool,
     batch: bool,
+    away_notify: bool,
+    account_notify: bool,
+    account_tag: bool,
+    extended_join: bool,
     sasl: bool,
     account_registration: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 7] = [
+    const NAMES: [&str; 11] = [
         "message-tags",
         "server-time",
         "echo-message",
         "multi-prefix",
         "batch",
+        "away-notify",
+        "account-notify",
+        "account-tag",
+        "extended-join",
         "sasl",
         "draft/account-registration",
     ];
@@ -115,6 +124,10 @@ impl Caps {
             "echo-message" => Some(&mut self.echo_message),
             "multi-prefix" => Some(&mut self.multi_prefix),
             "batch" => Some(&mut self.batch),
+            "away-notify" => Some(&mut self.away_notify),
+            "account-notify" => Some(&mut self.account_notify),
+            "account-tag" => Some(&mut self.account_tag),
+            "extended-join" => Some(&mut self.extended_join),
             "sasl" => Some(&mut self.sasl),
             "draft/account-registration" => Some(&mut self.account_registration),
             _ => None,
@@ -142,6 +155,8 @@ struct Client {
     operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
+    /// Why the user is away, if they are.
+    away: Option<String>,
     /// The account this client has logged in to.
     account: Option<String>,
     /// An unfinished SASL exchange, holding the base64 received so far.
@@ -184,6 +199,7 @@ impl Client {
             registered: false,
             operator: false,
             invisible: false,
+            away: None,
             account: None,
             sasl: None,
             account_busy: false,
@@ -229,9 +245,11 @@ struct Relay {
     /// Tags for clients with `message-tags`: the message ID, and client-only
     /// tags to pass on. Already encoded.
     tags: String,
+    /// The sender's account as a tag, for clients with `account-tag`.
+    account: String,
     time: DateTime<Utc>,
-    /// Indexed by `server_time + 2 * message_tags`.
-    cache: [Option<Bytes>; 4],
+    /// Indexed by `server_time + 2 * message_tags + 4 * account_tag`.
+    cache: [Option<Bytes>; 8],
 }
 
 impl Relay {
@@ -257,16 +275,28 @@ impl Relay {
         Some(Self {
             body,
             tags: encoded,
+            account: String::new(),
             time: id
                 .and_then(DateTime::from_timestamp_micros)
                 .unwrap_or_else(Utc::now),
-            cache: [const { None }; 4],
+            cache: [const { None }; 8],
         })
+    }
+
+    /// Names the account that the sender is logged in to.
+    fn with_account(mut self, account: Option<&str>) -> Self {
+        if let Some(account) = account {
+            self.account = format!("account={account}");
+        }
+        self
     }
 
     fn for_caps(&mut self, caps: Caps) -> Bytes {
         let with_tags = caps.message_tags && !self.tags.is_empty();
-        let slot = usize::from(caps.server_time) + 2 * usize::from(with_tags);
+        let with_account = caps.account_tag && !self.account.is_empty();
+        let slot = usize::from(caps.server_time)
+            + 2 * usize::from(with_tags)
+            + 4 * usize::from(with_account);
         self.cache[slot]
             .get_or_insert_with(|| {
                 let mut tags = Vec::new();
@@ -276,6 +306,9 @@ impl Relay {
                 }
                 if with_tags {
                     tags.push(self.tags.clone());
+                }
+                if with_account {
+                    tags.push(self.account.clone());
                 }
                 Bytes::from(if tags.is_empty() {
                     self.body.clone()
@@ -446,6 +479,7 @@ impl Hub {
             "UNKLINE" => self.unban_network(id, args),
             "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
+            "AWAY" => self.away(id, args),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
             "WHO" => self.who(id, args),
@@ -486,7 +520,12 @@ impl Hub {
 
     /// Sends one message to several clients.
     fn broadcast(&mut self, targets: impl IntoIterator<Item = ClientId>, message: &Message) {
-        if let Some(mut relay) = Relay::new(message, &[], None) {
+        if let Some(relay) = Relay::new(message, &[], None) {
+            let sender = message.prefix.as_ref().filter(|p| p.user.is_some());
+            let account = sender
+                .and_then(|p| self.nicks.get(&irc_lower(&p.name)))
+                .and_then(|id| self.clients.get(id)?.account.as_deref());
+            let mut relay = relay.with_account(account);
             self.relay(targets, &mut relay);
         }
     }

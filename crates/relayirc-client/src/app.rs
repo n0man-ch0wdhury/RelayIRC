@@ -16,15 +16,19 @@ const MAX_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
 /// Message IDs remembered to recognize duplicates.
 const MAX_IDS: usize = 5000;
-const WANTED_CAPS: [&str; 5] = [
+const WANTED_CAPS: [&str; 8] = [
     "message-tags",
     "server-time",
     "echo-message",
     "multi-prefix",
     "batch",
+    "away-notify",
+    "account-notify",
+    "extended-join",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 20] = [
+const COMMANDS: [(&str, &str, &str); 21] = [
+    ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/help", "", "show this list"),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
@@ -115,6 +119,8 @@ pub struct Buffer {
     pub highlight: bool,
     pub topic: String,
     pub joined: bool,
+    /// For a conversation, the away message last shown.
+    away: String,
     members: BTreeMap<String, Member>,
     /// The day of the last message, to mark where a new one starts.
     day: NaiveDate,
@@ -133,6 +139,7 @@ impl Buffer {
             highlight: false,
             topic: String::new(),
             joined: false,
+            away: String::new(),
             members: BTreeMap::new(),
             day: Local::now().date_naive(),
             names_complete: true,
@@ -325,6 +332,16 @@ pub struct App {
     /// The buffer that missed messages are being replayed to.
     replaying: Option<usize>,
     echo: bool,
+    /// Why we are away, if we are. Sent again after reconnecting.
+    pub away: Option<String>,
+    /// The server reports who is away.
+    away_notify: bool,
+    /// Keys of nicknames known to be away.
+    absent: HashSet<String>,
+    /// Keys of channels whose members we asked about, to find who is away.
+    asked_who: HashSet<String>,
+    /// A `WHOIS` answer is being received.
+    in_whois: bool,
     offered_caps: Vec<String>,
     support: Support,
     history: VecDeque<String>,
@@ -361,6 +378,11 @@ impl App {
             id_order: VecDeque::new(),
             replaying: None,
             echo: false,
+            away: None,
+            away_notify: false,
+            absent: HashSet::new(),
+            asked_who: HashSet::new(),
+            in_whois: false,
             offered_caps: Vec::new(),
             support: Support::default(),
             history: VecDeque::new(),
@@ -399,6 +421,10 @@ impl App {
     }
 
     /// Members of the active channel, by rank and then name.
+    pub fn is_absent(&self, nick: &str) -> bool {
+        self.absent.contains(&irc_lower(nick))
+    }
+
     pub fn sorted_members(&self) -> Vec<&Member> {
         let mut members: Vec<(&String, &Member)> = self.active_buffer().members.iter().collect();
         members.sort_by_key(|(key, m)| (self.support.rank(m.status.chars().next()), *key));
@@ -504,6 +530,10 @@ impl App {
         self.connected = true;
         self.refused = false;
         self.echo = false;
+        self.away_notify = false;
+        self.absent.clear();
+        self.asked_who.clear();
+        self.in_whois = false;
         self.account = None;
         self.offered_caps.clear();
         self.support = Support::default();
@@ -585,8 +615,19 @@ impl App {
                 } else {
                     return;
                 };
+                // If they are away, the server says so next.
+                self.absent.remove(&irc_lower(from));
                 self.add_member(index, from, "");
-                self.event(index, format!("{from} joined"));
+                let account = match arg(1) {
+                    "" | "*" => String::new(),
+                    account if irc_eq(account, from) => String::new(),
+                    account => format!(" (logged in as {account})"),
+                };
+                self.event(index, format!("{from} joined{account}"));
+                if is_me && self.away_notify {
+                    self.asked_who.insert(irc_lower(arg(0)));
+                    self.send(Message::new("WHO").param(arg(0)));
+                }
             }
             "PART" => {
                 let Some(index) = self.find(arg(0)) else {
@@ -615,7 +656,21 @@ impl App {
                     self.event(index, format!("{victim} was kicked by {from}{reason}"));
                 }
             }
+            "AWAY" => self.set_absent(from, !arg(0).is_empty()),
+            "ACCOUNT" => {
+                let text = match arg(0) {
+                    "*" => format!("{from} logged out"),
+                    account => format!("{from} is now logged in as {account}"),
+                };
+                // The numerics have told us about our own login.
+                for index in (1..self.buffers.len()).filter(|_| !is_me) {
+                    if self.buffers[index].members.contains_key(&irc_lower(from)) {
+                        self.event(index, &text);
+                    }
+                }
+            }
             "QUIT" => {
+                self.absent.remove(&irc_lower(from));
                 let text = format!("{from} quit{}", parenthesized(arg(0)));
                 for index in 0..self.buffers.len() {
                     if self.buffers[index]
@@ -731,6 +786,7 @@ impl App {
             verdict @ ("ACK" | "NAK") => {
                 let granted = |cap| verdict == "ACK" && arg(2).split_whitespace().any(|c| c == cap);
                 self.echo |= granted("echo-message");
+                self.away_notify |= granted("away-notify");
                 if granted("sasl") {
                     self.send(Message::new("AUTHENTICATE").param("PLAIN"));
                 } else {
@@ -871,6 +927,9 @@ impl App {
         if is_me {
             self.event(0, &text);
         }
+        if self.absent.remove(&irc_lower(from)) {
+            self.absent.insert(irc_lower(to));
+        }
         for index in 1..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             let member = buffer.members.remove(&irc_lower(from));
@@ -883,6 +942,19 @@ impl App {
             }
             if member.is_some() || conversation {
                 self.event(index, &text);
+            }
+        }
+    }
+
+    fn set_absent(&mut self, nick: &str, absent: bool) {
+        let key = irc_lower(nick);
+        if absent {
+            self.absent.insert(key);
+        } else {
+            self.absent.remove(&key);
+            // Show the next away message even if it is the same.
+            if let Some(index) = self.find(nick) {
+                self.buffers[index].away.clear();
             }
         }
     }
@@ -953,6 +1025,9 @@ impl App {
                 {
                     self.send(Message::new("NICK").param(nick));
                 }
+                if let Some(reason) = &self.away {
+                    self.send(Message::new("AWAY").trailing(reason.clone()));
+                }
                 self.join_channels();
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
@@ -983,8 +1058,36 @@ impl App {
                 None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
             },
             RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_ENDOFSTATS | RPL_ENDOFAUTOOPLIST
-            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFWHOIS | RPL_ENDOFWHO | RPL_ENDOFBANLIST
-            | RPL_ENDOFMOTD => {}
+            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST | RPL_ENDOFMOTD => {}
+            RPL_WHOREPLY if self.asked_who.contains(&irc_lower(arg(1))) => {
+                self.set_absent(arg(5), arg(6).starts_with('G'));
+            }
+            RPL_ENDOFWHO => {
+                self.asked_who.remove(&irc_lower(arg(1)));
+            }
+            // In reply to a private message. Once is enough for each reason.
+            RPL_AWAY if !self.in_whois => {
+                self.absent.insert(irc_lower(arg(1)));
+                let text = format!("{} is away: {}", arg(1), arg(2));
+                match self.find(arg(1)) {
+                    Some(index) if self.buffers[index].away == arg(2) => {}
+                    Some(index) => {
+                        self.buffers[index].away = arg(2).into();
+                        self.event(index, text);
+                    }
+                    None => self.info(self.active, text),
+                }
+            }
+            RPL_AWAY => self.info(self.active, format!("{} is away: {}", arg(1), arg(2))),
+            RPL_WHOISUSER => {
+                self.in_whois = true;
+                self.info(self.active, rest.join(" "));
+            }
+            RPL_ENDOFWHOIS => self.in_whois = false,
+            RPL_WHOISACCOUNT => {
+                let text = format!("{} is logged in as {}", arg(1), arg(2));
+                self.info(self.active, text);
+            }
             RPL_LIST => {
                 let text = format!("{} ({} users) {}", arg(1), arg(2), arg(3));
                 self.info(self.active, text);
@@ -1267,6 +1370,13 @@ impl App {
                     self.say(first, after_first, false);
                 }
                 return;
+            }
+            "/away" => {
+                self.away = (!args.is_empty()).then(|| args.to_owned());
+                match &self.away {
+                    Some(reason) => Message::new("AWAY").trailing(reason.clone()),
+                    None => Message::new("AWAY"),
+                }
             }
             "/me" if !args.is_empty() => return self.say_here(args, true),
             "/nick" if !first.is_empty() => Message::new("NICK").param(first),
@@ -1706,6 +1816,56 @@ mod tests {
     }
 
     #[test]
+    fn who_is_away() {
+        let mut app = app();
+        feed(&mut app, ":s CAP * LS :away-notify extended-join");
+        feed(&mut app, ":s CAP * ACK :away-notify extended-join");
+        feed(&mut app, ":s 001 me :Welcome");
+        app.take_outgoing();
+        feed(&mut app, ":me!u@h JOIN #c * :Me");
+        assert_eq!(sent(&mut app), ["WHO #c"]);
+        feed(&mut app, ":s 353 me = #c :me bob eve");
+        feed(&mut app, ":s 366 me #c :End");
+        let lines = app.buffers[1].lines.len();
+        feed(&mut app, ":s 352 me #c u h s bob G :0 Bob");
+        feed(&mut app, ":s 352 me #c u h s eve H@ :0 Eve");
+        feed(&mut app, ":s 315 me #c :End");
+        assert!(app.is_absent("Bob") && !app.is_absent("eve"));
+        feed(&mut app, ":eve!u@h AWAY :tea");
+        feed(&mut app, ":eve!u@h NICK eva");
+        feed(&mut app, ":bob!u@h AWAY");
+        assert!(app.is_absent("eva") && !app.is_absent("eve") && !app.is_absent("bob"));
+        assert_eq!(app.buffers[1].lines.len(), lines + 1, "only the new name");
+        feed(&mut app, ":s 352 me #c u h s bob H :0 Bob");
+        assert_eq!(last(&app, app.active).kind, LineKind::Info, "asked by hand");
+
+        feed(&mut app, ":amy!u@h JOIN #c amelia :Amy");
+        assert_eq!(last(&app, 1).text, "amy joined (logged in as amelia)");
+        feed(&mut app, ":bob!u@h ACCOUNT bobby");
+        assert_eq!(last(&app, 1).text, "bob is now logged in as bobby");
+
+        // A conversation shows each away message once.
+        enter(&mut app, "/msg eva hi");
+        let query = app.active;
+        for _ in 0..2 {
+            feed(&mut app, ":s 301 me eva :tea");
+        }
+        let shown = app.buffers[query].lines.iter();
+        assert_eq!(shown.filter(|l| l.text == "eva is away: tea").count(), 1);
+        feed(&mut app, ":eva!u@h AWAY");
+        feed(&mut app, ":s 301 me eva :tea");
+        assert_eq!(last(&app, query).text, "eva is away: tea");
+
+        // Our own status outlives the connection.
+        enter(&mut app, "/away asleep");
+        app.on_closed("gone");
+        app.on_reconnected();
+        app.take_outgoing();
+        feed(&mut app, ":s 001 me :Welcome");
+        assert!(sent(&mut app).contains(&"AWAY :asleep".to_owned()));
+    }
+
+    #[test]
     fn a_kill_or_ban_stops_reconnecting() {
         for (reason, refused) in [
             ("Killed by root: spam", true),
@@ -1737,6 +1897,8 @@ mod tests {
             ("/mode +o bob", "MODE #c +o bob"),
             ("/mode #d +i", "MODE #d +i"),
             ("/invite bob", "INVITE bob #c"),
+            ("/away out for lunch", "AWAY :out for lunch"),
+            ("/away", "AWAY"),
             ("/kill bob bad manners", "KILL bob :bad manners"),
             ("/kline", "STATS k"),
             ("/kline bob", "KLINE bob :"),

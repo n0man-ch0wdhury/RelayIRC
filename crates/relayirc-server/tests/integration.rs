@@ -1633,3 +1633,133 @@ async fn server_operators_can_release_channels() {
     root.until("366").await;
     assert_eq!(root.ask("MODE #c -r").await.params, ["#c", "-r"]);
 }
+
+// --- Presence -----------------------------------------------------------------
+
+#[tokio::test]
+async fn away_status() {
+    let server = start(config()).await;
+    let mut alice = Client::join(&server, "alice", "#c").await;
+    let mut plain = Client::join(&server, "plain", "#c").await;
+    let mut bob = Client::register(&server, "bob").await;
+    bob.ask("CAP REQ away-notify").await;
+    bob.send("JOIN #c").await;
+    bob.until("366").await;
+    plain.until("JOIN").await;
+    alice.pending().await;
+
+    assert_eq!(alice.ask("AWAY :lunch").await.command, "306");
+    let notice = bob.recv().await;
+    assert_eq!(
+        (notice.command.as_str(), nick_of(&notice)),
+        ("AWAY", "alice")
+    );
+    assert_eq!(notice.params, ["lunch"]);
+    alice.ask("AWAY :lunch").await;
+    assert!(bob.pending().await.is_empty(), "nothing changed");
+    assert!(plain.pending().await.is_empty(), "did not ask to know");
+
+    let reply = bob.ask("PRIVMSG alice :hi").await;
+    assert_eq!(reply.command, "301");
+    assert_eq!(reply.params[1..], ["alice", "lunch"]);
+    assert_eq!(alice.recv().await.command, "PRIVMSG", "still delivered");
+    bob.send("NOTICE alice :hi\r\nPRIVMSG #c :hi").await;
+    assert!(bob.pending().await.is_empty());
+    bob.send("WHOIS alice").await;
+    assert_eq!(bob.until("301").await.params[2], "lunch");
+    bob.until("318").await;
+    assert_eq!(bob.ask("WHO alice").await.params[6], "G");
+    bob.recv().await;
+    assert!(bob.ask("USERHOST alice").await.params[1].starts_with("alice=-"));
+
+    // Joining while away tells the others at once.
+    alice.pending().await;
+    alice.send("PART #c\r\nJOIN #c").await;
+    bob.until("JOIN").await;
+    assert_eq!(bob.recv().await.params, ["lunch"]);
+    alice.until("366").await;
+    assert_eq!(alice.ask("AWAY").await.command, "305");
+    let back = bob.recv().await;
+    assert_eq!((back.command.as_str(), back.params.len()), ("AWAY", 0));
+}
+
+#[tokio::test]
+async fn accounts_are_visible_to_clients_that_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    Client::create_account(&server, "alice")
+        .await
+        .send("QUIT")
+        .await;
+    let mut plain = Client::join(&server, "plain", "#c").await;
+    let mut bob = Client::register(&server, "bob").await;
+    let ack = bob
+        .ask("CAP REQ :account-notify account-tag extended-join")
+        .await;
+    assert_eq!(ack.params[1], "ACK");
+    bob.send("JOIN #c").await;
+    assert_eq!(bob.until("JOIN").await.params, ["#c", "*", "Real bob"]);
+    bob.until("366").await;
+    assert_eq!(plain.until("JOIN").await.params, ["#c"]);
+
+    // Logging in while in a channel.
+    let mut late = Client::register(&server, "late").await;
+    late.ask("CAP REQ sasl").await;
+    late.send("JOIN #c").await;
+    late.until("366").await;
+    assert_eq!(bob.recv().await.params, ["#c", "*", "Real late"]);
+    assert_eq!(late.login("alice", "password").await, "903");
+    let notice = bob.recv().await;
+    assert_eq!(
+        (notice.command.as_str(), nick_of(&notice)),
+        ("ACCOUNT", "late")
+    );
+    assert_eq!(notice.params, ["alice"]);
+
+    late.send("PRIVMSG #c :hi\r\nPART #c\r\nJOIN #c").await;
+    for command in ["PRIVMSG", "PART", "JOIN"] {
+        let message = bob.recv().await;
+        assert_eq!(message.command, command);
+        assert_eq!(message.tags.len(), 1, "{message:?}");
+        assert_eq!(
+            message.tags[0],
+            relayirc_proto::Tag::new("account", "alice")
+        );
+    }
+    plain.until("PRIVMSG").await;
+    for message in plain.pending().await {
+        assert!(message.tags.is_empty() && message.command != "ACCOUNT");
+    }
+    plain.send("PRIVMSG #c :hi").await;
+    assert!(bob.recv().await.tags.is_empty(), "not logged in");
+}
+
+#[tokio::test]
+async fn whox() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nAWAY :x").await;
+    alice.until("306").await;
+    let row = alice.ask("WHO #c %tcuhnfdar,42").await;
+    assert_eq!(row.command, "354");
+    assert_eq!(
+        row.params[1..],
+        [
+            "42",
+            "#c",
+            "~alice",
+            "127.0.0.1",
+            "alice",
+            "G@",
+            "0",
+            "alice",
+            "Real alice"
+        ]
+    );
+    assert_eq!(alice.recv().await.command, "315");
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(guest.ask("WHO guest %na").await.params[1..], ["guest", "0"]);
+    guest.recv().await;
+    assert_eq!(guest.ask("WHO guest o").await.command, "352", "plain WHO");
+}

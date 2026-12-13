@@ -226,6 +226,7 @@ impl Hub {
                 self.replay_missed(id, &key);
             }
         }
+        self.announce_login(id);
         // During registration this waits until after the welcome.
         self.grant_operator(id);
     }

@@ -89,8 +89,8 @@ impl Hub {
         channel.invited.remove(&id);
         let name = channel.name.clone();
 
-        let join = Message::new("JOIN").from(self.prefix(id)).param(&name);
-        self.broadcast_channel(&key, &join);
+        self.announce_join(id, &key, &name);
+        self.announce_if_away(id, &key);
         let mut reply = self.reply(id);
         if self.channels[&key].topic.is_some() {
             self.add_topic(&mut reply, &key);

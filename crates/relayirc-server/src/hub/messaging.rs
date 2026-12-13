@@ -62,7 +62,14 @@ impl Hub {
                     fail(self, ERR_NOSUCHNICK, &[target], "No such nick/channel");
                     continue;
                 };
-                (self.clients[&user].nick().to_owned(), vec![user])
+                let (nick, away) = {
+                    let user = &self.clients[&user];
+                    (user.nick().to_owned(), user.away.clone())
+                };
+                if let Some(reason) = away.filter(|_| loud) {
+                    self.error(id, RPL_AWAY, &[&nick], &reason);
+                }
+                (nick, vec![user])
             };
             if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
                 recipients.push(id);
@@ -79,7 +86,9 @@ impl Hub {
                     self.record(id, id_of_message, command, &irc_lower(target), text);
                 }
             }
-            if let Some(mut relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
+            if let Some(relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
+                let account = self.clients.get(&id).and_then(|c| c.account.as_deref());
+                let mut relay = relay.with_account(account);
                 self.relay(recipients, &mut relay);
             }
         }

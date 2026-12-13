@@ -14,7 +14,7 @@ A bare `\n` is also accepted. Text must be UTF-8 (`UTF8ONLY`); other messages ar
 | Line, without `message-tags` | 512 bytes, including CRLF |
 | Line, with `message-tags` | 4096 bytes in total, of which 512 for everything after the tags |
 | Nickname / username / channel name | 30 / 10 / 50 bytes |
-| Topic / kick reason | 300 / 200 bytes, then truncated |
+| Topic / kick reason / away reason | 300 / 200 / 200 bytes, then truncated |
 | Channels per client | 50 |
 | Bans per channel | 100 |
 | Targets per message | 4 |
@@ -38,6 +38,10 @@ of `[]\~`.
 | `echo-message` | Returns the client's own messages to it |
 | `multi-prefix` | Shows `@+` rather than only `@` in `NAMES` and `WHO` |
 | `batch` | Groups replayed messages |
+| `away-notify` | Sends `AWAY` when someone in a shared channel leaves or returns, and when someone joins while away |
+| `account-notify` | Sends `ACCOUNT <account>` when someone in a shared channel logs in |
+| `account-tag` | Adds an `account` tag to messages from users who are logged in, except replayed ones |
+| `extended-join` | `JOIN` includes the account, or `*`, and the real name |
 | `sasl` | Login with `AUTHENTICATE`; only `PLAIN`. Requires accounts |
 | `draft/account-registration` | The server accepts `REGISTER`. Requires accounts |
 
@@ -66,7 +70,9 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `TAGMSG <target>` | |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
-| `WHO [#channel or mask]`, `WHOIS <nick>`, `USERHOST <nick>...` | |
+| `AWAY [reason]` | Without a reason, no longer away |
+| `WHO [#channel or mask] [%fields[,token]]` | With fields, answers `354` as in WHOX |
+| `WHOIS <nick>`, `USERHOST <nick>...` | |
 | `MOTD` | |
 | `OPER` | Answers `381` to an operator, else `491`: the status comes with the account |
 | `KILL <nick> [reason]` | Server operators |
@@ -176,7 +182,9 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 004 | `RPL_MYINFO` | | 333 | `RPL_TOPICWHOTIME` |
 | 005 | `RPL_ISUPPORT` | | 341 | `RPL_INVITING` |
 | 221 | `RPL_UMODEIS` | | 352 | `RPL_WHOREPLY` |
-| 302 | `RPL_USERHOST` | | 353 | `RPL_NAMREPLY` |
+| 301 | `RPL_AWAY` | | 353 | `RPL_NAMREPLY` |
+| 302 | `RPL_USERHOST` | | 354 | `RPL_WHOSPCRPL` |
+| 305, 306 | `RPL_UNAWAY`, `RPL_NOWAWAY` | | | |
 | 311 | `RPL_WHOISUSER` | | 366 | `RPL_ENDOFNAMES` |
 | 312 | `RPL_WHOISSERVER` | | 367 | `RPL_BANLIST` |
 | 315 | `RPL_ENDOFWHO` | | 368 | `RPL_ENDOFBANLIST` |
