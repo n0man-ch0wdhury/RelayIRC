@@ -1813,8 +1813,8 @@ async fn replies_and_reactions_are_stored() {
     let long = "x".repeat(65);
     for target in ["#c", "bob"] {
         for line in [
-            format!("@+draft/reply=1;+other=x PRIVMSG {target} :an answer"),
-            format!("@+draft/reply=1;+draft/react=a\\sb TAGMSG {target}"),
+            format!("@+reply=1;+other=x PRIVMSG {target} :an answer"),
+            format!("@+reply=1;+draft/react=a\\sb TAGMSG {target}"),
             format!("@+draft/reply=1;+draft/unreact=👍 TAGMSG {target} :text"),
             // Nothing to keep.
             format!("@+typing=active TAGMSG {target}"),
@@ -1851,13 +1851,14 @@ async fn replies_and_reactions_are_stored() {
                 (&*m.command, m.params.len(), tags)
             })
             .collect();
-        let reply = ("+draft/reply", "1");
+        let reply = ("+reply", "1");
+        let draft = ("+draft/reply", "1");
         assert_eq!(
             stored,
             [
                 ("PRIVMSG", 2, vec![reply]),
                 ("TAGMSG", 1, vec![reply, ("+draft/react", "a b")]),
-                ("TAGMSG", 1, vec![reply, ("+draft/unreact", "👍")]),
+                ("TAGMSG", 1, vec![draft, ("+draft/unreact", "👍")]),
             ]
         );
         old.send(&line).await;

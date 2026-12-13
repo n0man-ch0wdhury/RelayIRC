@@ -104,6 +104,9 @@ export function build(command, ...params) {
   return [command, ...parts].join(' ');
 }
 
+/** What a message answers. The second is the name from before the standard was final. */
+const repliesTo = (tags) => tags.get('+reply') ?? tags.get('+draft/reply') ?? '';
+
 /** Puts client-only tags in front of a command. */
 function withTags(tags, line) {
   const escapes = { ';': '\\:', ' ': '\\s', '\\': '\\\\' };
@@ -510,7 +513,7 @@ export class Client {
   }
 
   react(buffer, { from, tags }) {
-    const target = tags.get('+draft/reply');
+    const target = repliesTo(tags);
     const on = tags.has('+draft/react');
     const emoji = [...clean(tags.get(on ? '+draft/react' : '+draft/unreact') ?? '')].slice(0, 16).join('');
     if (!target || !emoji) return;
@@ -543,7 +546,7 @@ export class Client {
   toggleReaction(buffer, line, emoji) {
     if (!this.canAnswer(buffer, line)) return;
     const own = this.reactionsTo(buffer, line).some((r) => r.own && r.emoji === emoji);
-    const tags = { '+draft/reply': line.msgid, [own ? '+draft/unreact' : '+draft/react']: emoji };
+    const tags = { '+reply': line.msgid, [own ? '+draft/unreact' : '+draft/react']: emoji };
     this.transmit(withTags(tags, build('TAGMSG', buffer.name)));
   }
 
@@ -815,7 +818,7 @@ export class Client {
     const stamp = new Date(tags.get('time') ?? Number.NaN);
     const kind = notice ? 'notice' : 'message';
     const own = same(from, this.nick);
-    const replyTo = tags.get('+draft/reply') ?? '';
+    const replyTo = repliesTo(tags);
     const toUs = this.answered(buffer, { replyTo })?.own;
     const line = this.line(action ? 'action' : kind, shown, {
       from: from || 'server',
@@ -1045,7 +1048,7 @@ export class Client {
     buffer.toldTyping = 0;
     for (const piece of split(text, 512 - overhead)) {
       const body = action ? `${ACTION}${piece}\x01` : piece;
-      this.transmit(withTags({ '+draft/reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
+      this.transmit(withTags({ '+reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
       replyTo = '';
       if (!this.caps.has('echo-message')) {
         this.add(buffer, action ? 'action' : 'message', piece, { from: this.nick });

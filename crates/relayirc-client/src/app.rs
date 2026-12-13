@@ -1093,7 +1093,8 @@ impl App {
             text,
             notice,
             id: tag("msgid").unwrap_or_default(),
-            reply: tag("+draft/reply").unwrap_or_default(),
+            // The second is the name from before the standard was final.
+            reply: tag("+reply").or(tag("+draft/reply")).unwrap_or_default(),
             live: tag("batch").is_none(),
         };
         self.show_text(index, &incoming);
@@ -1128,7 +1129,7 @@ impl App {
                 typing.remove(&irc_lower(from));
             }
         }
-        let Some(id) = tag("+draft/reply") else {
+        let Some(id) = tag("+reply").or(tag("+draft/reply")) else {
             return;
         };
         let (emoji, added) = match (tag("+draft/react"), tag("+draft/unreact")) {
@@ -1207,7 +1208,7 @@ impl App {
             "+draft/react"
         };
         let mut message = Message::new("TAGMSG").param(buffer.name.clone());
-        message.tags.push(Tag::new("+draft/reply", reaction.0));
+        message.tags.push(Tag::new("+reply", reaction.0));
         message.tags.push(Tag::new(key, reaction.1));
         self.send(message);
     }
@@ -1970,7 +1971,7 @@ impl App {
             // Only the first part is the answer.
             let reply = std::mem::take(&mut reply);
             if !reply.is_empty() {
-                message.tags.push(Tag::new("+draft/reply", reply));
+                message.tags.push(Tag::new("+reply", reply));
             }
             if message.encode().is_err() {
                 return self.error(format!("Cannot send to '{target}'"));
@@ -2527,14 +2528,14 @@ mod tests {
         feed(&mut app, "@msgid=1 :me!u@h PRIVMSG #c :first");
         feed(&mut app, "@msgid=2 :alice!u@h PRIVMSG #c :second");
         app.tell_typing = false;
-        let react = "@+draft/reply=2;+draft/react=👍 TAGMSG #c";
+        let react = "@+reply=2;+draft/react=👍 TAGMSG #c";
         assert_eq!(enter(&mut app, "/react 👍"), [react]);
         feed(&mut app, &react.replace(" TAG", " :me!u@h TAG"));
         assert_eq!(last(&app, 1).text, "me reacted 👍 to alice: second");
         let undo = react.replace("react", "unreact");
         assert_eq!(enter(&mut app, "/react 👍 alice"), [undo]);
         let sent = enter(&mut app, &format!("/reply alice {}", "y ".repeat(300)));
-        assert!(sent[0].starts_with("@+draft/reply=2 PRIVMSG #c :y"));
+        assert!(sent[0].starts_with("@+reply=2 PRIVMSG #c :y"));
         assert!(sent[1].starts_with("PRIVMSG #c :y"));
         assert!(enter(&mut app, "/reply nobody hm").is_empty());
 

@@ -7,7 +7,7 @@ pub const MAX_TARGETS: usize = 4;
 
 /// Client-only tags that are stored with a message. Others, such as `+typing`,
 /// only matter at the time.
-const STORED_TAGS: [&str; 3] = ["+draft/reply", "+draft/react", "+draft/unreact"];
+const STORED_TAGS: [&str; 4] = ["+reply", "+draft/reply", "+draft/react", "+draft/unreact"];
 /// Longer ones are passed on but not stored, in bytes.
 const MAX_STORED_TAG: usize = 64;
 
@@ -18,6 +18,12 @@ fn tags_to_store(tags: &[Tag]) -> Vec<Tag> {
         .filter(|tag| (1..=MAX_STORED_TAG).contains(&tag.value.len()))
         .cloned()
         .collect()
+}
+
+/// Whether these tags alone are worth storing: a reaction, and to what.
+fn is_reaction(tags: &[Tag]) -> bool {
+    let has = |suffix| tags.iter().any(|tag| tag.key.ends_with(suffix));
+    has("reply") && has("react")
 }
 
 impl Hub {
@@ -47,8 +53,7 @@ impl Hub {
         let stored_tags = tags_to_store(&client_tags);
         // What to store. Without text, only reactions are worth it, which say what
         // they are about.
-        let is_reaction = stored_tags.len() > 1 && stored_tags[0].key == STORED_TAGS[0];
-        let content = text.or((tag_only && is_reaction).then_some(""));
+        let content = text.or((tag_only && is_reaction(&stored_tags)).then_some(""));
         if loud && let Some(user) = self.identity_mut(id) {
             user.last_spoke = Instant::now();
         }

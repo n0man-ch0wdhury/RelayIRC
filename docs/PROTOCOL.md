@@ -214,19 +214,20 @@ capability.
 
 ### Replies, reactions and typing
 
-All client-only tags are relayed. These follow IRCv3 drafts and are used by the included clients:
+All client-only tags are relayed. `+reply` and `+typing` are IRCv3 standards and reactions a draft. They are used by the included clients:
 
 ```text
-C: @+draft/reply=1767268800000000 PRIVMSG #lobby :in ten minutes
-C: @+draft/reply=1767268800000000;+draft/react=👍 TAGMSG #lobby
-C: @+draft/reply=1767268800000000;+draft/unreact=👍 TAGMSG #lobby
+C: @+reply=1767268800000000 PRIVMSG #lobby :in ten minutes
+C: @+reply=1767268800000000;+draft/react=👍 TAGMSG #lobby
+C: @+reply=1767268800000000;+draft/unreact=👍 TAGMSG #lobby
 C: @+typing=active TAGMSG #lobby
 ```
 
-`+draft/reply`, `+draft/react` and `+draft/unreact` are stored with a message if their values have at most
-64 bytes. A `TAGMSG` is stored only if it has `+draft/reply` and one of the other two. It is replayed to
+`+reply`, `+draft/react` and `+draft/unreact` are stored with a message if their values have at most
+64 bytes. A `TAGMSG` is stored only if it has `+reply` and one of the other two. It is replayed to
 clients with `draft/event-playback`, with its `msgid`; the newest one for each person and emoji counts. The
-server does not check that the message answered exists.
+server does not check that the message answered exists. `+draft/reply`, the older name of `+reply`, is treated
+the same, and the included clients understand both.
 
 ## Server operators
 
