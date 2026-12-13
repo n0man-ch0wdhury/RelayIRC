@@ -53,6 +53,10 @@ impl Hub {
                     continue;
                 };
                 if !channel.can_speak(sender, &self.hostmask(id)) {
+                    if !self.can_see(id, channel) {
+                        fail(self, ERR_NOSUCHCHANNEL, &[target], "No such channel");
+                        continue;
+                    }
                     fail(
                         self,
                         ERR_CANNOTSENDTOCHAN,

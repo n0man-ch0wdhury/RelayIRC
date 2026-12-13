@@ -713,10 +713,20 @@ impl Hub {
             .filter(|user| self.users.get(user).is_some_and(|u| u.registered))
     }
 
-    /// Checks that the channel exists, sending 403 if not.
+    /// Whether a client may know that a channel exists.
+    fn can_see(&self, id: ClientId, channel: &Channel) -> bool {
+        !channel.modes.secret
+            || self
+                .user_id(id)
+                .is_some_and(|user| channel.members.contains_key(&user))
+            || self.is_server_operator(id)
+    }
+
+    /// Checks that the channel exists, as far as the client may know, sending
+    /// 403 if not.
     fn require_channel(&mut self, id: ClientId, name: &str) -> Option<String> {
         let key = irc_lower(name);
-        if self.channels.contains_key(&key) {
+        if self.channels.get(&key).is_some_and(|c| self.can_see(id, c)) {
             Some(key)
         } else {
             self.error(id, ERR_NOSUCHCHANNEL, &[name], "No such channel");

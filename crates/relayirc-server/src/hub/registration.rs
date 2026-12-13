@@ -285,9 +285,9 @@ impl Hub {
         let optional = |on: bool, letters: &'static str| if on { letters } else { "" };
         let (a, r) = (optional(owners, "a"), optional(owners, "r"));
         let (d, h) = (optional(history, "D"), optional(history, "H"));
-        let modes = format!("{d}{h}{a}bimno{r}tv");
+        let modes = format!("{d}{h}{a}bimno{r}stv");
         // Lists, then modes with a parameter always, when set, and never.
-        let groups = format!("CHANMODES={a}b,,{h},{d}imn{r}t");
+        let groups = format!("CHANMODES={a}b,,{h},{d}imn{r}st");
         reply.numeric(RPL_MYINFO, &[server_name, version, "io", &modes], None);
         for tokens in [
             vec![

@@ -51,6 +51,8 @@ pub struct Modes {
     pub moderated: bool,
     /// `+n`: only members may speak.
     pub no_external: bool,
+    /// `+s`: hidden from those who are not in it.
+    pub secret: bool,
     /// `+t`: only operators may change the topic.
     pub topic_lock: bool,
     /// `+D`: kept messages are deleted once every member has them.
@@ -64,6 +66,7 @@ impl Modes {
             'i' => Some(&mut self.invite_only),
             'm' => Some(&mut self.moderated),
             'n' => Some(&mut self.no_external),
+            's' => Some(&mut self.secret),
             't' => Some(&mut self.topic_lock),
             'D' => Some(&mut self.until_seen),
             _ => None,
@@ -79,6 +82,7 @@ impl std::fmt::Display for Modes {
             (self.invite_only, "i"),
             (self.moderated, "m"),
             (self.no_external, "n"),
+            (self.secret, "s"),
             (self.topic_lock, "t"),
         ] {
             if set {
@@ -141,6 +145,7 @@ impl Channel {
                 invite_only: false,
                 moderated: false,
                 no_external: true,
+                secret: false,
                 topic_lock: true,
                 until_seen: false,
             },

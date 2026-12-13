@@ -473,6 +473,50 @@ async fn kick_requires_operator() {
 }
 
 #[tokio::test]
+async fn secret_channels_are_hidden_from_outsiders() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#den").await;
+    op.send("TOPIC #den :plans\r\nMODE #den +s").await;
+    op.until("MODE").await;
+    let mut eve = Client::register(&server, "eve").await;
+    for (line, last) in [("LIST", "323"), ("LIST #den", "323"), ("WHO #den", "315")] {
+        assert_eq!(
+            eve.ask(line).await.command,
+            if last == "323" { "321" } else { last }
+        );
+        eve.pending().await;
+    }
+    eve.send("LIST\r\nWHOIS op").await;
+    let seen = summary(&eve.pending().await).join("\n");
+    assert!(!seen.contains("#den"), "{seen}");
+    assert_eq!(eve.ask("NAMES #den").await.command, "366");
+    for line in [
+        "TOPIC #den",
+        "MODE #den",
+        "MODE #den b",
+        "PART #den",
+        "KICK #den op",
+        "INVITE eve #den",
+        "PRIVMSG #den :hi",
+    ] {
+        let hidden = eve.ask(line).await;
+        // The same answer as for a channel that does not exist.
+        let absent = eve.ask(&line.replace("den", "nil")).await;
+        assert_eq!(hidden.command, "403", "{line}");
+        assert_eq!(hidden.params[2..], absent.params[2..]);
+    }
+
+    // It can still be joined by those who know of it, and then seen.
+    eve.send("JOIN #den").await;
+    assert_eq!(eve.until("353").await.params[1], "@");
+    eve.until("366").await;
+    assert_eq!(eve.ask("MODE #den").await.params[2], "+nst");
+    eve.recv().await;
+    eve.send("WHOIS op").await;
+    assert_eq!(eve.until("319").await.params[2], "@#den");
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

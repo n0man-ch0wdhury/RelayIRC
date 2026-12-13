@@ -237,7 +237,7 @@ impl Registry {
 }
 
 /// The simple modes kept here. `D` belongs to the history settings.
-const SAVED_MODES: [char; 4] = ['i', 'm', 'n', 't'];
+const SAVED_MODES: [char; 5] = ['i', 'm', 'n', 's', 't'];
 
 fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
     let mut channels = HashMap::new();
