@@ -1,21 +1,30 @@
-//! What moderators decide, kept across restarts: server bans.
+//! What moderators decide, kept across restarts: server bans and registered
+//! channels.
 //!
 //! As with history, the hub works from memory and a thread of its own writes
 //! the changes to SQLite.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use anyhow::Result;
+use relayirc_proto::irc_lower;
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
+use crate::channel::{Ban, Channel, Ownership, Topic};
 use crate::database;
 use crate::network::Network;
 
 pub const MAX_SERVER_BANS: usize = 10_000;
+/// Channels one account may own.
+pub const MAX_CHANNELS_PER_OWNER: usize = 20;
+/// Registered channels that nobody has used for this long are released.
+const CHANNEL_LIFETIME: Duration = Duration::from_secs(90 * 24 * 3600);
+const SECONDS_PER_DAY: i64 = 24 * 3600;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 1024;
 
@@ -35,14 +44,32 @@ impl ServerBan {
     }
 }
 
+/// A registered channel as it is when nobody is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Registered {
+    name: String,
+    ownership: Ownership,
+    created_at: i64,
+    /// The simple modes as letters.
+    modes: String,
+    topic: Option<Topic>,
+    bans: Vec<Ban>,
+    used: i64,
+}
+
 #[derive(Debug)]
 enum Save {
+    Channel(String, Box<Registered>),
+    Used(String, i64),
+    DropChannel(String),
     Ban(Network, ServerBan),
     Unban(Network),
 }
 
 pub struct Registry {
     bans: HashMap<Network, ServerBan>,
+    /// By case-folded name.
+    channels: HashMap<String, Registered>,
     saves: mpsc::Sender<Save>,
 }
 
@@ -69,8 +96,14 @@ impl Registry {
         }
         drop(rows);
         drop(query);
+        let channels = load_channels(&db)?;
         let (saves, writer) = database::start_writer(db, SAVE_QUEUE, write);
-        Ok((Self { bans, saves }, writer))
+        let registry = Self {
+            bans,
+            channels,
+            saves,
+        };
+        Ok((registry, writer))
     }
 
     fn save(&self, save: Save) {
@@ -110,12 +143,85 @@ impl Registry {
     pub fn bans(&self, now: i64) -> Vec<(Network, &ServerBan)> {
         let current = self.bans.iter().filter(|(_, ban)| ban.is_current(now));
         let mut bans: Vec<_> = current.map(|(network, ban)| (*network, ban)).collect();
-        bans.sort_by_key(|(_, ban)| ban.set_at);
+        bans.sort_by_key(|(network, ban)| (ban.set_at, network.to_string()));
         bans
     }
 
-    /// Forgets what is out of date.
-    pub fn sweep(&mut self, now: i64) {
+    pub fn is_registered(&self, key: &str) -> bool {
+        self.channels.contains_key(key)
+    }
+
+    /// How many channels an account owns.
+    pub fn owned_by(&self, account: &str) -> usize {
+        self.channels
+            .values()
+            .filter(|channel| channel.ownership.is_owner(account))
+            .count()
+    }
+
+    /// Restores a registered channel's state into a new, empty one.
+    pub fn restore(&self, key: &str, channel: &mut Channel) {
+        let Some(saved) = self.channels.get(key) else {
+            return;
+        };
+        channel.name.clone_from(&saved.name);
+        channel.created_at = saved.created_at;
+        channel.ownership = Some(saved.ownership.clone());
+        channel.topic.clone_from(&saved.topic);
+        channel.bans.clone_from(&saved.bans);
+        for letter in SAVED_MODES {
+            if let Some(flag) = channel.modes.flag_mut(letter) {
+                *flag = saved.modes.contains(letter);
+            }
+        }
+    }
+
+    /// Stores the state of a channel, or forgets it if it is not registered.
+    pub fn store(&mut self, channel: &Channel, now: i64) {
+        let key = irc_lower(&channel.name);
+        let Some(ownership) = channel.ownership.clone() else {
+            if self.channels.remove(&key).is_some() {
+                self.save(Save::DropChannel(key));
+            }
+            return;
+        };
+        let mut modes = channel.modes;
+        let saved = Registered {
+            name: channel.name.clone(),
+            ownership,
+            created_at: channel.created_at,
+            modes: SAVED_MODES
+                .into_iter()
+                .filter(|&letter| modes.flag_mut(letter).is_some_and(|on| *on))
+                .collect(),
+            topic: channel.topic.clone(),
+            bans: channel.bans.clone(),
+            used: now,
+        };
+        self.channels.insert(key.clone(), saved.clone());
+        self.save(Save::Channel(key, saved.into()));
+    }
+
+    /// Forgets what is out of date. `in_use` tells which channels exist.
+    pub fn sweep(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
+        let mut saves = Vec::new();
+        self.channels.retain(|key, channel| {
+            if in_use(key) {
+                if channel.used / SECONDS_PER_DAY != now / SECONDS_PER_DAY {
+                    channel.used = now;
+                    saves.push(Save::Used(key.clone(), now));
+                }
+                return true;
+            }
+            let keep = channel.used > now.saturating_sub(CHANNEL_LIFETIME.as_secs() as i64);
+            if !keep {
+                saves.push(Save::DropChannel(key.clone()));
+            }
+            keep
+        });
+        for save in saves {
+            self.save(save);
+        }
         let expired: Vec<Network> = self
             .bans
             .iter()
@@ -128,8 +234,112 @@ impl Registry {
     }
 }
 
+/// The simple modes kept here. `D` belongs to the history settings.
+const SAVED_MODES: [char; 4] = ['i', 'm', 'n', 't'];
+
+fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
+    let mut channels = HashMap::new();
+    let mut query = db.prepare(
+        "SELECT channel, name, owner, created_at, modes, topic, topic_by, topic_at, used
+         FROM channels",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let topic = match (row.get(5)?, row.get(6)?, row.get(7)?) {
+            (Some(text), Some(set_by), Some(set_at)) => Some(Topic {
+                text,
+                set_by,
+                set_at,
+            }),
+            _ => None,
+        };
+        let channel = Registered {
+            name: row.get(1)?,
+            ownership: Ownership {
+                owner: row.get(2)?,
+                operators: Vec::new(),
+            },
+            created_at: row.get(3)?,
+            modes: row.get(4)?,
+            topic,
+            bans: Vec::new(),
+            used: row.get(8)?,
+        };
+        channels.insert(row.get::<_, String>(0)?, channel);
+    }
+    let mut query = db.prepare("SELECT channel, account FROM channel_operators ORDER BY rowid")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(channel) = channels.get_mut(&row.get::<_, String>(0)?) {
+            channel.ownership.operators.push(row.get(1)?);
+        }
+    }
+    let mut query =
+        db.prepare("SELECT channel, mask, set_by, set_at FROM channel_bans ORDER BY rowid")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(channel) = channels.get_mut(&row.get::<_, String>(0)?) {
+            channel.bans.push(Ban {
+                mask: row.get(1)?,
+                set_by: row.get(2)?,
+                set_at: row.get(3)?,
+            });
+        }
+    }
+    Ok(channels)
+}
+
+fn drop_channel(tx: &Transaction, key: &str) -> Result<()> {
+    for delete in [
+        "DELETE FROM channels WHERE channel = ?1",
+        "DELETE FROM channel_operators WHERE channel = ?1",
+        "DELETE FROM channel_bans WHERE channel = ?1",
+    ] {
+        tx.prepare_cached(delete)?.execute([key])?;
+    }
+    Ok(())
+}
+
 fn write(tx: &Transaction, save: &Save) -> Result<()> {
     match save {
+        Save::Channel(key, channel) => {
+            drop_channel(tx, key)?;
+            let topic = channel.topic.as_ref();
+            tx.prepare_cached(
+                "INSERT INTO channels (channel, name, owner, created_at, modes,
+                                       topic, topic_by, topic_at, used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute(params![
+                key,
+                channel.name,
+                channel.ownership.owner,
+                channel.created_at,
+                channel.modes,
+                topic.map(|t| &t.text),
+                topic.map(|t| &t.set_by),
+                topic.map(|t| t.set_at),
+                channel.used
+            ])?;
+            for account in &channel.ownership.operators {
+                tx.prepare_cached(
+                    "INSERT INTO channel_operators (channel, account) VALUES (?1, ?2)",
+                )?
+                .execute([key, account])?;
+            }
+            for ban in &channel.bans {
+                tx.prepare_cached(
+                    "INSERT INTO channel_bans (channel, mask, set_by, set_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(params![key, ban.mask, ban.set_by, ban.set_at])?;
+            }
+        }
+        Save::Used(key, now) => {
+            tx.prepare_cached("UPDATE channels SET used = ?2 WHERE channel = ?1")?
+                .execute(params![key, now])?;
+        }
+        Save::DropChannel(key) => drop_channel(tx, key)?,
         Save::Ban(network, ban) => {
             tx.prepare_cached(
                 "REPLACE INTO server_bans (network, reason, set_by, set_at, expires)
@@ -184,7 +394,59 @@ mod tests {
         assert_eq!(banned(&registry, "::1", 100), None);
         assert_eq!(banned(&registry, "10.0.0.1", 50), None);
         assert_eq!(registry.bans(50)[0].0, network("::1"), "oldest first");
-        registry.sweep(100);
+        registry.sweep(100, |_| false);
         assert_eq!(registry.bans.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registered_channels_survive_until_unused_for_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || database::open(&dir.path().join("irc.db")).unwrap();
+        let (mut registry, writer) = Registry::start(open()).unwrap();
+        let mut channel = Channel::new("#Cool", 5);
+        channel.ownership = Some(Ownership {
+            owner: "Alice".into(),
+            operators: vec!["zed".into(), "bob".into()],
+        });
+        channel.topic = Some(Topic {
+            text: "hi".into(),
+            set_by: "a!b@c".into(),
+            set_at: 6,
+        });
+        channel.modes.invite_only = true;
+        channel.modes.no_external = false;
+        for mask in ["z!*@*", "a!*@*"] {
+            channel.bans.push(Ban {
+                mask: mask.into(),
+                set_by: "a!b@c".into(),
+                set_at: 7,
+            });
+        }
+        registry.store(&channel, 10);
+        registry.store(&channel, 10);
+        assert_eq!(registry.owned_by("alice"), 1);
+        drop(registry);
+        writer.await.unwrap();
+
+        let (mut registry, writer) = Registry::start(open()).unwrap();
+        let mut restored = Channel::new("#cool", 99);
+        registry.restore("#cool", &mut restored);
+        assert_eq!(format!("{restored:?}"), format!("{channel:?}"));
+
+        let lifetime = CHANNEL_LIFETIME.as_secs() as i64;
+        registry.sweep(lifetime, |_| true);
+        registry.sweep(lifetime * 2 - 1, |_| false);
+        assert!(registry.is_registered("#cool"));
+        registry.sweep(lifetime * 2, |_| false);
+        assert!(!registry.is_registered("#cool"));
+        drop(registry);
+        writer.await.unwrap();
+        let (registry, _) = Registry::start(open()).unwrap();
+        assert!(registry.channels.is_empty());
+        for table in ["channels", "channel_operators", "channel_bans"] {
+            let count = format!("SELECT count(*) FROM {table}");
+            let rows: i64 = open().query_row(&count, [], |row| row.get(0)).unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
     }
 }

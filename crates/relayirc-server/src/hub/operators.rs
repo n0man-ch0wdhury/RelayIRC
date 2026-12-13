@@ -83,7 +83,8 @@ impl Hub {
 
     pub(super) fn sweep_registry(&mut self) {
         if let Some(registry) = &mut self.registry {
-            registry.sweep(Utc::now().timestamp());
+            let in_use = |key: &str| self.channels.contains_key(key);
+            registry.sweep(Utc::now().timestamp(), in_use);
         }
     }
 

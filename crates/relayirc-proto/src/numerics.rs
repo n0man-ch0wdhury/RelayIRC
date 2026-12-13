@@ -76,3 +76,5 @@ pub const ERR_SASLTOOLONG: u16 = 905;
 pub const ERR_SASLABORTED: u16 = 906;
 pub const ERR_SASLALREADY: u16 = 907;
 pub const RPL_SASLMECHS: u16 = 908;
+pub const RPL_AUTOOPLIST: u16 = 910;
+pub const RPL_ENDOFAUTOOPLIST: u16 = 911;

@@ -14,7 +14,7 @@ const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -57,6 +57,30 @@ const MIGRATIONS: [&str; 5] = [
         set_by  TEXT NOT NULL,    -- account
         set_at  INTEGER NOT NULL, -- Unix seconds
         expires INTEGER           -- Unix seconds; NULL is never
+    ) STRICT;",
+    // Registered channels. All names of accounts and times are as above.
+    "CREATE TABLE channels (
+        channel    TEXT PRIMARY KEY, -- case-folded name
+        name       TEXT NOT NULL,
+        owner      TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        modes      TEXT NOT NULL,    -- letters
+        topic      TEXT,
+        topic_by   TEXT,
+        topic_at   INTEGER,
+        used       INTEGER NOT NULL  -- to within a day
+    ) STRICT;
+    CREATE TABLE channel_operators (
+        channel TEXT NOT NULL,
+        account TEXT NOT NULL,
+        PRIMARY KEY (channel, account)
+    ) STRICT;
+    CREATE TABLE channel_bans (
+        channel TEXT NOT NULL,
+        mask    TEXT NOT NULL,
+        set_by  TEXT NOT NULL,
+        set_at  INTEGER NOT NULL,
+        PRIMARY KEY (channel, mask)
     ) STRICT;",
 ];
 

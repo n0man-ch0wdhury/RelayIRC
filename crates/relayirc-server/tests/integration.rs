@@ -1501,8 +1501,9 @@ async fn server_bans_disconnect_and_keep_out() {
     }
     let mut root = log_in(&server, "root").await;
     root.until("381").await;
-    let entry = root.ask("STATS k").await;
-    assert_eq!(entry.params[2], "127.9.0.1");
+    root.send("STATS k").await;
+    let entries = [root.recv().await, root.recv().await];
+    let entry = entries.iter().find(|e| e.params[2] == "127.9.0.1").unwrap();
     assert!(entry.params[3].ends_with(", by root: spam"), "{entry:?}");
     root.until("219").await;
     let gone = root.ask("UNKLINE 127.9.0.1").await;
@@ -1511,4 +1512,102 @@ async fn server_bans_disconnect_and_keep_out() {
     assert!(none.params[1].starts_with("There is no ban"));
     let mut back = connect_from(&server, "127.9.0.1").await;
     assert_eq!(back.ask("PING x").await.command, "PONG");
+}
+
+#[tokio::test]
+async fn registered_channels_belong_to_their_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut guest = Client::join(&server, "guest", "#Den").await;
+    assert_eq!(guest.ask("MODE #den +r").await.command, "NOTICE");
+    guest.send("PART #den").await;
+    guest.until("PART").await;
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    alice.send("JOIN #den").await;
+    alice.until("366").await;
+    assert_eq!(alice.ask("MODE #den +a bob").await.command, "NOTICE");
+    assert_eq!(alice.ask("MODE #den +r").await.params, ["#den", "+r"]);
+    assert_eq!(alice.ask("MODE #den +a nobody").await.command, "401");
+    assert_eq!(
+        alice.ask("MODE #den +a bob").await.params[1..],
+        ["+a", "bob"]
+    );
+    alice.ask("MODE #den +ib guest").await;
+    alice.ask("TOPIC #den :private").await;
+    assert_eq!(alice.ask("MODE #den").await.params[2], "+intrH");
+    alice.recv().await;
+
+    // A permanent operator gets in and is one, but does not own the channel.
+    bob.send("JOIN #den").await;
+    assert_eq!(bob.until("332").await.params[2], "private");
+    assert_eq!(bob.until("353").await.params[3], "@alice @bob");
+    bob.until("366").await;
+    alice.until("JOIN").await;
+    assert_eq!(bob.ask("MODE #den -r").await.command, "482");
+    assert_eq!(bob.ask("MODE #den -a bob").await.command, "482");
+    // Nor can one get rid of the owner.
+    bob.send("MODE #den -o alice").await;
+    bob.until("MODE").await;
+    alice.until("MODE").await;
+    assert_eq!(alice.ask("MODE #den +o alice").await.params[1], "+o");
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    // Empty, and after a restart, it is still the same channel.
+    let server = start_with_accounts(&dir).await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(guest.ask("JOIN #den").await.command, "474");
+    let mut other = Client::register(&server, "other").await;
+    assert_eq!(other.ask("JOIN #den").await.command, "473");
+    assert_eq!(other.ask("MODE #den").await.command, "403", "left no trace");
+    let mut alice = log_in(&server, "alice").await;
+    alice.send("JOIN #den").await;
+    assert_eq!(alice.until("353").await.params[3], "@alice");
+    alice.until("366").await;
+    alice.ask("MODE #den -i").await;
+    alice.send("MODE #den +a").await;
+    assert_eq!(alice.recv().await.params[2..], ["alice", "owner"]);
+    assert_eq!(alice.recv().await.params[2..], ["bob", "operator"]);
+    alice.recv().await;
+
+    // Without the owner, the first to come is not made an operator.
+    alice.send("PART #den").await;
+    alice.until("PART").await;
+    other.send("JOIN #den").await;
+    assert_eq!(other.until("353").await.params[3], "other");
+    other.until("366").await;
+    assert_eq!(other.ask("MODE #den -t").await.command, "482");
+
+    // Logging in while already in the channel counts as well.
+    let mut late = Client::connect(&server).await;
+    late.ask("CAP REQ sasl").await;
+    late.send("NICK late\r\nUSER u 0 * :u\r\nCAP END\r\nJOIN #den")
+        .await;
+    late.until("366").await;
+    other.until("JOIN").await;
+    late.login("alice", "password").await;
+    late.until("903").await;
+    assert_eq!(other.recv().await.params, ["#den", "+o", "late"]);
+
+    assert_eq!(late.ask("MODE #den -r").await.params[1], "-r");
+    late.send("PART #den").await;
+    other.until("PART").await;
+    other.send("PART #den\r\nJOIN #den").await;
+    assert_eq!(other.until("353").await.params[3], "@other", "released");
+}
+
+#[tokio::test]
+async fn server_operators_can_release_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nMODE #c +ri").await;
+    alice.until("MODE").await;
+    let mut root = log_in(&server, "root").await;
+    root.until("381").await;
+    root.send("JOIN #c").await;
+    root.until("366").await;
+    assert_eq!(root.ask("MODE #c -r").await.params, ["#c", "-r"]);
 }

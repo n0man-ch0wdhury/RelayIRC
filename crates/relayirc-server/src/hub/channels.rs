@@ -49,7 +49,29 @@ impl Hub {
             let text = "You have joined too many channels";
             return self.error(id, ERR_TOOMANYCHANNELS, &[name], text);
         }
-        if let Some(Err(denied)) = self.channels.get(&key).map(|c| c.check_join(id, &hostmask)) {
+        // A registered channel has its rules even while nobody is in it.
+        if !self.channels.contains_key(&key) {
+            let mut channel = Channel::new(name, Utc::now().timestamp());
+            self.apply_settings(&key, &mut channel);
+            if let Some(registry) = &self.registry {
+                registry.restore(&key, &mut channel);
+            }
+            self.channels.insert(key.clone(), channel);
+        }
+        let standing = self.has_standing(id, &key);
+        let exempt = standing || self.is_server_operator(id);
+        let (Some(channel), Some(client)) =
+            (self.channels.get_mut(&key), self.clients.get_mut(&id))
+        else {
+            return;
+        };
+        let empty = channel.members.is_empty();
+        if let Err(denied) = channel.check_join(id, &hostmask)
+            && !exempt
+        {
+            if empty {
+                self.channels.remove(&key);
+            }
             let (code, text) = match denied {
                 JoinDenied::InviteOnly => (ERR_INVITEONLYCHAN, "Cannot join channel (+i)"),
                 JoinDenied::Banned => (ERR_BANNEDFROMCHAN, "Cannot join channel (+b)"),
@@ -59,17 +81,8 @@ impl Hub {
 
         client.channels.insert(key.clone());
         client.invites.remove(&key);
-        if !self.channels.contains_key(&key) {
-            let mut channel = Channel::new(name, Utc::now().timestamp());
-            self.apply_settings(&key, &mut channel);
-            self.channels.insert(key.clone(), channel);
-        }
-        let Some(channel) = self.channels.get_mut(&key) else {
-            return;
-        };
-        let first = channel.members.is_empty();
         let member = Member {
-            op: first,
+            op: standing || empty && channel.ownership.is_none(),
             voice: false,
         };
         channel.members.insert(id, member);
@@ -159,6 +172,7 @@ impl Hub {
         });
         let change = change.from(self.prefix(id));
         self.announce(id, &key, &change);
+        self.save_channel(&key);
     }
 
     pub(super) fn kick(&mut self, id: ClientId, args: &[String]) {
@@ -308,7 +322,13 @@ impl Hub {
             }
             return;
         };
-        // Anyone may read the ban list.
+        // Anyone may read the lists.
+        if params.is_empty() && matches!(letters.as_str(), "a" | "+a") && self.registry.is_some() {
+            if let Some(key) = self.require_channel(id, name) {
+                self.send_permanent_operators(id, &key);
+            }
+            return;
+        }
         if params.is_empty() && matches!(letters.as_str(), "b" | "+b") {
             if let Some(key) = self.require_channel(id, name) {
                 self.send_bans(id, &key);
@@ -335,7 +355,16 @@ impl Hub {
                         None
                     }
                 },
-                // Not modes at all on a server without history.
+                // Not modes at all on a server without accounts, or history.
+                'a' | 'r' if self.registry.is_none() => self.unknown_mode(id, letter),
+                'r' => self.set_registered(id, &key, adding),
+                'a' => match params.next() {
+                    Some(account) => self.set_permanent_operator(id, &key, adding, account),
+                    None => {
+                        self.send_permanent_operators(id, &key);
+                        None
+                    }
+                },
                 'H' | 'D' if self.history.is_none() => self.unknown_mode(id, letter),
                 'H' if !adding => self
                     .channels
@@ -396,6 +425,7 @@ impl Hub {
             change = change.param(param);
         }
         self.announce(id, &key, &change);
+        self.save_channel(&key);
         if keeps {
             self.save_settings(id, &key);
         }

@@ -12,6 +12,7 @@ mod channels;
 mod history;
 mod messaging;
 mod operators;
+mod ownership;
 mod queries;
 mod registration;
 
@@ -622,7 +623,7 @@ impl Hub {
     /// server, and otherwise sends 403, 442 or 482.
     fn require_operator(&mut self, id: ClientId, name: &str) -> Option<String> {
         let key = self.require_presence(id, name)?;
-        if self.channels[&key].is_op(id) {
+        if self.channels[&key].is_op(id) || self.has_standing(id, &key) {
             Some(key)
         } else if self.is_server_operator(id) {
             info!(

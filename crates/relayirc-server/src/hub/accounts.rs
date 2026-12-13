@@ -222,6 +222,7 @@ impl Hub {
             client.account = Some(name);
             let channels: Vec<String> = client.channels.iter().cloned().collect();
             for key in channels {
+                self.restore_standing(id, &key);
                 self.replay_missed(id, &key);
             }
         }
