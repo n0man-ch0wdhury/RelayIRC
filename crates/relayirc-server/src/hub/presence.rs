@@ -2,6 +2,7 @@
 //! they are logged in to.
 
 use super::*;
+use crate::hub::registration::MAX_REALNAME_LEN;
 use relayirc_proto::truncate_utf8;
 
 pub const MAX_AWAY_LEN: usize = 200;
@@ -122,8 +123,37 @@ impl Hub {
         self.broadcast(audience, &notice);
     }
 
+    /// `SETNAME <realname>`. Answered only with the capability, as older clients
+    /// expect silence.
+    pub(super) fn set_name(&mut self, id: ClientId, args: &[String]) {
+        let name = args.first().map_or("", |name| name.trim());
+        let answer = self.clients.get(&id).is_some_and(|c| c.caps.setname);
+        if name.is_empty() || name.len() > MAX_REALNAME_LEN {
+            if answer {
+                let fail = Message::new("FAIL")
+                    .from(Prefix::server(&self.config.server_name))
+                    .param("SETNAME")
+                    .param("INVALID_REALNAME")
+                    .trailing(format!("Your name must have 1 to {MAX_REALNAME_LEN} bytes"));
+                let mut reply = self.reply(id);
+                reply.message(&fail);
+                self.send(id, reply);
+            }
+            return;
+        }
+        let (Some(own), Some(user)) = (self.user_id(id), self.identity_mut(id)) else {
+            return;
+        };
+        user.realname = name.into();
+        let notice = Message::new("SETNAME").from(user.prefix()).trailing(name);
+        let mut audience = self.peers(own);
+        audience.insert(own);
+        let audience = self.with_cap(self.devices(&audience), |caps| caps.setname);
+        self.broadcast(audience, &notice);
+    }
+
     /// Those of the given clients that have a capability.
-    fn with_cap(
+    pub(super) fn with_cap(
         &self,
         ids: impl IntoIterator<Item = ClientId>,
         has: impl Fn(Caps) -> bool,

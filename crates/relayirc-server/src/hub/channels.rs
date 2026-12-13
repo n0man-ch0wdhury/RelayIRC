@@ -108,7 +108,10 @@ impl Hub {
             if channel.topic.is_some() {
                 self.add_topic(reply, key);
             }
-            self.add_names(reply, id, &channel.name);
+            let wanted = |c: &Client| !c.caps.no_implicit_names;
+            if self.clients.get(&id).is_some_and(wanted) {
+                self.add_names(reply, id, &channel.name);
+            }
         }
     }
 
@@ -252,14 +255,17 @@ impl Hub {
             return self.error(id, ERR_USERONCHANNEL, &[nick, name], text);
         }
         channel.invited.insert(target);
-        invitee.invites.insert(key);
+        invitee.invites.insert(key.clone());
         let (nick, name) = (invitee.nick().to_owned(), channel.name.clone());
         self.numeric(id, RPL_INVITING, &[&nick, &name], None);
         let invite = Message::new("INVITE")
             .from(self.prefix(id))
             .param(nick)
             .param(name);
-        self.broadcast(self.devices([&target]), &invite);
+        let mut audience = self.with_cap(self.audience(&key), |caps| caps.invite_notify);
+        audience.retain(|&device| device != id);
+        audience.extend(self.devices([&target]));
+        self.broadcast(audience, &invite);
     }
 
     pub(super) fn mode(&mut self, id: ClientId, args: &[String]) {

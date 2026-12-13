@@ -10,7 +10,7 @@ use relayirc_proto::{is_valid_nick, truncate_utf8};
 
 /// Longest username, counting the `~` that marks it as unverified.
 const MAX_USER_LEN: usize = 10;
-const MAX_REALNAME_LEN: usize = 100;
+pub(super) const MAX_REALNAME_LEN: usize = 100;
 
 impl Hub {
     pub(super) fn cap(&mut self, id: ClientId, args: &[String]) {
@@ -38,6 +38,8 @@ impl Hub {
                 client.negotiating |= !registered;
                 // Values such as the SASL mechanisms came with version 302.
                 let version = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                // That version includes it.
+                client.caps.cap_notify |= version >= 302;
                 let list: Vec<&str> = Caps::NAMES
                     .into_iter()
                     .filter(|name| offered(name))
@@ -307,6 +309,7 @@ impl Hub {
                 format!("TOPICLEN={MAX_TOPIC_LEN}"),
                 format!("KEYLEN={MAX_KEY_LEN}"),
                 format!("KICKLEN={MAX_KICK_LEN}"),
+                format!("NAMELEN={MAX_REALNAME_LEN}"),
                 format!("AWAYLEN={MAX_AWAY_LEN}"),
                 format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),
                 "UTF8ONLY".into(),

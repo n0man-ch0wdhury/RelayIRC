@@ -106,10 +106,16 @@ struct Caps {
     account_registration: bool,
     chathistory: bool,
     event_playback: bool,
+    invite_notify: bool,
+    userhost_in_names: bool,
+    no_implicit_names: bool,
+    setname: bool,
+    standard_replies: bool,
+    cap_notify: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 19] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -123,6 +129,12 @@ impl Caps {
         "draft/account-registration",
         "draft/chathistory",
         "draft/event-playback",
+        "invite-notify",
+        "userhost-in-names",
+        "no-implicit-names",
+        "setname",
+        "standard-replies",
+        "cap-notify",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -148,6 +160,12 @@ impl Caps {
             "draft/account-registration" => Some(&mut self.account_registration),
             "draft/chathistory" => Some(&mut self.chathistory),
             "draft/event-playback" => Some(&mut self.event_playback),
+            "invite-notify" => Some(&mut self.invite_notify),
+            "userhost-in-names" => Some(&mut self.userhost_in_names),
+            "no-implicit-names" => Some(&mut self.no_implicit_names),
+            "setname" => Some(&mut self.setname),
+            "standard-replies" => Some(&mut self.standard_replies),
+            "cap-notify" => Some(&mut self.cap_notify),
             _ => None,
         }
     }
@@ -552,6 +570,7 @@ impl Hub {
             "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
             "AWAY" => self.away(id, args),
+            "SETNAME" => self.set_name(id, args),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
             "WHO" => self.who(id, args),

@@ -271,7 +271,7 @@ async fn cap_negotiation_holds_registration_open() {
     assert!(client.pending().await.is_empty());
     let nak = client.ask("CAP REQ :server-time bogus").await;
     assert_eq!(nak.params[1..], ["NAK", "server-time bogus"]);
-    assert_eq!(client.ask("CAP LIST").await.params[2], "");
+    assert_eq!(client.ask("CAP LIST").await.params[2], "cap-notify");
     let ack = client.ask("CAP REQ :server-time multi-prefix").await;
     assert_eq!(ack.params[1..], ["ACK", "server-time multi-prefix"]);
     assert_eq!(client.ask("CAP BOGUS").await.command, "410");
@@ -564,6 +564,54 @@ async fn channels_with_a_password_or_a_limit() {
     );
     let mut dave = Client::register(&server, "dave").await;
     assert_eq!(dave.ask("JOIN #k").await.command, "JOIN");
+}
+
+#[tokio::test]
+async fn smaller_capabilities() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    let mut eve = Client::register(&server, "eve").await;
+    op.until("JOIN").await;
+    assert!(op.ask("CAP LS 302").await.params[2].contains(" setname "));
+    assert_eq!(op.ask("CAP LIST").await.params[2], "cap-notify");
+    let wanted = "invite-notify userhost-in-names no-implicit-names setname standard-replies";
+    assert_eq!(
+        bob.ask(&format!("CAP REQ :{wanted}")).await.params[1],
+        "ACK"
+    );
+
+    bob.send("NAMES #c").await;
+    let mut names: Vec<String> = bob.until("353").await.params[3]
+        .split(' ')
+        .map(Into::into)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["@op!~op@127.0.0.1", "bob!~bob@127.0.0.1"]);
+    bob.until("366").await;
+
+    op.send("INVITE eve #c").await;
+    assert_eq!(op.recv().await.command, "341");
+    assert_eq!(bob.recv().await.params, ["eve", "#c"]);
+    assert_eq!(eve.recv().await.command, "INVITE");
+
+    let renamed = bob.ask("SETNAME :Bob the Builder").await;
+    assert_eq!(renamed.command, "SETNAME");
+    assert_eq!(renamed.params, ["Bob the Builder"]);
+    for bad in [
+        "SETNAME",
+        "SETNAME : ",
+        &format!("SETNAME {}", "x".repeat(101)),
+    ] {
+        assert_eq!(bob.ask(bad).await.params[1], "INVALID_REALNAME");
+    }
+    op.send("SETNAME :\r\nWHOIS bob").await;
+    let whois = op.recv().await;
+    assert_eq!(whois.params.last().unwrap(), "Bob the Builder", "no notice");
+
+    bob.send("JOIN #d").await;
+    assert_eq!(bob.recv().await.command, "JOIN");
+    assert!(bob.pending().await.is_empty());
 }
 
 #[tokio::test]

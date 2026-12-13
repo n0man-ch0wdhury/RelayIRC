@@ -47,7 +47,7 @@ impl Hub {
     /// Appends the member list of `name`, or just its end marker if there is
     /// no such channel.
     pub(super) fn add_names(&self, reply: &mut Reply, id: ClientId, name: &str) {
-        let multi = self.clients.get(&id).is_some_and(|c| c.caps.multi_prefix);
+        let caps = self.clients.get(&id).map(|c| c.caps).unwrap_or_default();
         let channel = self.channels.get(&irc_lower(name));
         let Some(channel) = channel.filter(|c| self.can_see(id, c)) else {
             return reply.numeric(RPL_ENDOFNAMES, &[name], Some("End of /NAMES list"));
@@ -58,15 +58,20 @@ impl Hub {
             let Some(user) = self.users.get(member_id) else {
                 continue;
             };
-            if chunk.len() + user.nick().len() + 3 > NAMES_CHUNK {
+            let name = if caps.userhost_in_names {
+                user.prefix().to_string()
+            } else {
+                user.nick().to_owned()
+            };
+            if chunk.len() + name.len() + 3 > NAMES_CHUNK {
                 reply.numeric(RPL_NAMREPLY, &[symbol, &channel.name], Some(&chunk));
                 chunk.clear();
             }
             if !chunk.is_empty() {
                 chunk.push(' ');
             }
-            chunk.push_str(member.prefix(multi));
-            chunk.push_str(user.nick());
+            chunk.push_str(member.prefix(caps.multi_prefix));
+            chunk.push_str(&name);
         }
         reply.numeric(RPL_NAMREPLY, &[symbol, &channel.name], Some(&chunk));
         reply.numeric(RPL_ENDOFNAMES, &[&channel.name], Some("End of /NAMES list"));
