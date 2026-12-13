@@ -122,7 +122,12 @@ impl Hub {
         let now = self.next_message_id();
         if let Some(client) = self.clients.get_mut(&id) {
             client.asked = now;
-            self.deliver(id, format!("PING :{now}\r\n").into());
+            let ping: Bytes = format!("PING :{now}\r\n").into();
+            // After what it is about, but not a part of that.
+            match self.response.as_mut().filter(|r| r.id == id) {
+                Some(response) => response.after.push(ping),
+                None => self.deliver(id, ping),
+            }
         }
     }
 

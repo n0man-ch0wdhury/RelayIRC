@@ -672,6 +672,85 @@ async fn monitoring_people() {
 }
 
 #[tokio::test]
+async fn labeled_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.ask("CAP REQ :labeled-response message-tags").await;
+    assert!(
+        alice.ask("@label=x PING a").await.tags.is_empty(),
+        "no batch"
+    );
+    alice
+        .ask("CAP REQ :batch echo-message draft/chathistory")
+        .await;
+    let label = |m: &Message| {
+        let tag = m.tags.iter().find(|tag| tag.key == "label");
+        tag.map(|tag| tag.value.clone())
+    };
+    for (line, command) in [
+        ("@label=a\\:b PING x", "PONG"),
+        ("@label=a\\:b PONG x", "ACK"),
+        ("@label=a\\:b NOTICE nobody :x", "ACK"),
+        ("@label=a\\:b WHAT", "421"),
+        ("@label=a\\:b NICK al", "NICK"),
+    ] {
+        let answer = alice.ask(line).await;
+        assert_eq!(
+            (&*answer.command, label(&answer)),
+            (command, Some("a;b".into()))
+        );
+    }
+    let long = format!("@label={} PING x", "x".repeat(65));
+    assert_eq!(label(&alice.ask(&long).await), None);
+
+    // Several lines make a batch.
+    alice.send("@label=1 JOIN #c").await;
+    let seen = alice.pending().await;
+    assert_eq!(label(&seen[0]), Some("1".into()));
+    assert_eq!(seen[0].params[1], "labeled-response");
+    let commands: Vec<&str> = seen.iter().map(|m| &*m.command).collect();
+    assert_eq!(commands, ["BATCH", "JOIN", "353", "366", "BATCH"]);
+    for line in &seen[1..4] {
+        assert_eq!(line.tags[0].value, seen[0].params[0][1..]);
+    }
+    assert_eq!(seen[4].params[0][1..], seen[0].params[0][1..]);
+
+    // To oneself: the message, and its echo as the answer.
+    alice.send("@label=2 PRIVMSG al :hi").await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!((label(&seen[0]), label(&seen[1])), (None, Some("2".into())));
+    assert_eq!(seen[0].params, seen[1].params);
+
+    alice.ask("PRIVMSG #c :one").await;
+    alice.send("@label=3 CHATHISTORY LATEST #c * 9").await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 3);
+    assert_eq!(label(&seen[0]), Some("3".into()));
+    assert_eq!(seen[0].params[1], "chathistory", "not another around it");
+    let bye = alice.ask("@label=4 QUIT").await;
+    assert_eq!((&*bye.command, label(&bye)), ("ACK", Some("4".into())));
+    assert!(alice.rest().await[0].starts_with("ERROR"));
+
+    // An answer is not lost if the connection ends with it.
+    let server = start(Config {
+        password: Some("secret".into()),
+        ..config()
+    })
+    .await;
+    let mut eve = Client::connect(&server).await;
+    eve.ask("CAP REQ :labeled-response batch").await;
+    eve.send("NICK eve\r\nUSER e 0 * :e\r\n@label=5 CAP END")
+        .await;
+    let refused = eve.recv().await;
+    assert_eq!(
+        (&*refused.command, label(&refused)),
+        ("464", Some("5".into()))
+    );
+}
+
+#[tokio::test]
 async fn invite_only_channels() {
     let server = start(config()).await;
     let mut op = Client::join(&server, "op", "#c").await;

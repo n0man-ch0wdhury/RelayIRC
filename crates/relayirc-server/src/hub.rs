@@ -11,6 +11,7 @@ mod accounts;
 mod channels;
 mod devices;
 mod history;
+mod label;
 mod messaging;
 mod monitor;
 mod operators;
@@ -114,10 +115,11 @@ struct Caps {
     standard_replies: bool,
     cap_notify: bool,
     extended_monitor: bool,
+    labeled_response: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 21] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -138,6 +140,7 @@ impl Caps {
         "standard-replies",
         "cap-notify",
         "extended-monitor",
+        "labeled-response",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -170,6 +173,7 @@ impl Caps {
             "standard-replies" => Some(&mut self.standard_replies),
             "cap-notify" => Some(&mut self.cap_notify),
             "extended-monitor" => Some(&mut self.extended_monitor),
+            "labeled-response" => Some(&mut self.labeled_response),
             _ => None,
         }
     }
@@ -453,6 +457,8 @@ pub struct Hub {
     last_message: MessageId,
     /// Recent login and registration attempts by network.
     attempts: HashMap<String, accounts::Attempts>,
+    /// The answer to the current command, if that has a label.
+    response: Option<label::Response>,
     /// Clients whose SendQ overflowed during the current event.
     overflowed: Vec<ClientId>,
     /// How many of the clients are registered.
@@ -476,6 +482,7 @@ impl Hub {
             registry: None,
             last_message: 0,
             attempts: HashMap::new(),
+            response: None,
             overflowed: Vec::new(),
             registered: 0,
             metrics,
@@ -524,7 +531,11 @@ impl Hub {
                 self.clients.insert(id, Client::new(new));
                 self.refuse_banned(id);
             }
-            HubEvent::Command { id, message } => self.dispatch(id, message),
+            HubEvent::Command { id, message } => {
+                self.start_response(id, &message);
+                self.dispatch(id, message);
+                self.finish_response();
+            }
             HubEvent::Reject { id, reason } => match reason {
                 RejectReason::TooLong => {
                     self.error(id, ERR_INPUTTOOLONG, &[], "Input line was too long");
@@ -602,6 +613,10 @@ impl Hub {
             return;
         };
         if client.overflowed {
+            return;
+        }
+        if let Some(response) = self.response.as_mut().filter(|r| r.id == id) {
+            response.lines.extend_from_slice(&line);
             return;
         }
         self.metrics.deliveries.add(1);
@@ -842,6 +857,9 @@ impl Hub {
 
     /// Closes a connection. With a user's last one, the user is gone.
     fn remove(&mut self, id: ClientId, reason: &str, drain: bool) {
+        if self.response.as_ref().is_some_and(|r| r.id == id) {
+            self.finish_response();
+        }
         self.save_position(id);
         self.clear_monitoring(id);
         let Some(client) = self.clients.remove(&id) else {

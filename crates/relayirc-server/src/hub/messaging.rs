@@ -120,7 +120,11 @@ impl Hub {
                     recipients.push(device);
                 }
             }
-            if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
+            // Only the echo answers a message to oneself, not its delivery.
+            let to_itself = recipients.contains(&id);
+            recipients.retain(|&device| device != id);
+            let echo = self.clients.get(&id).is_some_and(|c| c.caps.echo_message);
+            if echo {
                 recipients.push(id);
             }
             if tag_only {
@@ -154,6 +158,9 @@ impl Hub {
             }
             if let Some(relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
                 let mut relay = relay.with_account(self.account_of(id));
+                if to_itself && let Some(caps) = self.clients.get(&id).map(|c| c.caps) {
+                    self.deliver_aside(id, relay.for_caps(caps));
+                }
                 self.relay(recipients, &mut relay);
             }
         }
