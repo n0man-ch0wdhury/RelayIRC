@@ -5,7 +5,7 @@
 const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
-  'invite-notify', 'setname',
+  'invite-notify', 'setname', 'draft/message-redaction', 'relayirc/edit',
 ];
 const MAX_LINES = 2000;
 /** While typing, others are told this often, and believe it for twice as long. */
@@ -21,6 +21,8 @@ const TEXTS = ['message', 'action', 'notice'];
 
 export const COMMANDS = {
   away: ['[reason]', 'mark yourself as away, or as back'],
+  delete: ['[nick]', 'delete your latest message, or as an operator that of someone else'],
+  edit: ['<text>', 'change your latest message'],
   help: ['', 'show this list'],
   history: ['[on|off|time] [seen]', 'store private messages on the server, if the other person does too'],
   ignore: ['[nick]', 'hide what someone writes, or list who is ignored'],
@@ -220,6 +222,8 @@ class Buffer {
     this.reacted = new Set();
     /** The line that the next message answers. */
     this.replying = null;
+    /** The line that the next message is a new text for. */
+    this.editing = null;
     /** Who is typing: nick -> { nick, until }. */
     this.typing = new Map();
     /** When we last said that we are typing, or 0. */
@@ -379,6 +383,9 @@ export class Client {
     return {
       id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid, hidden, replyTo,
       own: same(from, this.nick),
+      /** ID of the last change, if there was one. */
+      edited: 0,
+      deleted: false,
     };
   }
 
@@ -510,12 +517,16 @@ export class Client {
   insert(buffer, messages, end) {
     const what = buffer.loading;
     buffer.loading = null;
+    const changes = [];
+    const isChange = (message) => message.command !== 'PRIVMSG' && message.command !== 'NOTICE'
+      || this.edits(message);
     for (const message of messages) {
       if (message.command === 'TAGMSG') this.react(buffer, message);
+      else if (isChange(message)) changes.push(message);
     }
     if (what !== 'missed' && messages.length) buffer.oldest = messages[0].tags.get('msgid') ?? '';
     const lines = messages
-      .filter(({ command, tags }) => command !== 'TAGMSG' && !buffer.ids.has(tags.get('msgid')))
+      .filter((message) => !isChange(message) && !buffer.ids.has(message.tags.get('msgid')))
       .map((message) => this.messageLine(buffer, message));
     for (const line of lines) {
       buffer.ids.add(line.msgid);
@@ -528,20 +539,67 @@ export class Client {
     const at = what === 'older' ? 0 : Math.max(0, before);
     buffer.lines.splice(at, 0, ...lines);
     if (what === 'missed' && lines.length) buffer.anchor = lines.at(-1);
+    for (const message of changes) this.change(buffer, message);
     if (lines.length) buffer.revision += 1;
     const done = end || !messages.length;
     if (what !== 'missed') buffer.complete = done;
     else if (!done) {
       this.load(buffer, 'missed', 'AFTER', `msgid=${messages.at(-1).tags.get('msgid')}`, PAGE);
     }
+    // Nothing is left of what someone wrote.
+    if (done && buffer.kind === 'query' && !buffer.lines.length && buffer !== this.active) this.close(buffer);
   }
 
   // --- Replies and reactions
 
   /** Whether the message in a line can be answered. */
   canAnswer(buffer, line) {
-    return Boolean(line?.msgid) && !line.hidden && this.registered && this.caps.has('message-tags')
+    return Boolean(line?.msgid) && !line.hidden && !line.deleted && this.registered && this.caps.has('message-tags')
       && (buffer.joined || buffer.kind === 'query');
+  }
+
+  // --- Editing and deleting
+
+  canEdit(buffer, line) {
+    return this.canAnswer(buffer, line) && line.own && line.kind !== 'notice' && this.caps.has('relayirc/edit');
+  }
+
+  canDelete(buffer, line) {
+    if (!this.canAnswer(buffer, line) || !this.caps.has('draft/message-redaction')) return false;
+    const status = buffer.members.get(lower(this.nick))?.status ?? '';
+    return line.own || status.includes('@');
+  }
+
+  delete(buffer, line) {
+    if (this.canDelete(buffer, line)) this.send('REDACT', buffer.name, line.msgid);
+  }
+
+  /** The ID of the message that another one is a new text for, if a server says so that checks it. */
+  edits({ tags }) {
+    return (this.caps.has('relayirc/edit') && tags.get('+draft/edit')) || '';
+  }
+
+  /** Applies a new text or a deletion to the message, if that is here. */
+  change(buffer, message) {
+    const { command, from, tags, params: [, id, reason = ''] } = message;
+    const deleted = command === 'REDACT';
+    const msgid = deleted ? id : this.edits(message);
+    const line = msgid && buffer.lines.find((l) => l.msgid === msgid);
+    if (!line || line.deleted) return;
+    if (deleted) {
+      const by = same(from, line.from) ? '' : ` by ${clean(from)}`;
+      Object.assign(line, { deleted: true, text: `Deleted${by}${reason && `: ${clean(reason)}`}`, highlight: false, replyTo: '' });
+      buffer.reactions.delete(msgid);
+      if (buffer.replying === line) buffer.replying = null;
+      if (buffer.editing === line) buffer.editing = null;
+    } else {
+      // Stored ones may arrive after newer ones.
+      const edited = Number(tags.get('msgid'));
+      if (line.edited >= edited) return;
+      const { kind, text, highlight } = this.messageLine(buffer, message);
+      Object.assign(line, { kind, text, highlight, edited });
+    }
+    buffer.revision += 1;
   }
 
   /** The latest message of someone, or else of anyone but us. */
@@ -593,13 +651,17 @@ export class Client {
     this.transmit(withTags(tags, build('TAGMSG', buffer.name)));
   }
 
-  /** A message without text. Never opens a conversation. */
+  /** A message without text of its own. Never opens a conversation. */
   tagged(message) {
-    const { tags, from, params: [target] } = message;
+    const { command, tags, from, params: [target] } = message;
     const batch = this.batches.get(tags.get('batch'));
     if (batch) return batch.messages.push(message);
     const buffer = this.find(isChannel(target) || same(from, this.nick) ? target : from);
     if (!buffer) return;
+    if (command !== 'TAGMSG') {
+      buffer.typing.delete(lower(from));
+      return this.change(buffer, message);
+    }
     this.react(buffer, message);
     const typing = tags.get('+typing');
     if (!typing || same(from, this.nick)) return;
@@ -679,10 +741,10 @@ export class Client {
     switch (command) {
       case 'PING': return this.send('PONG', arg(0));
       case 'PONG': case 'ACCOUNT': return;
-      case 'TAGMSG': return this.tagged(message);
+      case 'TAGMSG': case 'REDACT': return this.tagged(message);
       case 'CAP': return this.capability(params);
       case 'AUTHENTICATE': return this.authenticate();
-      case 'PRIVMSG': case 'NOTICE': return this.text(message);
+      case 'PRIVMSG': case 'NOTICE': return this.edits(message) ? this.tagged(message) : this.text(message);
       case 'BATCH': return this.batch(params, message.tags);
       case 'JOIN': {
         const buffer = isMe ? this.open(arg(0)) : channel;
@@ -780,7 +842,7 @@ export class Client {
           if (buffer) Object.assign(buffer, { loading: null, complete: true });
           return;
         }
-        this.newPassword = null;
+        if (arg(0) !== 'REDACT' && arg(0) !== 'PRIVMSG') this.newPassword = null;
         return this.error(params.at(-1) ?? '');
       case 'ERROR':
         // Coming back would replace the other session in turn, without end, or
@@ -874,6 +936,7 @@ export class Client {
       replyTo,
     });
     line.missed = tags.has('relayirc/missed');
+    line.edited = Number(tags.get('relayirc/edited') ?? 0);
     return line;
   }
 
@@ -1077,7 +1140,11 @@ export class Client {
   /** Handles a line typed in. Problems are shown in the active buffer. */
   input(line) {
     try {
-      if (!/^\/[^/ ]/.test(line)) return this.say(this.active, line.replace(/^\/\//, '/'));
+      if (!/^\/[^/ ]/.test(line)) {
+        const text = line.replace(/^\/\//, '/');
+        const { active } = this;
+        return active.editing ? this.edit(active, active.editing, text) : this.say(active, text);
+      }
       const [name, args] = cutWord(line.slice(1));
       this.command(name.toLowerCase(), args);
     } catch (error) {
@@ -1085,17 +1152,32 @@ export class Client {
     }
   }
 
+  /** What others receive must fit 512 bytes, with our name and address. */
+  room(buffer, action) {
+    return 512 - `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length - 63 - (action ? 9 : 0);
+  }
+
+  edit(buffer, line, text) {
+    if (!this.registered) throw new Error('Not connected');
+    if (!this.canEdit(buffer, line)) throw new Error('This message cannot be changed');
+    const action = line.kind === 'action';
+    if (split(text, this.room(buffer, action)).length !== 1) throw new Error('The new text is too long for one message');
+    buffer.editing = null;
+    buffer.toldTyping = 0;
+    if (text === line.text) return;
+    const body = action ? `${ACTION}${text}\x01` : text;
+    this.transmit(withTags({ '+draft/edit': line.msgid }, `PRIVMSG ${buffer.name} :${body}`));
+  }
+
   say(buffer, text, action = false, answering = buffer.replying) {
     if (buffer === this.server) throw new Error('This is not a conversation. /join a channel first');
     if (!this.registered) throw new Error('Not connected');
     if (!text.trim()) return;
-    // What others receive must fit 512 bytes, with our name and address.
-    const overhead = `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length + 63 + (action ? 9 : 0);
     let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
     buffer.replying = null;
     // The message itself says that we are done.
     buffer.toldTyping = 0;
-    for (const piece of split(text, 512 - overhead)) {
+    for (const piece of split(text, this.room(buffer, action))) {
       const body = action ? `${ACTION}${piece}\x01` : piece;
       this.transmit(withTags({ '+reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
       replyTo = '';
@@ -1159,6 +1241,18 @@ export class Client {
       case 'away':
         this.away = args || null;
         return this.send('AWAY', ...optional(args));
+      case 'delete': {
+        const line = this.active.lines.findLast((l) => this.canDelete(this.active, l)
+          && (first ? same(l.from, first) : l.own));
+        if (!line) throw new Error('There is no message that you can delete');
+        return this.delete(this.active, line);
+      }
+      case 'edit': {
+        need(args);
+        const line = this.active.lines.findLast((l) => this.canEdit(this.active, l));
+        if (!line) throw new Error('There is no message that you can change');
+        return this.edit(this.active, line, args);
+      }
       case 'invite': {
         const channel = cutWord(rest)[0] || here;
         need(first && channel);

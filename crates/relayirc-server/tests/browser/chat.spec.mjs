@@ -149,6 +149,45 @@ test('replies and reactions', async ({ visitor }) => {
   await expect(chip(alice)).toHaveCount(0);
 });
 
+test('editing and deleting', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await bob.join('bob');
+  const row = (user, text) => user.log.locator('.row', { has: user.page.getByText(text, { exact: true }) });
+  const tool = (user, name) => user.page.getByRole('toolbar').getByRole('button', { name, exact: true });
+  await bob.say('see you tomorow');
+  await bob.say('second');
+  await row(alice, 'second').waitFor();
+
+  await bob.line.fill('not finished');
+  await row(bob, 'see you tomorow').locator('.text').click();
+  await tool(bob, 'Edit').click();
+  await expect(bob.line).toHaveValue('see you tomorow');
+  await bob.line.press('Escape');
+  await expect(bob.line).toHaveValue('not finished');
+  await row(bob, 'see you tomorow').locator('.text').click();
+  await tool(bob, 'Edit').click();
+  await bob.say('see you tomorrow');
+  await expect(bob.line).toHaveValue('not finished');
+  for (const user of [alice, bob]) {
+    await expect(user.log.locator('.message')).toHaveText([/see you tomorrow \(edited\)$/, /second$/]);
+  }
+
+  // Alice was here first, and is an operator.
+  await row(bob, 'second').locator('.text').click();
+  await expect(tool(bob, 'Delete')).toBeVisible();
+  await row(alice, 'second').locator('.text').click();
+  await expect(tool(alice, 'Edit')).toBeHidden();
+  alice.page.once('dialog', (dialog) => dialog.dismiss());
+  await tool(alice, 'Delete').click();
+  await expect(row(bob, 'second')).toBeVisible();
+  await row(alice, 'second').locator('.text').click();
+  alice.page.once('dialog', (dialog) => dialog.accept());
+  await tool(alice, 'Delete').click();
+  for (const user of [alice, bob]) await expect(row(user, 'Deleted by alice')).toBeVisible();
+  await expect(bob.log).not.toContainText('second');
+});
+
 test('typing, and notifications', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   // Browsers without a screen show none, so this stands in for them.

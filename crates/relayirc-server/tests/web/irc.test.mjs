@@ -361,6 +361,70 @@ test('replies and reactions', () => {
   assert.equal(client.buffers.length, 2);
 });
 
+test('editing and deleting', () => {
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  const say = (id, nick, text, tags = '') => feed(`@msgid=${id}${tags} :${nick}!u@h PRIVMSG #c :${text}`);
+  const shown = () => channel.lines.filter((l) => l.msgid).map((l) => l.text);
+  client.caps.add('message-tags');
+  say(1, 'me', 'frist');
+  say(2, 'alice', 'helo');
+  // From a server that does not check who edits, a new text is just a message.
+  say(3, 'vic', 'mine', ';+draft/edit=2');
+  assert.deepEqual(shown(), ['frist', 'helo', 'mine']);
+  client.input('/edit x');
+  client.input('/delete');
+  assert.deepEqual(take(), []);
+
+  client.caps.add('relayirc/edit').add('draft/message-redaction');
+  client.input('/edit first');
+  client.input('/delete');
+  client.input('/delete alice');
+  assert.deepEqual(take(), ['@+draft/edit=1 PRIVMSG #c :first', 'REDACT #c 1']);
+  assert.equal(last(channel).kind, 'error', 'only operators delete what others wrote');
+  feed(':op!u@h MODE #c +o me');
+  client.input('/delete alice');
+  assert.deepEqual(take(), ['REDACT #c 2']);
+
+  const { unread } = channel;
+  say(9, 'alice', 'hello, me', ';+draft/edit=2');
+  say(8, 'alice', 'hullo', ';+draft/edit=2');
+  say(10, 'alice', 'what?', ';+draft/edit=77');
+  assert.deepEqual(shown(), ['frist', 'hello, me', 'mine'], 'the latest counts');
+  assert.equal(channel.unread, unread);
+
+  const [own, hers] = channel.lines.filter((l) => l.msgid);
+  channel.editing = own;
+  client.input('y'.repeat(600));
+  assert.equal(channel.editing, own, 'too long');
+  client.input('frist');
+  assert.equal(channel.editing, null);
+  channel.editing = own;
+  client.input('//x');
+  assert.deepEqual(take(), ['@+draft/edit=1 PRIVMSG #c :/x']);
+  channel.editing = own;
+  channel.replying = hers;
+  feed(':op!u@h REDACT #c 1 :off topic', ':alice!u@h REDACT #c 2', ':alice!u@h REDACT #c 55', ':zed!u@h REDACT me 5');
+  assert.deepEqual(shown(), ['Deleted by op: off topic', 'Deleted', 'mine']);
+  assert.deepEqual([channel.editing, channel.replying], [null, null]);
+  assert.ok(!client.canAnswer(channel, hers));
+  say(12, 'alice', 'back', ';+draft/edit=2');
+  assert.equal(shown()[1], 'Deleted');
+  assert.equal(client.buffers.length, 2);
+
+  // What happened while we were away.
+  client.account = 'me';
+  client.caps.add('draft/chathistory');
+  client.loadOlder(channel);
+  feed('BATCH +h chathistory #c', '@batch=h;msgid=20;relayirc/edited=22 :vic!u@h PRIVMSG #c :new',
+    '@batch=h;msgid=22;+draft/edit=20 :vic!u@h PRIVMSG #c :new', '@batch=h;msgid=23 :vic!u@h REDACT #c 3', 'BATCH -h');
+  assert.deepEqual(shown(), ['new', 'Deleted by op: off topic', 'Deleted', 'Deleted']);
+  assert.equal(channel.lines[0].edited, 22);
+  feed(':s CHATHISTORY TARGETS bob 2026-01-01T00:00:00.000Z', 'BATCH +h chathistory bob',
+    '@batch=h;msgid=31 :bob!u@h REDACT me 30', '@draft/chathistory-end BATCH -h', 'BATCH +h chathistory bob', 'BATCH -h');
+  assert.equal(client.find('bob'), undefined, 'nothing to see');
+});
+
 test('pages of nothing but reactions', () => {
   const { client, feed, take } = joined();
   const channel = client.active;
