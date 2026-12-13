@@ -118,10 +118,11 @@ struct Caps {
     extended_monitor: bool,
     labeled_response: bool,
     redaction: bool,
+    edits: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -144,6 +145,7 @@ impl Caps {
         "extended-monitor",
         "labeled-response",
         "draft/message-redaction",
+        "relayirc/edit",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -178,6 +180,7 @@ impl Caps {
             "extended-monitor" => Some(&mut self.extended_monitor),
             "labeled-response" => Some(&mut self.labeled_response),
             "draft/message-redaction" => Some(&mut self.redaction),
+            "relayirc/edit" => Some(&mut self.edits),
             _ => None,
         }
     }
@@ -187,6 +190,7 @@ impl Caps {
         Extras {
             reactions: self.event_playback && self.message_tags,
             deletions: self.redaction,
+            edits: self.edits && self.message_tags,
         }
     }
 

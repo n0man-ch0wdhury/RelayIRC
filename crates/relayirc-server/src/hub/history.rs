@@ -280,7 +280,12 @@ impl Hub {
 
         if client.caps.chathistory {
             // It asks by itself. Until it has, these are not received.
-            let missed = missed.iter().map(|entry| entry.id).collect();
+            let edits = client.caps.extras().edits;
+            let missed = missed.iter().filter(|e| edits || e.edits().is_none());
+            let missed: HashSet<MessageId> = missed.map(|entry| entry.id).collect();
+            if missed.is_empty() {
+                return None;
+            }
             client.unfetched.insert(key.into(), missed);
             client.replayed.insert(key.into(), MessageId::MAX);
             return None;

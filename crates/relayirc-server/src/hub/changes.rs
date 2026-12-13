@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use relayirc_proto::truncate_utf8;
 
 use super::*;
-use crate::history::{conversation, micros};
+use crate::history::{EDIT, conversation, micros};
 
 /// Messages remembered, for all channels and conversations.
 const MAX_SENT: usize = 50_000;
@@ -54,6 +54,8 @@ pub(super) struct Sent {
     /// Case-folded.
     account: Option<String>,
     place: Place,
+    /// If this is a new text for a message, the ID of that message.
+    edits: Option<MessageId>,
 }
 
 /// A code and a text for `FAIL`.
@@ -62,7 +64,13 @@ type Refusal = (&'static str, &'static str);
 const UNKNOWN: Refusal = ("UNKNOWN_MSGID", "This message does not exist or is too old");
 
 impl Hub {
-    pub(super) fn remember_sent(&mut self, id: ClientId, message: MessageId, place: Place) {
+    pub(super) fn remember_sent(
+        &mut self,
+        id: ClientId,
+        message: MessageId,
+        place: Place,
+        edits: Option<MessageId>,
+    ) {
         let Some(author) = self.user_id(id) else {
             return;
         };
@@ -71,6 +79,7 @@ impl Hub {
             author,
             account,
             place,
+            edits,
         };
         self.sent.insert(message, sent);
         if self.sent.len() > MAX_SENT {
@@ -111,6 +120,42 @@ impl Hub {
                 let own = irc_lower(self.account_of(id)?);
                 Some(conversation(&own, account.as_deref()?))
             }
+        }
+    }
+
+    /// The ID of a message named by a client, who may mean a later text of it.
+    fn message_id(&self, text: &str) -> Option<MessageId> {
+        let id = text.parse().ok()?;
+        Some(self.sent.get(&id).and_then(|sent| sent.edits).unwrap_or(id))
+    }
+
+    /// The message that a client wants to give a new text.
+    pub(super) fn message_to_edit(
+        &self,
+        id: ClientId,
+        place: &Place,
+        message: &str,
+    ) -> Result<MessageId, Refusal> {
+        let message = self.message_id(message).ok_or(UNKNOWN)?;
+        match self.is_own(id, place, message) {
+            Some(true) => Ok(message),
+            Some(false) => Err(("EDIT_FORBIDDEN", "You can only edit your own messages")),
+            None => Err(UNKNOWN),
+        }
+    }
+
+    /// Changes a message in the history. The change is recorded like a message.
+    pub(super) fn edit_stored(
+        &mut self,
+        id: ClientId,
+        place: &Place,
+        message: MessageId,
+        text: &str,
+        change: MessageId,
+    ) {
+        let key = self.history_key(id, place);
+        if let (Some(history), Some(key)) = (&mut self.history, key) {
+            history.edit(&key, message, text, change);
         }
     }
 
@@ -177,7 +222,7 @@ impl Hub {
             let audience = self.devices(other.iter().chain([&user]));
             (place, name, audience)
         };
-        let message: MessageId = message.parse().map_err(|_| UNKNOWN)?;
+        let message = self.message_id(message).ok_or(UNKNOWN)?;
         let own = self.is_own(id, &place, message).ok_or(UNKNOWN)?;
         if !own && !in_charge {
             let text = "You can only delete your own messages";
@@ -187,7 +232,13 @@ impl Hub {
             info!(by = self.hostmask(id), target = name, "deleted a message");
         }
 
-        self.sent.remove(&message);
+        // Those who cannot tell have seen each text as a message of its own.
+        let edits = self.sent.range(message..);
+        let edits = edits.filter(|(_, sent)| sent.edits == Some(message));
+        let edits: Vec<MessageId> = edits.map(|(&id, _)| id).collect();
+        for id in edits.iter().chain([&message]) {
+            self.sent.remove(id);
+        }
         let key = self.history_key(id, &place);
         if let (Some(history), Some(key)) = (&mut self.history, &key) {
             history.delete(key, message);
@@ -204,22 +255,33 @@ impl Hub {
                 }
             }
         }
-        let mut notice = Message::new("REDACT")
-            .from(self.prefix(id))
-            .param(name)
-            .param(message.to_string());
-        if !reason.is_empty() {
-            notice = notice.trailing(reason);
-        }
         // Once each, also if they talk to themselves.
         let mut audience: BTreeSet<ClientId> = audience.into_iter().collect();
         audience.insert(id);
         audience.retain(|id| self.clients.get(id).is_some_and(|c| c.caps.redaction));
-        if let Some(relay) = Relay::new(&notice, &[], Some(now)) {
-            let mut relay = relay.with_account(self.account_of(id));
-            self.relay(audience, &mut relay);
+        for deleted in [message].into_iter().chain(edits) {
+            let mut notice = Message::new("REDACT")
+                .from(self.prefix(id))
+                .param(&name)
+                .param(deleted.to_string());
+            if !reason.is_empty() {
+                notice = notice.trailing(reason);
+            }
+            if let Some(relay) = Relay::new(&notice, &[], Some(now)) {
+                let mut relay = relay.with_account(self.account_of(id));
+                self.relay(audience.iter().copied(), &mut relay);
+            }
+            audience.retain(|id| {
+                let client = self.clients.get(id);
+                client.is_some_and(|client| !client.caps.extras().edits)
+            });
         }
         Ok(())
+    }
+
+    /// The tag that names the message a new text is for.
+    pub(super) fn edit_tag(message: MessageId) -> Tag {
+        Tag::new(EDIT, message.to_string())
     }
 
     /// Reports a problem in the form of IRCv3 standard replies. The context may

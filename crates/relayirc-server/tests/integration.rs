@@ -2214,6 +2214,150 @@ async fn deleted_messages_leave_the_history() {
     }
 }
 
+fn tag<'a>(message: &'a Message, key: &str) -> Option<&'a str> {
+    let tag = message.tags.iter().find(|tag| tag.key == key);
+    tag.map(|tag| tag.value.as_str())
+}
+
+#[tokio::test]
+async fn editing_messages() {
+    let server = start(config()).await;
+    let caps = "echo-message message-tags draft/message-redaction";
+    let mut alice = Client::register(&server, "alice").await;
+    let mut bob = Client::register(&server, "bob").await;
+    let mut old = Client::register(&server, "old").await;
+    alice.ask(&format!("CAP REQ :{caps} relayirc/edit")).await;
+    bob.ask(&format!("CAP REQ :{caps} relayirc/edit")).await;
+    old.ask(&format!("CAP REQ :{caps}")).await;
+    for client in [&mut alice, &mut bob, &mut old] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.pending().await;
+    alice.send("PRIVMSG #c :helo").await;
+    let id = id_of(&alice.pending().await);
+    bob.pending().await;
+
+    // Only its author, only in its place, and only with text.
+    let edit = format!("@+draft/edit={id}");
+    let refused = bob.ask(&format!("{edit} PRIVMSG #c :x")).await;
+    assert_eq!(
+        refused.params[..4],
+        ["PRIVMSG", "EDIT_FORBIDDEN", "#c", &id]
+    );
+    let refused = alice.ask(&format!("{edit} PRIVMSG bob :x")).await;
+    assert_eq!(
+        refused.params[..4],
+        ["PRIVMSG", "UNKNOWN_MSGID", "bob", &id]
+    );
+    let refused = alice.ask("@+draft/edit=a\\sb PRIVMSG #c :x").await;
+    assert_eq!(refused.params[1..4], ["UNKNOWN_MSGID", "#c", "*"]);
+    assert_eq!(
+        alice.ask(&format!("{edit} PRIVMSG #c")).await.command,
+        "412"
+    );
+    alice.send(&format!("{edit} NOTICE #c :x")).await;
+    old.pending().await;
+    for client in [&mut alice, &mut bob] {
+        let seen = client.pending().await;
+        assert_eq!(tag(&seen[0], "+draft/edit"), None);
+    }
+
+    alice.send(&format!("{edit} PRIVMSG #c :hello")).await;
+    let seen = bob.pending().await;
+    assert_eq!(seen[0].params, ["#c", "hello"]);
+    assert_eq!(tag(&seen[0], "+draft/edit"), Some(&*id));
+    let first = id_of(&alice.pending().await);
+    // The new text has an ID as well, and means the same message.
+    let again = format!("@+draft/edit={first} PRIVMSG #c :hello!");
+    alice.send(&again).await;
+    let seen = bob.pending().await;
+    assert_eq!(tag(&seen[0], "+draft/edit"), Some(&*id));
+    let second = id_of(&alice.pending().await);
+    assert_eq!(texts(&old.pending().await), ["hello", "hello!"]);
+
+    alice.send(&format!("REDACT #c {second}")).await;
+    let ids =
+        |seen: &[Message]| -> Vec<String> { seen.iter().map(|m| m.params[1].clone()).collect() };
+    assert_eq!(ids(&bob.pending().await), [&*id]);
+    assert_eq!(ids(&old.pending().await), [&*id, &*first, &*second]);
+    alice.pending().await;
+    let gone = alice.ask(&again).await;
+    assert_eq!(gone.params[1], "UNKNOWN_MSGID");
+}
+
+#[tokio::test]
+async fn edited_messages_in_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let caps = format!("{ASKS} relayirc/edit");
+    let mut alice = Client::keeper(&server, "alice").await;
+    let mut bob = Client::keeper(&server, "bob").await;
+    alice.ask("CAP REQ :echo-message message-tags").await;
+    for client in [&mut alice, &mut bob] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.until("JOIN").await;
+    let mut ids = Vec::new();
+    for target in ["#c", "bob"] {
+        alice.send(&format!("PRIVMSG {target} :helo")).await;
+        ids.push(id_of(&alice.pending().await));
+    }
+    bob.confirm().await;
+    bob.quit().await;
+    alice.pending().await;
+    let edit = |index: usize, text: &str| {
+        let target = ["#c", "bob"][index];
+        format!("@+draft/edit={} PRIVMSG {target} :{text}", ids[index])
+    };
+    for index in [0, 1] {
+        alice.send(&edit(index, "hallo")).await;
+    }
+    alice.pending().await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let (mut alice, _) = Client::back(&server, "alice", "echo-message message-tags").await;
+    let mut changes = Vec::new();
+    alice.send("JOIN #c").await;
+    alice.pending().await;
+    for index in [0, 1] {
+        alice.send(&edit(index, "hello")).await;
+        let seen = alice.pending().await;
+        let seen: Vec<Message> = seen
+            .into_iter()
+            .filter(|m| m.command == "PRIVMSG")
+            .collect();
+        changes.push(id_of(&seen));
+    }
+    // Someone who only has the old text gets the new one, once.
+    let (mut plain, seen) = Client::back(&server, "bob", TAGS).await;
+    assert_eq!(texts(&seen), ["hello"]);
+    plain.send("JOIN #c").await;
+    assert_eq!(texts(&plain.pending().await), ["hello"]);
+    let (mut bob, _) = Client::back(&server, "bob", &caps).await;
+    let (mut old, _) = Client::back(&server, "bob", ASKS).await;
+    for client in [&mut bob, &mut old] {
+        client.send("JOIN #c").await;
+        client.pending().await;
+    }
+    for (index, target) in ["#c", "alice"].into_iter().enumerate() {
+        let line = format!("CHATHISTORY LATEST {target} * 50");
+        bob.send(&line).await;
+        let seen = bob.pending().await;
+        assert_eq!(texts(&seen), ["hello", "hello"]);
+        let (message, change) = (&seen[1], &seen[2]);
+        assert_eq!(tag(message, "msgid"), Some(&*ids[index]));
+        assert_eq!(tag(message, "relayirc/edited"), Some(&*changes[index]));
+        assert_eq!(tag(change, "msgid"), Some(&*changes[index]));
+        assert_eq!(tag(change, "+draft/edit"), Some(&*ids[index]));
+        old.send(&line).await;
+        assert_eq!(texts(&old.pending().await), ["hello"]);
+    }
+}
+
 #[tokio::test]
 async fn clients_can_ask_for_private_conversations() {
     let dir = tempfile::tempdir().unwrap();

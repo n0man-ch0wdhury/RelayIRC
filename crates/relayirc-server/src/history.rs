@@ -42,6 +42,11 @@ const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
 
+/// On a new text for a message: the ID of that message.
+pub const EDIT: &str = "+draft/edit";
+/// On a message with a new text: the ID of the last change.
+const EDITED: &str = "relayirc/edited";
+
 /// A message's identity and time in one: microseconds since the Unix epoch,
 /// adjusted to be unique and increasing.
 pub type MessageId = i64;
@@ -119,13 +124,20 @@ pub struct Entry {
 impl Entry {
     /// Whether it stands for itself, rather than for something done to a message.
     fn is_message(&self) -> bool {
-        !matches!(&*self.command, "TAGMSG" | "REDACT")
+        !matches!(&*self.command, "TAGMSG" | "REDACT") && self.edits().is_none()
+    }
+
+    /// The message that this is a new text for.
+    pub fn edits(&self) -> Option<MessageId> {
+        let tag = self.tags.iter().find(|tag| tag.key == EDIT)?;
+        tag.value.parse().ok()
     }
 
     /// Whether it makes no sense without a message.
     fn belongs_to(&self, id: &str) -> bool {
         let is_reply = |tag: &Tag| tag.key.ends_with("reply") && tag.value == id;
-        self.command == "TAGMSG" && self.tags.iter().any(is_reply)
+        let reacts = self.command == "TAGMSG" && self.tags.iter().any(is_reply);
+        reacts || self.edits().is_some_and(|edited| edited.to_string() == id)
     }
 }
 
@@ -134,6 +146,7 @@ impl Entry {
 pub struct Extras {
     pub reactions: bool,
     pub deletions: bool,
+    pub edits: bool,
 }
 
 impl Extras {
@@ -141,7 +154,8 @@ impl Extras {
         match &*entry.command {
             "TAGMSG" => self.reactions,
             "REDACT" => self.deletions,
-            _ => true,
+            // The message itself has the new text as well.
+            _ => self.edits || entry.edits().is_none(),
         }
     }
 }
@@ -659,6 +673,37 @@ impl History {
         }
     }
 
+    /// Gives a message a new text. Earlier ones are deleted.
+    pub fn edit(&mut self, channel: &str, id: MessageId, text: &str, change: MessageId) {
+        let Some(room) = self.rooms.get_mut(channel) else {
+            return;
+        };
+        let mut deleted = Vec::new();
+        room.entries.retain(|entry| {
+            let keep = entry.edits() != Some(id);
+            if !keep {
+                deleted.push(entry.id);
+            }
+            keep
+        });
+        let mut edited = None;
+        if let Some(entry) = room.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.text = text.into();
+            entry.tags.retain(|tag| tag.key != EDITED);
+            entry.tags.push(Tag::new(EDITED, change.to_string()));
+            edited = Some(entry.clone());
+        }
+        if !deleted.is_empty() {
+            self.save(Save::Delete(deleted));
+        }
+        if let Some(entry) = edited {
+            self.save(Save::Message {
+                channel: channel.into(),
+                entry,
+            });
+        }
+    }
+
     /// What an account has not received yet, oldest first.
     pub fn missed(&self, channel: &str, account: &str, extras: Extras, now: i64) -> Vec<&Entry> {
         let Some(room) = self.rooms.get(channel) else {
@@ -670,7 +715,11 @@ impl History {
         room.entries
             .iter()
             .filter(|entry| entry.id > seen && entry.expires > now)
-            .filter(|entry| extras.include(entry))
+            .filter(|entry| {
+                // Others are only told what is new to them.
+                let known = entry.edits().is_some_and(|id| id <= seen);
+                extras.include(entry) || known
+            })
             .collect()
     }
 
@@ -864,7 +913,7 @@ fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) 
     let content = [&*source, &*command, &*entry.text].join("\0");
     let content = vault.seal(&seal_context(channel, entry.id), &content)?;
     tx.prepare_cached(
-        "INSERT INTO messages (id, channel, expires, until_seen, content)
+        "REPLACE INTO messages (id, channel, expires, until_seen, content)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![
@@ -928,6 +977,7 @@ mod tests {
     const ALL: Extras = Extras {
         reactions: true,
         deletions: true,
+        edits: true,
     };
 
     fn entry(id: MessageId, expires: i64, until_seen: bool) -> Entry {
