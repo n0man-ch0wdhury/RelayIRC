@@ -9,6 +9,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::error;
 
+use crate::metrics::LOST_WRITES;
+
 /// Changes written in one transaction.
 const MAX_BATCH: usize = 500;
 
@@ -137,6 +139,7 @@ pub fn start_writer<S: Send + 'static>(
                 batch.push(change);
             }
             if let Err(error) = write_batch(&mut db, &batch, &write) {
+                LOST_WRITES.add(batch.len() as u64);
                 error!(%error, "cannot save to the database");
             }
         }

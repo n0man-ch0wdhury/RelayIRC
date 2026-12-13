@@ -2121,3 +2121,80 @@ async fn the_web_client_is_served_and_may_connect() {
         }
     }
 }
+
+// --- Metrics ------------------------------------------------------------------
+
+#[tokio::test]
+async fn metrics_count_what_happens() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(Config {
+        max_clients: 3,
+        rate: 50.0,
+        burst: 20.0,
+        registration_timeout: Duration::from_millis(400),
+        ..config()
+    });
+    server.use_database(&dir.path().join("irc.db")).unwrap();
+    let metrics = server
+        .listen_metrics("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let server = launch(server, None).await;
+    let fetch = async |path: &str| {
+        let mut stream = TcpStream::connect(metrics).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).await.unwrap();
+        page
+    };
+    let value = async |name: &str| -> u64 {
+        let page = fetch("/metrics").await;
+        let line = page.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.trim().parse().unwrap()
+    };
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    bob.send("PRIVMSG #c,alice :hi\r\nNOTICE #c :hi").await;
+    bob.pending().await;
+    assert_eq!(value("relayirc_messages_total").await, 3);
+    assert_eq!(value("relayirc_channels").await, 1);
+    assert_eq!(value("relayirc_clients{state=\"registered\"}").await, 2);
+    assert_eq!(value("relayirc_accounts_created_total").await, 1);
+    assert_eq!(value("relayirc_throttled_total").await, 0);
+
+    // A full server still answers.
+    let _third = Client::connect(&server).await;
+    Client::connect(&server).await.rest().await;
+    assert_eq!(value("relayirc_refused_connections_total").await, 1);
+    assert_eq!(value("relayirc_max_clients").await, 3);
+    assert_eq!(value("relayirc_clients{state=\"registering\"}").await, 1);
+
+    bob.send(&"PING x\r\n".repeat(30)).await;
+    bob.send("QUIT :Ping timeout").await;
+    bob.rest().await;
+    assert!(value("relayirc_throttled_total").await > 0);
+    assert_eq!(
+        value("relayirc_disconnections_total{reason=\"quit\"}").await,
+        1
+    );
+    let name = "relayirc_disconnections_total{reason=\"registration_timeout\"}";
+    let deadline = Instant::now() + PATIENCE;
+    while value(name).await == 0 || value("relayirc_history_messages").await != 2 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(value("relayirc_clients{state=\"registered\"}").await, 1);
+    assert_eq!(
+        value("relayirc_connections_total{transport=\"tcp\"}").await,
+        3
+    );
+
+    let page = fetch("/metrics").await;
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!page.contains("alice") && !page.contains("#c"));
+    assert!(fetch("/").await.starts_with("HTTP/1.1 404 "));
+}

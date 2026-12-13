@@ -26,6 +26,7 @@ use crate::config::Config;
 use crate::database;
 use crate::history::{self, History, MessageId};
 use crate::hub::Hub;
+use crate::metrics::{Metrics, Transport};
 use crate::registry::Registry;
 use crate::session::{self, Peer};
 use crate::vault::Vault;
@@ -34,6 +35,8 @@ use crate::websocket::{self, WebSocket};
 
 /// Events waiting for the hub. When full, sessions stop reading their sockets.
 const HUB_QUEUE: usize = 1024;
+/// Requests for metrics answered at once.
+const MAX_METRICS_REQUESTS: usize = 16;
 
 struct Listener {
     tcp: TcpListener,
@@ -51,6 +54,7 @@ struct Protocol {
 pub struct Server {
     config: Arc<Config>,
     listeners: Vec<Listener>,
+    metrics_listener: Option<TcpListener>,
     accounts: Option<(AccountStore, HashSet<String>)>,
     history: Option<(History, JoinHandle<()>, MessageId)>,
     registry: Option<(Registry, JoinHandle<()>)>,
@@ -61,6 +65,7 @@ impl Server {
         Self {
             config: Arc::new(config),
             listeners: Vec::new(),
+            metrics_listener: None,
             accounts: None,
             history: None,
             registry: None,
@@ -101,6 +106,15 @@ impl Server {
                 websocket,
             },
         });
+        Ok(local)
+    }
+
+    /// Adds a listener that answers `GET /metrics` over plain HTTP.
+    pub async fn listen_metrics(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        let tcp = TcpListener::bind(addr).await?;
+        let local = tcp.local_addr()?;
+        info!(%local, "serving metrics");
+        self.metrics_listener = Some(tcp);
         Ok(local)
     }
 
@@ -155,7 +169,9 @@ impl Server {
         let accounts = self
             .accounts
             .map(|(store, keys)| Accounts::start(store, keys, hub_tx.clone()));
-        let mut hub = Hub::new(self.config.clone(), accounts);
+        let metrics = Arc::new(Metrics::default());
+        metrics.max_clients.set(self.config.max_clients);
+        let mut hub = Hub::new(self.config.clone(), accounts, metrics.clone());
         let mut writers = Vec::new();
         if let Some((history, writer, newest)) = self.history {
             hub.use_history(history, newest);
@@ -171,14 +187,22 @@ impl Server {
         let ids = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
         let acceptors = TaskTracker::new();
+        if let Some(listener) = self.metrics_listener {
+            acceptors.spawn(serve_metrics(listener, metrics.clone(), shutdown.clone()));
+        }
+        let shared = Shared {
+            hub: hub_tx,
+            config: self.config.clone(),
+            metrics,
+            shutdown,
+        };
         for listener in self.listeners {
-            let config = self.config.clone();
-            let (hub_tx, slots, sessions) = (hub_tx.clone(), slots.clone(), sessions.clone());
-            let (ids, shutdown) = (ids.clone(), shutdown.clone());
+            let (shared, ids) = (shared.clone(), ids.clone());
+            let (slots, sessions) = (slots.clone(), sessions.clone());
             acceptors.spawn(async move {
                 loop {
                     let (stream, peer) = tokio::select! {
-                        () = shutdown.cancelled() => return,
+                        () = shared.shutdown.cancelled() => return,
                         accepted = listener.tcp.accept() => match accepted {
                             Ok(connection) => connection,
                             Err(error) => {
@@ -192,6 +216,7 @@ impl Server {
                     };
                     let Ok(slot) = slots.clone().try_acquire_owned() else {
                         warn!(%peer, "refused: server full");
+                        shared.metrics.refused.add(1);
                         if listener.protocol.tls.is_none() && !listener.protocol.websocket {
                             // A fresh socket is writable at once, so the bound
                             // is only a safeguard for the accept loop.
@@ -202,18 +227,17 @@ impl Server {
                         continue;
                     };
                     let id = ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (protocol, hub_tx) = (listener.protocol.clone(), hub_tx.clone());
-                    let (config, shutdown) = (config.clone(), shutdown.clone());
+                    let (protocol, shared) = (listener.protocol.clone(), shared.clone());
                     let session = async move {
                         let _slot = slot;
-                        serve(stream, peer, id, protocol, hub_tx, config, shutdown).await;
+                        serve(stream, peer, id, protocol, shared).await;
                     };
                     sessions.spawn(session.instrument(info_span!("client", id)));
                 }
             });
         }
         acceptors.close();
-        drop(hub_tx);
+        drop(shared);
 
         acceptors.wait().await;
         let _ = hub.await;
@@ -233,15 +257,47 @@ impl Server {
     }
 }
 
-async fn serve(
-    stream: TcpStream,
-    peer: SocketAddr,
-    id: u64,
-    protocol: Protocol,
+/// What every connection needs.
+#[derive(Clone)]
+struct Shared {
     hub: mpsc::Sender<crate::hub::HubEvent>,
     config: Arc<Config>,
+    metrics: Arc<Metrics>,
     shutdown: CancellationToken,
-) {
+}
+
+/// Answers requests for the metrics. They do not count as clients, so a full
+/// server can still be observed.
+async fn serve_metrics(listener: TcpListener, metrics: Arc<Metrics>, shutdown: CancellationToken) {
+    let slots = Arc::new(Semaphore::new(MAX_METRICS_REQUESTS));
+    loop {
+        let stream = tokio::select! {
+            () = shutdown.cancelled() => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let answer = web::answer(stream, |request| web::metrics_page(request, &metrics));
+            let _ = timeout(Duration::from_secs(5), answer).await;
+        });
+    }
+}
+
+async fn serve(stream: TcpStream, peer: SocketAddr, id: u64, protocol: Protocol, shared: Shared) {
+    let Shared {
+        config, metrics, ..
+    } = &shared;
     debug!(%peer, "connected");
     if let Err(error) = stream.set_nodelay(true) {
         debug!(%error, "set_nodelay failed");
@@ -252,28 +308,44 @@ async fn serve(
         secure: protocol.tls.is_some(),
         private: protocol.tls.is_some() || address.is_loopback(),
     };
+    let transport = match (protocol.websocket, client.secure) {
+        (false, false) => Transport::Tcp,
+        (false, true) => Transport::Tls,
+        (true, false) => Transport::Ws,
+        (true, true) => Transport::Wss,
+    };
     let handshakes = async {
         if let Some(tls) = protocol.tls {
             let stream = tls.accept(stream).await.context("TLS handshake failed")?;
-            Connection::open(stream, client, protocol.websocket, &config)
+            Connection::open(stream, client, protocol.websocket, config)
                 .await
                 .map(|connection| connection.map(Either::Left))
         } else {
-            Connection::open(stream, client, protocol.websocket, &config)
+            Connection::open(stream, client, protocol.websocket, config)
                 .await
                 .map(|connection| connection.map(Either::Right))
         }
     };
     let result = tokio::select! {
-        () = shutdown.cancelled() => return,
+        () = shared.shutdown.cancelled() => return,
         result = timeout(config.registration_timeout, handshakes) => result,
     };
-    match result {
-        Ok(Ok(Some(Either::Left(connection)))) => connection.serve(id, hub, config).await,
-        Ok(Ok(Some(Either::Right(connection)))) => connection.serve(id, hub, config).await,
-        Ok(Ok(None)) => {}
-        Ok(Err(error)) => debug!(%peer, "{error:#}"),
-        Err(_) => debug!(%peer, "handshake timed out"),
+    let connection = match result {
+        Ok(Ok(Some(connection))) => connection,
+        Ok(Ok(None)) => return metrics.web_requests.add(1),
+        Ok(Err(error)) => {
+            debug!(%peer, "{error:#}");
+            return metrics.failed_handshakes.add(1);
+        }
+        Err(_) => {
+            debug!(%peer, "handshake timed out");
+            return metrics.failed_handshakes.add(1);
+        }
+    };
+    metrics.connected(transport);
+    match connection {
+        Either::Left(connection) => connection.serve(id, shared).await,
+        Either::Right(connection) => connection.serve(id, shared).await,
     }
 }
 
@@ -302,14 +374,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Connection<S> {
         Ok(Some(Self::WebSocket(accepted.into())))
     }
 
-    async fn serve(self, id: u64, hub: mpsc::Sender<crate::hub::HubEvent>, config: Arc<Config>) {
+    async fn serve(self, id: u64, shared: Shared) {
+        let Shared {
+            hub,
+            config,
+            metrics,
+            ..
+        } = shared;
         match self {
             Self::Plain(stream, client) => {
-                session::run(stream, id, describe(client), hub, config).await;
+                session::run(stream, id, describe(client), hub, config, metrics).await;
             }
             Self::WebSocket(websocket) => {
                 let peer = describe(websocket.origin);
-                let session = |stream| session::run(stream, id, peer, hub, config.clone());
+                let session = |stream| session::run(stream, id, peer, hub, config.clone(), metrics);
                 websocket.serve(&config, session).await;
             }
         }

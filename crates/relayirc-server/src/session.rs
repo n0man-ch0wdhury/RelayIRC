@@ -20,6 +20,7 @@ use tokio_util::codec::{Decoder, FramedRead};
 
 use crate::config::Config;
 use crate::hub::{ClientId, HubEvent, NewClient, RejectReason};
+use crate::metrics::Metrics;
 use crate::rate_limit::TokenBucket;
 
 /// Upper bound on bytes moved from the SendQ into the socket write buffer.
@@ -71,6 +72,7 @@ pub async fn run<S>(
     peer: Peer,
     hub: mpsc::Sender<HubEvent>,
     config: Arc<Config>,
+    metrics: Arc<Metrics>,
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -105,7 +107,9 @@ pub async fn run<S>(
         tags_enabled,
     };
     let mut frames = FramedRead::new(reader, codec);
-    if let Some(reason) = read_loop(&mut frames, &mut close, id, &out, &hub, &config).await {
+    if let Some(reason) =
+        read_loop(&mut frames, &mut close, id, &out, &hub, &config, &metrics).await
+    {
         // If the hub is gone, `close` resolves anyway.
         let _ = hub.send(HubEvent::Disconnect { id, reason }).await;
     }
@@ -122,6 +126,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     out: &mpsc::Sender<Bytes>,
     hub: &mpsc::Sender<HubEvent>,
     config: &Config,
+    metrics: &Metrics,
 ) -> Option<String> {
     let mut last_heard = Instant::now();
     let mut ping_sent: Option<Instant> = None;
@@ -163,6 +168,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
         // the sender and nothing is lost.
         let delay = bucket.take(last_heard);
         if !delay.is_zero() {
+            metrics.throttled.add(1);
             tokio::select! {
                 _ = closed(close) => return None,
                 () = sleep(delay) => {}

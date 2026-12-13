@@ -160,6 +160,7 @@ impl Hub {
             history.sweep(now, |key| {
                 self.channels.contains_key(key) || registered(key)
             });
+            self.metrics.history_messages.set(history.len());
         }
     }
 

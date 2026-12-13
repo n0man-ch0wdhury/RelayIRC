@@ -17,6 +17,7 @@ use tracing::{error, warn};
 
 use crate::channel::{Ban, Channel, Ownership, Topic};
 use crate::database;
+use crate::metrics::LOST_WRITES;
 use crate::network::Network;
 
 pub const MAX_SERVER_BANS: usize = 10_000;
@@ -108,6 +109,7 @@ impl Registry {
 
     fn save(&self, save: Save) {
         if self.saves.try_send(save).is_err() {
+            LOST_WRITES.add(1);
             warn!("the disk is too slow; a moderation change will not survive a restart");
         }
     }

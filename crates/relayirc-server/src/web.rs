@@ -1,4 +1,5 @@
-//! The web client: a few static files, served on the WebSocket port.
+//! Just enough HTTP for the web client, a few static files served on the
+//! WebSocket port, and for the metrics.
 
 use std::io::Cursor;
 use std::time::Duration;
@@ -9,6 +10,8 @@ use tokio::io::{
 };
 use tokio::time::timeout;
 use tracing::debug;
+
+use crate::metrics::Metrics;
 
 /// The longest request accepted, up to the end of its headers.
 const MAX_HEAD: usize = 16 * 1024;
@@ -53,6 +56,13 @@ fn rewind<S: AsyncRead + AsyncWrite>(head: Vec<u8>, stream: S) -> Rewound<S> {
     tokio::io::join(Cursor::new(head).chain(reader), writer)
 }
 
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    /// It asks for another protocol, such as WebSocket.
+    upgrade: bool,
+}
+
 /// Answers a request for a file. Anything asking for a WebSocket is returned
 /// untouched, and so is everything if `enabled` is false.
 pub async fn serve<S>(mut stream: S, enabled: bool) -> Result<Option<Rewound<S>>>
@@ -60,44 +70,84 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut head = Vec::new();
-    if !enabled {
-        return Ok(Some(rewind(head, stream)));
+    if enabled {
+        let request = read_request(&mut stream, &mut head).await?;
+        if !request.as_ref().is_some_and(|r| r.upgrade) {
+            send(stream, request, |r| respond(&r.method, &r.path)).await?;
+            return Ok(None);
+        }
     }
-    let response = loop {
+    Ok(Some(rewind(head, stream)))
+}
+
+/// Answers a single request with what `respond` makes of its path.
+pub async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    respond: impl FnOnce(&Request) -> String,
+) -> Result<()> {
+    let request = read_request(&mut stream, &mut Vec::new()).await?;
+    send(stream, request, respond).await
+}
+
+/// Reads into `head`, up to the end of the headers or a little further. `None`
+/// if this is not a proper request.
+async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    head: &mut Vec<u8>,
+) -> Result<Option<Request>> {
+    loop {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut request = httparse::Request::new(&mut headers);
-        match request.parse(&head) {
+        match request.parse(head) {
             Ok(httparse::Status::Complete(_)) => {
-                if request
-                    .headers
-                    .iter()
-                    .any(|h| h.name.eq_ignore_ascii_case("upgrade"))
-                {
-                    return Ok(Some(rewind(head, stream)));
-                }
                 debug!(method = request.method, path = request.path, "web request");
-                break respond(
-                    request.method.unwrap_or_default(),
-                    request.path.unwrap_or_default(),
-                );
+                let mut names = request.headers.iter().map(|header| header.name);
+                return Ok(Some(Request {
+                    method: request.method.unwrap_or_default().into(),
+                    path: request.path.unwrap_or_default().into(),
+                    upgrade: names.any(|name| name.eq_ignore_ascii_case("upgrade")),
+                }));
             }
             Ok(httparse::Status::Partial) if head.len() < MAX_HEAD => {}
-            _ => break response("400 Bad Request", "text/plain", "Bad request\n", true),
+            _ => return Ok(None),
         }
-        let read = stream.read_buf(&mut head).await?;
+        let read = stream.read_buf(head).await?;
         ensure!(read > 0, "closed during the request");
+    }
+}
+
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: Option<Request>,
+    respond: impl FnOnce(&Request) -> String,
+) -> Result<()> {
+    let response = match &request {
+        Some(request) => respond(request),
+        None => response("400 Bad Request", "text/plain", "Bad request\n", true),
     };
     let sent = async {
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await
     };
-    sent.await.context("cannot send the page")?;
+    sent.await.context("cannot send the response")?;
     // Closing with unread input would reset the connection, and could destroy
     // the response on its way.
     let mut sink = [0; 1024];
     let drain = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
     let _ = timeout(Duration::from_millis(500), drain).await;
-    Ok(None)
+    Ok(())
+}
+
+/// The metrics, for any request to `/metrics`.
+pub fn metrics_page(request: &Request, metrics: &Metrics) -> String {
+    let path = request.path.split('?').next().unwrap_or_default();
+    match (request.method.as_str(), path) {
+        ("GET" | "HEAD", "/metrics") => {
+            let kind = "text/plain; version=0.0.4; charset=utf-8";
+            response("200 OK", kind, &metrics.render(), request.method == "GET")
+        }
+        _ => response("404 Not Found", "text/plain", "See /metrics\n", true),
+    }
 }
 
 fn respond(method: &str, target: &str) -> String {
