@@ -73,6 +73,13 @@ impl Hub {
                 }
                 (nick, self.devices([&recipient]))
             };
+            // The sender's other devices show it as well, unless they have just
+            // been found to be recipients.
+            for device in self.devices([&sender]) {
+                if device != id && !recipients.contains(&device) {
+                    recipients.push(device);
+                }
+            }
             if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
                 recipients.push(id);
             }

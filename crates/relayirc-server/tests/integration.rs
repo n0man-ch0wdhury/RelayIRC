@@ -1157,6 +1157,34 @@ async fn devices_of_an_account_are_one_user() {
 }
 
 #[tokio::test]
+async fn sent_messages_appear_on_the_other_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut laptop = Client::create_account(&server, "alice").await;
+    laptop.send("JOIN #c").await;
+    laptop.until("366").await;
+    let mut phone = Client::device(&server, "alice", "alice").await;
+    phone.until("376").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    for device in [&mut laptop, &mut phone] {
+        device.until("JOIN").await;
+    }
+    laptop
+        .send("PRIVMSG #c :one\r\nPRIVMSG bob :two\r\nNOTICE alice :note to self")
+        .await;
+    let seen = phone.pending().await;
+    assert!(seen.iter().all(|message| nick_of(message) == "alice"));
+    let own = [
+        "PRIVMSG #c one",
+        "PRIVMSG bob two",
+        "NOTICE alice note to self",
+    ];
+    assert_eq!(summary(&seen), own);
+    assert_eq!(summary(&laptop.pending().await), own[2..], "no echo");
+    assert_eq!(summary(&bob.pending().await), own[..2]);
+}
+
+#[tokio::test]
 async fn a_guest_who_logs_in_becomes_another_device() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;
