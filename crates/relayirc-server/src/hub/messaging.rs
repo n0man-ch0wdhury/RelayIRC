@@ -86,7 +86,9 @@ impl Hub {
                     self.record(id, id_of_message, command, &irc_lower(target), text);
                 }
             }
-            if let Some(mut relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
+            if let Some(relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
+                let account = self.clients.get(&id).and_then(|c| c.account.as_deref());
+                let mut relay = relay.with_account(account);
                 self.relay(recipients, &mut relay);
             }
         }

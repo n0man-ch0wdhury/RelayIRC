@@ -73,10 +73,20 @@ impl Hub {
         let mask = args.first().map_or("*", String::as_str);
         let multi = self.clients.get(&id).is_some_and(|c| c.caps.multi_prefix);
         let mut reply = self.reply(id);
+        // WHOX: `%` and the wanted fields, optionally with a token to return.
+        let wanted = args.get(1).and_then(|options| options.split_once('%'));
+        let wanted = wanted.map(|(_, fields)| fields.split_once(',').unwrap_or((fields, "")));
         let mut row = |channel: &str, client: &Client, prefix: &str| {
             let star = if client.operator { "*" } else { "" };
             let here = if client.away.is_some() { "G" } else { "H" };
             let flags = format!("{here}{star}{prefix}");
+            if let Some((fields, token)) = wanted {
+                let server = &self.config.server_name;
+                let row = whox_fields(fields, token, channel, client, server, &flags);
+                let row: Vec<&str> = row.iter().map(String::as_str).collect();
+                let realname = fields.contains('r').then_some(&*client.realname);
+                return reply.numeric(RPL_WHOSPCRPL, &row, realname);
+            }
             let detail = format!("0 {}", client.realname);
             let server = &self.config.server_name;
             reply.numeric(
@@ -209,4 +219,35 @@ impl Hub {
             .collect();
         self.numeric(id, RPL_USERHOST, &[], Some(&found.join(" ")));
     }
+}
+
+/// The requested fields, except the real name, in the order that WHOX defines.
+fn whox_fields(
+    fields: &str,
+    token: &str,
+    channel: &str,
+    client: &Client,
+    server: &str,
+    flags: &str,
+) -> Vec<String> {
+    let idle = || client.last_spoke.elapsed().as_secs().to_string();
+    let mut row = Vec::new();
+    for field in "tcuihsnfdlao".chars().filter(|&f| fields.contains(f)) {
+        row.push(match field {
+            't' if token.is_empty() || token.starts_with(':') => "0".into(),
+            't' => token.chars().take(3).collect(),
+            'c' => channel.into(),
+            'u' => client.user().into(),
+            // There are no hidden hosts, so both are the address.
+            'i' | 'h' => client.peer.host.clone(),
+            's' => server.into(),
+            'n' => client.nick().into(),
+            'f' => flags.into(),
+            'd' => "0".into(),
+            'l' => idle(),
+            'a' => client.account.clone().unwrap_or_else(|| "0".into()),
+            _ => "n/a".into(),
+        });
+    }
+    row
 }

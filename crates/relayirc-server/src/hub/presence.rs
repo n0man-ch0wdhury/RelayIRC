@@ -1,4 +1,5 @@
-//! What others can see of a user's state: whether they are away.
+//! What others can see of a user's state: whether they are away, and the account
+//! they are logged in to.
 
 use super::*;
 use relayirc_proto::truncate_utf8;
@@ -47,6 +48,35 @@ impl Hub {
             members.retain(|&member| member != id);
             self.notify_away(id, members);
         }
+    }
+
+    /// Announces a new member. With `extended-join`, that includes the account
+    /// and the real name.
+    pub(super) fn announce_join(&mut self, id: ClientId, key: &str, name: &str) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let join = Message::new("JOIN").from(client.prefix()).param(name);
+        let account = client.account.as_deref().unwrap_or("*");
+        let extended = join.clone().param(account).trailing(&client.realname);
+        let members = self.member_ids(key);
+        let audience = self.with_cap(members.iter().copied(), |caps| !caps.extended_join);
+        self.broadcast(audience, &join);
+        let audience = self.with_cap(members, |caps| caps.extended_join);
+        self.broadcast(audience, &extended);
+    }
+
+    /// Tells those who asked for it that a user has logged in.
+    pub(super) fn announce_login(&mut self, id: ClientId) {
+        let Some(client) = self.clients.get(&id).filter(|c| c.registered) else {
+            return;
+        };
+        let account = client.account.as_deref().unwrap_or("*");
+        let notice = Message::new("ACCOUNT").from(client.prefix()).param(account);
+        let mut audience = self.peers(id);
+        audience.insert(id);
+        let audience = self.with_cap(audience, |caps| caps.account_notify);
+        self.broadcast(audience, &notice);
     }
 
     /// Those of the given clients that have a capability.

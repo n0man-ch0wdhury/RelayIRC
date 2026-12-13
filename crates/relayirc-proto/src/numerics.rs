@@ -31,6 +31,7 @@ pub const RPL_TOPICWHOTIME: u16 = 333;
 pub const RPL_INVITING: u16 = 341;
 pub const RPL_WHOREPLY: u16 = 352;
 pub const RPL_NAMREPLY: u16 = 353;
+pub const RPL_WHOSPCRPL: u16 = 354;
 pub const RPL_ENDOFNAMES: u16 = 366;
 pub const RPL_BANLIST: u16 = 367;
 pub const RPL_ENDOFBANLIST: u16 = 368;

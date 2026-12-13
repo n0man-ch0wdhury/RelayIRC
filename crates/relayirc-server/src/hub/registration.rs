@@ -274,6 +274,7 @@ impl Hub {
                 format!("AWAYLEN={MAX_AWAY_LEN}"),
                 format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),
                 "UTF8ONLY".into(),
+                "WHOX".into(),
             ],
         ] {
             let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
