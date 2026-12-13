@@ -162,6 +162,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/join <#channel>`, `/part [#channel] [reason]` | Join; leave, or close a private conversation |
 | `/msg <target> [text]`, `/me <action>` | Private message; action |
 | `/nick <nick>`, `/whois <nick>` | Rename yourself; look someone up |
+| `/away [reason]` | Mark yourself as away, or without a reason as back |
 | `/topic [#channel] [text]` | Show or change the topic |
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
@@ -177,6 +178,8 @@ If the connection drops, the client reconnects by itself, waiting from 2 seconds
 attempts. It returns to your channels and takes your nickname back when the server releases it. If you
 are logged in, you also get the channel messages you missed. It stops trying if the server rejects the server
 password, if you log in to the same account elsewhere, or if a server operator disconnects you.
+
+Members who are away are dimmed in the member list.
 
 | Key | |
 |---|---|

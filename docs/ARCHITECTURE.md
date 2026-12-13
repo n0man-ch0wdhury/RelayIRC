@@ -23,8 +23,8 @@ one bounded queue, and it applies them one at a time. Consequences:
 - State is limited to one core. A message costs one serialization plus one queue push per recipient.
   Sharding by channel would be the next step, if that ever became the bottleneck.
 
-Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging`, `operators`, `ownership` and
-`queries`.
+Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging`, `operators`, `ownership`,
+`presence` and `queries`.
 
 ## Backpressure
 
