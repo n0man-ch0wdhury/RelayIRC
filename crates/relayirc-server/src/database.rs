@@ -8,12 +8,29 @@ use rusqlite::Connection;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 1] = ["CREATE TABLE accounts (
+const MIGRATIONS: [&str; 2] = [
+    "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
         password_hash TEXT NOT NULL,    -- PHC string
         created_at    INTEGER NOT NULL  -- Unix seconds
-    ) STRICT;"];
+    ) STRICT;",
+    "CREATE TABLE messages (
+        id         INTEGER PRIMARY KEY, -- Unix microseconds, made unique
+        channel    TEXT NOT NULL,       -- case-folded name
+        source     TEXT NOT NULL,       -- nick!user@host
+        command    TEXT NOT NULL,       -- PRIVMSG or NOTICE
+        text       TEXT NOT NULL,
+        expires    INTEGER NOT NULL,    -- Unix microseconds
+        until_seen INTEGER NOT NULL     -- also delete once everyone has it
+    ) STRICT;
+    CREATE TABLE readers (
+        channel TEXT NOT NULL,
+        account TEXT NOT NULL,          -- case-folded name
+        seen    INTEGER NOT NULL,       -- ID of the last message received
+        PRIMARY KEY (channel, account)
+    ) STRICT, WITHOUT ROWID;",
+];
 
 /// Opens the database, creating or upgrading it if necessary.
 pub fn open(path: &Path) -> Result<Connection> {

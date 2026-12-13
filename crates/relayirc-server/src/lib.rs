@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod channel;
 pub mod config;
 pub mod database;
+pub mod history;
 pub mod hub;
 pub mod rate_limit;
 mod server;
