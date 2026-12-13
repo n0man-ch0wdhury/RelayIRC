@@ -75,6 +75,10 @@ location /irc {
 
 Clients then connect to `wss://chat.example.org/irc`.
 
+To offer the web client as well, add `RELAYIRC_WEB_CLIENT=true`, and use `location /` in place of
+`location /irc`. For a page under a path, end both with a slash: `location /irc/` with
+`proxy_pass http://127.0.0.1:8067/;`. `RELAYIRC_WS_ORIGIN` is required here even for the server's own page.
+
 `RELAYIRC_WS_PROXY` matters. Without it, all these users would share the proxy's address, so a ban would
 hit everyone. The server then logs a warning and offers no accounts to them. Name only proxies that you
 control, because the server believes whatever addresses they report.

@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -82,6 +82,19 @@ works as with a socket: a client that stops reading fills the pipe, then its Sen
 
 The address behind a proxy is taken from `X-Forwarded-For`, read from the end and only past proxies named
 in the configuration, since a client can put anything at the beginning.
+
+### Web client
+
+`web/` holds a few static files that are compiled into the server. There is no build step and nothing is
+loaded from elsewhere. `irc.js` has the protocol and state without touching the page, so it is tested
+outside a browser; `app.js` draws it.
+
+Messages come from strangers, so they are only ever inserted as text. As a second barrier, the
+`Content-Security-Policy` allows only the page's own scripts and connections.
+
+The server's own page may connect without `--ws-origin`, if `Origin` and `Host` agree. This is limited to
+TLS, `localhost` and bare addresses: over plain HTTP, anyone could point a domain of theirs at the server,
+and its pages would pass.
 
 ## Watchdog and rate limit
 
