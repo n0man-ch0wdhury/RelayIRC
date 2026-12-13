@@ -155,6 +155,22 @@ Someone who is invited needs no password, but the limit still applies. Members c
 can server operators. It is stored unencrypted if the channel is [registered](#registered-channels), so do not
 use one that protects something else.
 
+### Replies, reactions and typing
+
+Both clients can answer a particular message and react to it. On the web page, point at a message or tap it;
+elsewhere, or without a mouse:
+
+| | |
+|---|---|
+| `/reply <nick> <text>` | Answer the latest message of someone |
+| `/react <emoji> [nick]` | React to the latest message, or the latest of someone; again to take it back |
+| `/typing off`, `/typing on` | Do not let others see that you are typing; or do |
+
+While you write a message, people in the same conversation see that you are typing, but not what. Commands
+are never announced. Replies and reactions are stored like messages where the server keeps history, and
+count towards its 500 messages per channel. People with other clients see them if their client supports them;
+otherwise a reply looks like any message, and reactions do not appear.
+
 ### Registered channels
 
 Normally a channel belongs to whoever joins it first, and is forgotten when it empties. To keep one, log
@@ -216,6 +232,9 @@ The page works on phones, reconnects by itself, and has most commands of the ter
 lists them. It remembers the nickname and channels, never passwords. If you are logged in, it loads the
 latest messages that the server [keeps](#message-history), and older ones as you scroll up.
 
+Notifications for mentions, replies to you and private messages are off until you turn them on with the
+button in the sidebar. They need `https://` or `localhost`, and an open page. Some phones do not allow them.
+
 ### WebSocket
 
 Other web pages can connect by WebSocket, following the [IRCv3 specification](https://ircv3.net/specs/extensions/websocket).
@@ -260,6 +279,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/list`, `/names [#channel]` | List channels; refresh members |
 | `/register <password>`, `/passwd <password>` | Create an account for your nickname; change its password, entering the current one first |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
+| `/bell on`, `/bell off` | Ring the terminal's bell for mentions, replies to you and private messages, or not. Start with `--bell` to turn it on |
 | `/quit [reason]`, `/help` | Exit; show commands |
 
 Where the channel is optional, it defaults to the one on screen. `//text` sends a line starting with `/`.
