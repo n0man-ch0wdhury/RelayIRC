@@ -1336,3 +1336,35 @@ async fn history_settings_outlive_the_channel_and_the_server() {
     op.until("366").await;
     assert_eq!(op.ask("MODE #other").await.params[2..], ["+ntH", "1d"]);
 }
+
+#[tokio::test]
+async fn stored_messages_need_their_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("irc.db");
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nPRIVMSG #c :hi").await;
+    alice.until("366").await;
+    alice.pending().await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let key = dir.path().join("irc.db.key");
+    let moved = dir.path().join("elsewhere");
+    std::fs::rename(&key, &moved).unwrap();
+    let open = |config: Config| Server::new(config).use_database(&path);
+    let error = open(config()).unwrap_err().to_string();
+    assert!(error.contains("restore"), "{error}");
+    assert!(!key.exists(), "a new key would only hide the problem");
+    let with_key = || Config {
+        history_key: Some(moved.clone()),
+        ..config()
+    };
+    open(with_key()).unwrap();
+    let off = Config {
+        history: None,
+        ..config()
+    };
+    open(off).unwrap();
+    open(config()).expect("nothing is left that needs the old key");
+}

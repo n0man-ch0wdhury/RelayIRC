@@ -1,7 +1,6 @@
 //! Recording channel messages and replaying them to members who were away.
 
 use relayirc_proto::PrefixRef;
-use tokio::task::JoinHandle;
 
 use super::*;
 use crate::history::{Entry, Settings, micros};
@@ -12,14 +11,10 @@ pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 const RECEIPT_REFRESH: Duration = Duration::from_secs(3600);
 
 impl Hub {
-    /// Enables history. The returned task ends once the hub is gone and
-    /// everything is written.
-    pub fn use_history(&mut self, db: rusqlite::Connection) -> anyhow::Result<JoinHandle<()>> {
-        let now = Utc::now().timestamp_micros();
-        let (history, writer, newest) = History::start(db, now)?;
+    /// Enables history. `newest` is the highest message ID in use.
+    pub fn use_history(&mut self, history: History, newest: MessageId) {
         self.history = Some(history);
         self.last_message = newest;
-        Ok(writer)
     }
 
     /// The current time in microseconds, or a little more if that is taken.

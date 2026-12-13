@@ -12,6 +12,7 @@ repository = "https://github.com/n0man-ch0wdhury/RelayIRC"
 relayirc-proto = { path = "crates/relayirc-proto", version = "0.1.0" }
 anyhow = "1"
 argon2 = "0.6"
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -11,6 +11,7 @@ pub mod rate_limit;
 mod server;
 pub mod session;
 pub mod tls;
+pub mod vault;
 
 pub use config::Config;
 pub use server::Server;

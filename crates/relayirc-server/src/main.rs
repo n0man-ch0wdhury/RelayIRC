@@ -73,6 +73,11 @@ struct Args {
     #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history)]
     history: History,
 
+    /// File with the key that encrypts kept messages, created if missing
+    /// [default: the --db file's name followed by .key]
+    #[arg(long, value_name = "FILE")]
+    history_key: Option<PathBuf>,
+
     /// Delete kept messages as soon as every member has received them. Channel
     /// operators can change it with mode +D
     #[arg(long)]
@@ -148,6 +153,7 @@ impl Args {
             password: self.password.clone().filter(|p| !p.is_empty()),
             history: self.history,
             history_until_seen: self.history_until_seen,
+            history_key: self.history_key.clone(),
             max_clients: self.max_clients as usize,
             rate: self.rate.into(),
             burst: self.burst.into(),

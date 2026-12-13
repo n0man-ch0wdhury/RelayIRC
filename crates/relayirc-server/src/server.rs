@@ -7,20 +7,25 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, bail};
+use chrono::Utc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{Instrument, debug, error, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::accounts::{AccountStore, Accounts};
 use crate::config::Config;
 use crate::database;
+use crate::history::{self, History, MessageId};
 use crate::hub::Hub;
 use crate::session::{self, Peer};
+use crate::vault::Vault;
 
 /// Events waiting for the hub. When full, sessions stop reading their sockets.
 const HUB_QUEUE: usize = 1024;
@@ -35,7 +40,7 @@ pub struct Server {
     config: Arc<Config>,
     listeners: Vec<Listener>,
     accounts: Option<(AccountStore, HashSet<String>)>,
-    history: Option<rusqlite::Connection>,
+    history: Option<(History, JoinHandle<()>, MessageId)>,
 }
 
 impl Server {
@@ -65,15 +70,39 @@ impl Server {
     }
 
     /// Enables accounts and, unless the configuration says otherwise, message
-    /// history, both stored in the given SQLite file.
+    /// history, both stored in the given SQLite file. Must be called within a
+    /// Tokio runtime.
     pub fn use_database(&mut self, path: &Path) -> anyhow::Result<()> {
         let store = AccountStore::new(database::open(path)?);
         let keys = store.keys()?;
         self.accounts = Some((store, keys));
-        if self.config.history.is_some() {
-            // A connection of its own, since it is used by another thread.
-            self.history = Some(database::open(path)?);
+        // A connection of its own, since it is used by another thread.
+        let db = database::open(path)?;
+        if self.config.history.is_none() {
+            return history::erase(&db);
         }
+        let key = self.config.history_key.clone().unwrap_or_else(|| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".key");
+            name.into()
+        });
+        let advice = || {
+            let key = key.display();
+            format!(
+                "stored messages need the key they were encrypted with; restore {key}, \
+                 or start once with --history off to delete them"
+            )
+        };
+        let vault = match Vault::open(&key)? {
+            Some(vault) => vault,
+            None if history::has_encrypted(&db)? => bail!("{}", advice()),
+            None => {
+                info!(path = %key.display(), "created a key for message history");
+                Vault::create(&key)?
+            }
+        };
+        let now = Utc::now().timestamp_micros();
+        self.history = Some(History::start(db, vault, now).with_context(advice)?);
         Ok(())
     }
 
@@ -84,12 +113,9 @@ impl Server {
             .accounts
             .map(|(store, keys)| Accounts::start(store, keys, hub_tx.clone()));
         let mut hub = Hub::new(self.config.clone(), accounts);
-        let history_writer = self.history.and_then(|db| match hub.use_history(db) {
-            Ok(writer) => Some(writer),
-            Err(error) => {
-                error!(%error, "cannot load history; continuing without it");
-                None
-            }
+        let history_writer = self.history.map(|(history, writer, newest)| {
+            hub.use_history(history, newest);
+            writer
         });
         let hub = tokio::spawn(hub.run(hub_rx, shutdown.clone()));
         let slots = Arc::new(Semaphore::new(self.config.max_clients));
