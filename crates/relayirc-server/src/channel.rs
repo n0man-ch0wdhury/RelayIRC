@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use relayirc_proto::irc_lower;
+use relayirc_proto::{irc_eq, irc_lower};
 
 use crate::history::format_retention;
 use crate::hub::ClientId;
@@ -29,14 +29,14 @@ impl Member {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Topic {
     pub text: String,
     pub set_by: String,
     pub set_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ban {
     pub mask: String,
     pub set_by: String,
@@ -89,6 +89,25 @@ impl std::fmt::Display for Modes {
     }
 }
 
+/// `+r`: who a channel belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ownership {
+    /// An account.
+    pub owner: String,
+    /// `+a`: accounts that are always operators, besides the owner.
+    pub operators: Vec<String>,
+}
+
+impl Ownership {
+    pub fn is_owner(&self, account: &str) -> bool {
+        irc_eq(&self.owner, account)
+    }
+
+    pub fn is_operator(&self, account: &str) -> bool {
+        self.is_owner(account) || self.operators.iter().any(|name| irc_eq(name, account))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinDenied {
     InviteOnly,
@@ -104,6 +123,8 @@ pub struct Channel {
     pub modes: Modes,
     /// `+H`: how long messages are kept for members who are away.
     pub retention: Option<Duration>,
+    /// `None` unless registered.
+    pub ownership: Option<Ownership>,
     pub bans: Vec<Ban>,
     pub members: BTreeMap<ClientId, Member>,
     /// Clients with an unused invitation.
@@ -124,6 +145,7 @@ impl Channel {
                 until_seen: false,
             },
             retention: None,
+            ownership: None,
             bans: Vec::new(),
             members: BTreeMap::new(),
             invited: HashSet::new(),
@@ -136,9 +158,11 @@ impl Channel {
 
     /// The channel's modes as reported by `MODE`: letters, then parameters.
     pub fn mode_params(&self) -> Vec<String> {
+        let registered = if self.ownership.is_some() { "r" } else { "" };
+        let modes = format!("{}{registered}", self.modes);
         match self.retention {
-            Some(time) => vec![format!("{}H", self.modes), format_retention(time)],
-            None => vec![self.modes.to_string()],
+            Some(time) => vec![format!("{modes}H"), format_retention(time)],
+            None => vec![modes],
         }
     }
 

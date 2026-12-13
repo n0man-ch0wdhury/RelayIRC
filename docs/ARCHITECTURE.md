@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -23,7 +23,8 @@ one bounded queue, and it applies them one at a time. Consequences:
 - State is limited to one core. A message costs one serialization plus one queue push per recipient.
   Sharding by channel would be the next step, if that ever became the bottleneck.
 
-Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging` and `queries`.
+Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging`, `operators`, `ownership` and
+`queries`.
 
 ## Backpressure
 
@@ -130,6 +131,20 @@ of dropping old ones.
 
 A sweep every few seconds deletes messages that have expired, and under `+D` those that every account has
 received. `secure_delete` makes SQLite overwrite them in the database file.
+
+## Moderation
+
+Two checks guard every privileged action: `require_operator` for channels and `require_server_operator`
+for the server. The first also accepts the owner of a registered channel, its permanent operators and
+server operators, and logs when one of the last steps in.
+
+Server operators are named on the command line, not in the database, so that nobody can gain the status
+through the server itself. The accounts must exist at startup. Otherwise whoever registered the name first
+would get the status.
+
+The registry holds server bans and registered channels in memory and writes them like history does. A
+registered channel does not exist in the hub while it is empty. The first join restores it before checking
+bans and invitations, and drops it again if the join is refused.
 
 ## Client reconnection
 

@@ -14,8 +14,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::warn;
 
+use crate::database;
 use crate::vault::Vault;
 
 pub const MIN_RETENTION: Duration = Duration::from_secs(60);
@@ -32,8 +33,6 @@ const LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
 const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
-/// Changes written in one transaction.
-const SAVE_BATCH: usize = 500;
 
 /// A message's identity and time in one: microseconds since the Unix epoch,
 /// adjusted to be unique and increasing.
@@ -203,8 +202,8 @@ impl History {
         drop(rows);
         drop(query);
 
-        let (saves, queue) = mpsc::channel(SAVE_QUEUE);
-        let writer = tokio::task::spawn_blocking(move || write_saves(db, &vault, queue));
+        let (saves, writer) =
+            database::start_writer(db, SAVE_QUEUE, move |tx, save| write(tx, &vault, save));
         let history = Self {
             rooms,
             settings,
@@ -504,28 +503,6 @@ fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) 
     Ok(())
 }
 
-fn write_saves(mut db: Connection, vault: &Vault, mut queue: mpsc::Receiver<Save>) {
-    while let Some(first) = queue.blocking_recv() {
-        let mut batch = vec![first];
-        while batch.len() < SAVE_BATCH
-            && let Ok(save) = queue.try_recv()
-        {
-            batch.push(save);
-        }
-        if let Err(error) = write_batch(&mut db, vault, &batch) {
-            error!(%error, "cannot save history");
-        }
-    }
-}
-
-fn write_batch(db: &mut Connection, vault: &Vault, batch: &[Save]) -> Result<()> {
-    let tx = db.transaction()?;
-    for save in batch {
-        write(&tx, vault, save)?;
-    }
-    Ok(tx.commit()?)
-}
-
 fn write(tx: &Transaction, vault: &Vault, save: &Save) -> Result<()> {
     match save {
         Save::Settings {
@@ -570,7 +547,6 @@ fn write(tx: &Transaction, vault: &Vault, save: &Save) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database;
     use crate::vault::test_vault;
 
     fn entry(id: MessageId, expires: i64, until_seen: bool) -> Entry {

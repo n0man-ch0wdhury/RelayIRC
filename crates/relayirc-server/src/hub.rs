@@ -11,6 +11,8 @@ mod accounts;
 mod channels;
 mod history;
 mod messaging;
+mod operators;
+mod ownership;
 mod queries;
 mod registration;
 
@@ -33,6 +35,7 @@ use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
 use crate::history::{History, MessageId};
+use crate::registry::Registry;
 use crate::session::{Close, Peer};
 use history::RECEIPT_INTERVAL;
 
@@ -135,6 +138,8 @@ struct Client {
     /// `CAP` negotiation is open, which holds back registration.
     negotiating: bool,
     registered: bool,
+    /// User mode `+o`: a server operator.
+    operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
     /// The account this client has logged in to.
@@ -177,6 +182,7 @@ impl Client {
             password: None,
             negotiating: false,
             registered: false,
+            operator: false,
             invisible: false,
             account: None,
             sasl: None,
@@ -325,6 +331,8 @@ pub struct Hub {
     /// `None` if the server runs without a database.
     accounts: Option<Accounts>,
     history: Option<History>,
+    /// `None` without a database, as is `history`.
+    registry: Option<Registry>,
     /// The last message ID given out.
     last_message: MessageId,
     /// Recent login and registration attempts by network.
@@ -343,6 +351,7 @@ impl Hub {
             channels: HashMap::new(),
             accounts,
             history: None,
+            registry: None,
             last_message: 0,
             attempts: HashMap::new(),
             overflowed: Vec::new(),
@@ -365,6 +374,7 @@ impl Hub {
                     self.drop_unregistered();
                     self.forget_attempts();
                     self.sweep_history();
+                    self.sweep_registry();
                 }
                 _ = receipts.tick() => self.request_receipts(),
                 event = events.recv() => match event {
@@ -379,7 +389,9 @@ impl Hub {
     fn handle(&mut self, event: HubEvent) {
         match event {
             HubEvent::Connect(new) => {
-                self.clients.insert(new.id, Client::new(new));
+                let id = new.id;
+                self.clients.insert(id, Client::new(new));
+                self.refuse_banned(id);
             }
             HubEvent::Command { id, message } => self.dispatch(id, message),
             HubEvent::Reject { id, reason } => match reason {
@@ -428,6 +440,11 @@ impl Hub {
             "MODE" => self.mode(id, args),
             "KICK" => self.kick(id, args),
             "INVITE" => self.invite(id, args),
+            "OPER" => self.oper(id),
+            "KILL" => self.kill(id, args),
+            "KLINE" => self.ban_network(id, args),
+            "UNKLINE" => self.unban_network(id, args),
+            "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
@@ -476,6 +493,16 @@ impl Hub {
 
     fn broadcast_channel(&mut self, key: &str, message: &Message) {
         self.broadcast(self.member_ids(key), message);
+    }
+
+    /// Tells a channel what `by` did. A server operator may not be a member, but
+    /// gets to see the result as well.
+    fn announce(&mut self, by: ClientId, key: &str, message: &Message) {
+        let mut audience = self.member_ids(key);
+        if !audience.contains(&by) {
+            audience.push(by);
+        }
+        self.broadcast(audience, message);
     }
 
     fn reply(&self, id: ClientId) -> Reply {
@@ -582,12 +609,28 @@ impl Hub {
         }
     }
 
+    /// Like `require_member`, but server operators need not be members.
+    fn require_presence(&mut self, id: ClientId, name: &str) -> Option<String> {
+        if self.is_server_operator(id) {
+            self.require_channel(id, name)
+        } else {
+            self.require_member(id, name)
+        }
+    }
+
     /// The authorization check behind every privileged channel action. Returns
-    /// the channel key only for a current operator, and otherwise sends 403,
-    /// 442 or 482.
+    /// the channel key only for a current operator of the channel or the
+    /// server, and otherwise sends 403, 442 or 482.
     fn require_operator(&mut self, id: ClientId, name: &str) -> Option<String> {
-        let key = self.require_member(id, name)?;
-        if self.channels[&key].is_op(id) {
+        let key = self.require_presence(id, name)?;
+        if self.channels[&key].is_op(id) || self.has_standing(id, &key) {
+            Some(key)
+        } else if self.is_server_operator(id) {
+            info!(
+                by = self.hostmask(id),
+                channel = key,
+                "server operator steps in"
+            );
             Some(key)
         } else {
             self.error(

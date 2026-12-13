@@ -222,9 +222,12 @@ impl Hub {
             client.account = Some(name);
             let channels: Vec<String> = client.channels.iter().cloned().collect();
             for key in channels {
+                self.restore_standing(id, &key);
                 self.replay_missed(id, &key);
             }
         }
+        // During registration this waits until after the welcome.
+        self.grant_operator(id);
     }
 
     fn login_failed(&mut self, id: ClientId, text: &str) {

@@ -67,6 +67,11 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     db: Option<PathBuf>,
 
+    /// Account that becomes a server operator when it logs in. It must already
+    /// be registered. May be repeated
+    #[arg(long, value_name = "ACCOUNT", requires = "db")]
+    operator: Vec<String>,
+
     /// How long channels keep messages for logged-in members who are away: from
     /// 1m to 7d, or off. Channel operators can change it with mode +H. Needs
     /// --db
@@ -151,6 +156,7 @@ impl Args {
             network: self.network.clone(),
             motd: motd.lines().map(str::to_owned).collect(),
             password: self.password.clone().filter(|p| !p.is_empty()),
+            operators: self.operator.clone(),
             history: self.history,
             history_until_seen: self.history_until_seen,
             history_key: self.history_key.clone(),

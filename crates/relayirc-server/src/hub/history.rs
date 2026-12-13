@@ -150,7 +150,14 @@ impl Hub {
         }
         if let Some(history) = &mut self.history {
             let now = Utc::now().timestamp_micros();
-            history.sweep(now, |key| self.channels.contains_key(key));
+            // Registered channels keep their settings for as long as they exist.
+            let registered = |key: &str| {
+                let registry = self.registry.as_ref();
+                registry.is_some_and(|registry| registry.is_registered(key))
+            };
+            history.sweep(now, |key| {
+                self.channels.contains_key(key) || registered(key)
+            });
         }
     }
 
