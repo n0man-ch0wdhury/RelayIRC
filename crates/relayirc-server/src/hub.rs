@@ -168,7 +168,7 @@ struct User {
     operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
-    /// Why the user is away, if they are.
+    /// Why the user is away, if all of their devices are.
     away: Option<String>,
     /// The account this user has logged in to.
     account: Option<String>,
@@ -223,6 +223,8 @@ impl User {
 /// One connection.
 struct Client {
     user: UserId,
+    /// Why the user is away from this device, if they are.
+    away: Option<String>,
     peer: Peer,
     password: Option<String>,
     /// `CAP` negotiation is open, which holds back registration.
@@ -257,6 +259,7 @@ impl Client {
     fn new(new: NewClient) -> Self {
         Self {
             user: UserId(new.id),
+            away: None,
             peer: new.peer,
             password: None,
             negotiating: false,
@@ -800,6 +803,8 @@ impl Hub {
             user.devices.retain(|&device| device != id);
             if user.devices.is_empty() {
                 self.remove_user(client.user, reason);
+            } else {
+                self.update_away(client.user, None);
             }
         }
         client.close.send_replace(Some(Close {

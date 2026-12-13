@@ -90,6 +90,7 @@ impl Hub {
             client.user = user;
             user_state.devices.push(id);
             self.registered += 1;
+            self.update_away(user, None);
         }
     }
 

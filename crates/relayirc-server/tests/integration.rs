@@ -1185,6 +1185,39 @@ async fn sent_messages_appear_on_the_other_devices() {
 }
 
 #[tokio::test]
+async fn users_are_away_when_all_their_devices_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut laptop = Client::create_account(&server, "alice").await;
+    laptop.send("JOIN #c").await;
+    laptop.until("366").await;
+    let mut phone = Client::device(&server, "alice", "alice").await;
+    phone.until("376").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    bob.ask("CAP REQ away-notify").await;
+    for device in [&mut laptop, &mut phone] {
+        device.until("JOIN").await;
+    }
+
+    let answer = laptop.ask("AWAY :lunch").await;
+    assert_eq!(answer.command, "306");
+    assert!(answer.params[1].contains("other devices"), "{answer:?}");
+    assert!(bob.pending().await.is_empty(), "still at the phone");
+    phone.ask("AWAY :in a tunnel").await;
+    assert_eq!(bob.recv().await.params, ["in a tunnel"]);
+    assert_eq!(bob.ask("PRIVMSG alice :hi").await.params[2], "in a tunnel");
+    phone.until("PRIVMSG").await;
+    assert_eq!(phone.ask("AWAY").await.command, "305");
+    assert!(bob.recv().await.params.is_empty());
+    // When the phone is gone, only the laptop counts. Another device is there.
+    phone.send("QUIT").await;
+    assert_eq!(bob.recv().await.params, ["lunch"]);
+    let mut tablet = Client::device(&server, "alice", "alice").await;
+    tablet.until("376").await;
+    assert_eq!(bob.recv().await.command, "AWAY");
+}
+
+#[tokio::test]
 async fn a_guest_who_logs_in_becomes_another_device() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;

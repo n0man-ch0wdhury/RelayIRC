@@ -11,19 +11,51 @@ impl Hub {
     pub(super) fn away(&mut self, id: ClientId, args: &[String]) {
         let reason = args.first().map(|r| truncate_utf8(r, MAX_AWAY_LEN));
         let reason = reason.filter(|r| !r.is_empty()).map(str::to_owned);
-        let Some(user) = self.identity_mut(id) else {
+        let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
-        let changed = user.away != reason;
-        user.away = reason;
-        if user.away.is_some() {
-            self.error(id, RPL_NOWAWAY, &[], "You have been marked as being away");
+        let user = client.user;
+        client.away.clone_from(&reason);
+        let leaving = reason.is_some();
+        self.update_away(user, reason);
+        let away = self.users.get(&user).is_some_and(|u| u.away.is_some());
+        let (code, text) = match (leaving, away) {
+            (false, _) => (RPL_UNAWAY, "You are no longer marked as being away"),
+            (true, true) => (RPL_NOWAWAY, "You have been marked as being away"),
+            (true, false) => (
+                RPL_NOWAWAY,
+                "You will be marked as being away once your other devices are",
+            ),
+        };
+        self.error(id, code, &[], text);
+    }
+
+    /// Works out whether a user is away, after one of their devices came, went
+    /// or changed. They are if all devices are, for the reason given last.
+    pub(super) fn update_away(&mut self, id: UserId, latest: Option<String>) {
+        let Some(user) = self.users.get(&id) else {
+            return;
+        };
+        let mut reasons: Vec<Option<&String>> = user
+            .devices
+            .iter()
+            .filter_map(|device| self.clients.get(device))
+            .map(|client| client.away.as_ref())
+            .collect();
+        // With several to choose from, the current one stays.
+        reasons.sort_by_key(|reason| *reason != user.away.as_ref());
+        let away = if reasons.iter().all(Option::is_some) {
+            latest.or_else(|| reasons.first().copied().flatten().cloned())
         } else {
-            let text = "You are no longer marked as being away";
-            self.error(id, RPL_UNAWAY, &[], text);
-        }
-        if changed && let Some(user) = self.user_id(id) {
-            self.notify_away(user, &self.peers(user));
+            None
+        };
+        if away != user.away
+            && let Some(user) = self.users.get_mut(&id)
+        {
+            user.away = away;
+            if user.registered {
+                self.notify_away(id, &self.peers(id));
+            }
         }
     }
 
