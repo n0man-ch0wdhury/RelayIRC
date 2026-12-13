@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use relayirc_proto::numerics::*;
 use relayirc_proto::{Message, irc_eq, irc_lower, truncate_utf8};
@@ -14,11 +14,14 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 const MAX_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
-const WANTED_CAPS: [&str; 4] = [
+/// Message IDs remembered to recognize duplicates.
+const MAX_IDS: usize = 5000;
+const WANTED_CAPS: [&str; 5] = [
     "message-tags",
     "server-time",
     "echo-message",
     "multi-prefix",
+    "batch",
 ];
 /// Command, usage and summary, for `/help` and completion.
 const COMMANDS: [(&str, &str, &str); 17] = [
@@ -102,6 +105,8 @@ pub struct Buffer {
     pub topic: String,
     pub joined: bool,
     members: BTreeMap<String, Member>,
+    /// The day of the last message, to mark where a new one starts.
+    day: NaiveDate,
     /// The next `RPL_NAMREPLY` starts a new list.
     names_complete: bool,
 }
@@ -118,6 +123,7 @@ impl Buffer {
             topic: String::new(),
             joined: false,
             members: BTreeMap::new(),
+            day: Local::now().date_naive(),
             names_complete: true,
         }
     }
@@ -302,6 +308,11 @@ pub struct App {
     /// Keys of channels being joined again, which must not take the focus.
     rejoining: HashSet<String>,
     reconnect: bool,
+    /// IDs of recent messages, also in order of arrival.
+    ids: HashSet<String>,
+    id_order: VecDeque<String>,
+    /// The buffer that missed messages are being replayed to.
+    replaying: Option<usize>,
     echo: bool,
     offered_caps: Vec<String>,
     support: Support,
@@ -335,6 +346,9 @@ impl App {
             channels: identity.channels.clone(),
             rejoining: HashSet::new(),
             reconnect: false,
+            ids: HashSet::new(),
+            id_order: VecDeque::new(),
+            replaying: None,
             echo: false,
             offered_caps: Vec::new(),
             support: Support::default(),
@@ -484,6 +498,7 @@ impl App {
         self.support = Support::default();
         // Anything still queued was meant for the old session.
         self.outgoing.clear();
+        self.replaying = None;
         self.nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
         self.event(0, "Reconnected");
         self.register();
@@ -535,6 +550,12 @@ impl App {
         match message.command.to_ascii_uppercase().as_str() {
             "PING" => self.send(Message::new("PONG").trailing(arg(0))),
             "PONG" | "TAGMSG" => {}
+            "BATCH" if arg(0).starts_with('-') => {
+                if let Some(index) = self.replaying.take().filter(|&i| i < self.buffers.len()) {
+                    self.event(index, "End of missed messages");
+                }
+            }
+            "BATCH" => {}
             "CAP" => self.on_cap(message),
             "AUTHENTICATE" => self.send_credentials(),
             "PRIVMSG" | "NOTICE" => self.on_text(message),
@@ -735,6 +756,14 @@ impl App {
         let (Some(target), Some(text)) = (message.arg(0), message.arg(1)) else {
             return;
         };
+        let tag = |key| {
+            let tag = message.tags.iter().find(|tag| tag.key == key);
+            tag.map(|tag| tag.value.as_str())
+        };
+        // After a lost connection the server repeats what may not have arrived.
+        if tag("msgid").is_some_and(|id| !self.is_new(id)) {
+            return;
+        }
         let notice = message.command.eq_ignore_ascii_case("NOTICE");
         let time = message
             .tags
@@ -761,7 +790,25 @@ impl App {
         } else {
             self.open(&from, BufferKind::Query)
         };
+        if tag("batch").is_some() && self.replaying.is_none() {
+            self.replaying = Some(index);
+            self.event(index, "Messages you missed:");
+        }
         self.show_text(index, time, &from, text, notice);
+    }
+
+    /// Remembers a message ID. False if it was known already.
+    fn is_new(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.into()) {
+            return false;
+        }
+        self.id_order.push_back(id.into());
+        if self.id_order.len() > MAX_IDS
+            && let Some(oldest) = self.id_order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
     }
 
     fn show_text(
@@ -780,6 +827,10 @@ impl App {
             None if notice => (LineKind::Notice, text),
             None => (LineKind::Message, text),
         };
+        let day = time.date_naive();
+        if std::mem::replace(&mut self.buffers[index].day, day) != day {
+            self.event(index, day.format("%A, %-d %B %Y").to_string());
+        }
         let private = self.buffers[index].kind == BufferKind::Query;
         let highlight =
             !irc_eq(from, &self.nick) && !notice && (private || mentions(text, &self.nick));
@@ -1880,6 +1931,40 @@ mod tests {
         assert_eq!(last(&app, 1).text, "hello");
         feed(&mut app, ":me!u@h PRIVMSG bob :yo");
         assert_eq!(app.buffers[2].name, "bob");
+    }
+
+    #[test]
+    fn missed_messages_are_marked_and_not_repeated() {
+        let mut app = joined();
+        feed(&mut app, "@msgid=1 :op!u@h PRIVMSG #c :live");
+        let before = app.buffers[1].lines.len();
+        feed(&mut app, ":s BATCH +h chathistory #c");
+        feed(&mut app, "@batch=h;msgid=1 :op!u@h PRIVMSG #c :live");
+        feed(&mut app, ":s BATCH -h");
+        assert_eq!(app.buffers[1].lines.len(), before, "nothing new to show");
+
+        feed(&mut app, ":s BATCH +h chathistory #c");
+        for id in [1, 2, 3] {
+            let time = "2020-02-03T12:00:00.000Z";
+            let tags = format!("@batch=h;msgid={id};time={time}");
+            feed(&mut app, &format!("{tags} :op!u@h PRIVMSG #c :m{id}"));
+        }
+        feed(&mut app, ":s BATCH -h");
+        feed(&mut app, "@msgid=4 :op!u@h PRIVMSG #c :now");
+        let lines: Vec<&str> = app.buffers[1]
+            .lines
+            .iter()
+            .skip(before)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(lines[0], "Messages you missed:");
+        assert!(lines[1].ends_with("February 2020"), "{lines:?}");
+        assert_eq!(lines[2..5], ["m2", "m3", "End of missed messages"]);
+        assert_eq!(
+            (lines.len(), lines[6]),
+            (7, "now"),
+            "today is marked as well"
+        );
     }
 
     #[test]
