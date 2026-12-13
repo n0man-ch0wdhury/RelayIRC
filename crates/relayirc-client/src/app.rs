@@ -21,7 +21,7 @@ const WANTED_CAPS: [&str; 4] = [
     "multi-prefix",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 16] = [
+const COMMANDS: [(&str, &str, &str); 17] = [
     ("/help", "", "show this list"),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
@@ -36,6 +36,11 @@ const COMMANDS: [(&str, &str, &str); 16] = [
         "/part",
         "[#channel] [reason]",
         "leave a channel or close a conversation",
+    ),
+    (
+        "/passwd",
+        "<new password>",
+        "change your account's password",
     ),
     ("/quit", "[reason]", "disconnect and exit"),
     ("/reconnect", "", "connect again now"),
@@ -283,8 +288,8 @@ pub struct App {
     password: Option<String>,
     login: Option<Login>,
     private: bool,
-    /// The password of an account being created.
-    registering: Option<String>,
+    /// The password of an account being created or changed.
+    new_password: Option<String>,
     /// The account this session is logged in to.
     account: Option<String>,
     /// The nickname asked for at startup.
@@ -323,7 +328,7 @@ impl App {
             password: identity.password.clone(),
             login: identity.login.clone(),
             private: identity.private,
-            registering: None,
+            new_password: None,
             account: None,
             first_nick: identity.nick.clone(),
             reclaim: None,
@@ -627,19 +632,27 @@ impl App {
                     format!("Account {account} created. Next time, start with --account {account}");
                 self.info(self.active, text);
                 // From now on, log in when reconnecting.
-                self.login = self.registering.take().map(|password| Login {
+                self.login = self.new_password.take().map(|password| Login {
                     account: account.into(),
                     password,
                 });
             }
+            "PASSWD" if arg(0) == "SUCCESS" => {
+                self.info(self.active, "Password changed");
+                if let (Some(login), Some(password)) = (&mut self.login, self.new_password.take()) {
+                    login.password = password;
+                }
+            }
             "FAIL" => {
-                self.registering = None;
+                self.new_password = None;
                 self.error(message.params.last().map_or("", String::as_str));
             }
             "ERROR" => {
                 // Another of our own clients has taken over. Coming back would
                 // replace it in turn, and so on without end.
                 self.refused |= arg(0).starts_with("Replaced by");
+                // The password we have is no longer right.
+                self.refused |= arg(0) == "Password changed";
                 self.note(0, LineKind::Error, arg(0));
             }
             _ => self.info(
@@ -1241,11 +1254,18 @@ impl App {
                 if !offered("draft/account-registration") {
                     return self.error("This server does not offer accounts");
                 }
-                self.registering = Some(args.into());
+                self.new_password = Some(args.into());
                 Message::new("REGISTER")
                     .param("*")
                     .param("*")
                     .trailing(args)
+            }
+            "/passwd" if !args.is_empty() => {
+                if self.account.is_none() {
+                    return self.error("Log in first, by starting with --account");
+                }
+                self.new_password = Some(args.into());
+                Message::new("PASSWD").trailing(args)
             }
             "/whois" if !first.is_empty() => Message::new("WHOIS").param(first),
             "/list" => Message::new("LIST"),
@@ -1328,10 +1348,13 @@ impl App {
 
 /// Where the password starts in a command that contains one.
 fn secret_start(text: &str) -> Option<usize> {
-    const COMMAND: &str = "/register ";
-    text.get(..COMMAND.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(COMMAND))
-        .then_some(COMMAND.len())
+    ["/register ", "/passwd "]
+        .into_iter()
+        .find(|command| {
+            text.get(..command.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(command))
+        })
+        .map(str::len)
 }
 
 fn split_word(s: &str) -> (&str, &str) {
@@ -1726,6 +1749,25 @@ mod tests {
         enter(&mut app, "/register pass phrase");
         feed(&mut app, ":s REGISTER SUCCESS me :Account created");
         assert_eq!(app.login.unwrap().password, "pass phrase");
+    }
+
+    #[test]
+    fn changing_the_password() {
+        let mut app = with_login("old password");
+        assert!(enter(&mut app, "/passwd new password").is_empty());
+        feed(&mut app, ":s 900 me me!u@h me :You are now logged in as me");
+        typed(&mut app, "/passwd abc");
+        assert_eq!(app.input.displayed().0, "/passwd ***");
+        ctrl(&mut app, 'u');
+        let line = "PASSWD :new password";
+        assert_eq!(enter(&mut app, "/passwd new password"), [line]);
+        feed(&mut app, ":s FAIL PASSWD WEAK_PASSWORD me :No");
+        assert_eq!(app.login.as_ref().unwrap().password, "old password");
+        enter(&mut app, "/passwd new password");
+        feed(&mut app, ":s PASSWD SUCCESS me :Password changed");
+        assert_eq!(app.login.as_ref().unwrap().password, "new password");
+        feed(&mut app, "ERROR :Password changed");
+        assert!(app.refused);
     }
 
     #[test]
