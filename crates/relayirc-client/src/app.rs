@@ -3,19 +3,24 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use relayirc_proto::numerics::*;
-use relayirc_proto::{Message, irc_eq, irc_lower, truncate_utf8};
+use relayirc_proto::{Message, Tag, irc_eq, irc_lower, truncate_utf8};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 const MAX_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
 /// Message IDs remembered to recognize duplicates.
 const MAX_IDS: usize = 5000;
+/// While typing, others are told this often, and believe it for twice as long.
+const TYPING_EVERY: Duration = Duration::from_secs(3);
+/// Graphemes of a message shown where another refers to it.
+const QUOTE_LEN: usize = 30;
 const WANTED_CAPS: [&str; 8] = [
     "message-tags",
     "server-time",
@@ -27,7 +32,12 @@ const WANTED_CAPS: [&str; 8] = [
     "extended-join",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 24] = [
+const COMMANDS: [(&str, &str, &str); 28] = [
+    (
+        "/bell",
+        "<on|off>",
+        "ring for mentions and private messages",
+    ),
     ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/help", "", "show this list"),
     (
@@ -72,11 +82,26 @@ const COMMANDS: [(&str, &str, &str); 24] = [
     ("/quit", "[reason]", "disconnect and exit"),
     ("/reconnect", "", "connect again now"),
     (
+        "/react",
+        "<emoji> [nick]",
+        "react to the latest message, or take it back",
+    ),
+    (
         "/register",
         "<password>",
         "create an account for your nickname",
     ),
+    (
+        "/reply",
+        "<nick> <text>",
+        "answer the latest message of someone",
+    ),
     ("/topic", "[#channel] [text]", "show or change the topic"),
+    (
+        "/typing",
+        "<on|off>",
+        "whether others see that you are typing",
+    ),
     ("/unignore", "<nick>", "show again what someone writes"),
     ("/unkline", "<address>", "lift a server ban"),
     ("/whois", "<nick>", "look someone up"),
@@ -102,6 +127,21 @@ pub struct Line {
     pub text: String,
     /// The line mentions the user.
     pub highlight: bool,
+    /// The message ID, if it has one.
+    id: String,
+}
+
+/// A message as it arrives.
+struct Incoming<'a> {
+    time: DateTime<Local>,
+    from: &'a str,
+    text: &'a str,
+    notice: bool,
+    id: &'a str,
+    /// The ID of the message it answers.
+    reply: &'a str,
+    /// Not from the server's history.
+    live: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +170,10 @@ pub struct Buffer {
     pub highlight: bool,
     pub topic: String,
     pub joined: bool,
+    /// Who is typing, by key, and when to stop believing it.
+    typing: BTreeMap<String, (String, Instant)>,
+    /// When we last said that we are typing.
+    told_typing: Option<Instant>,
     /// For a conversation, the away message last shown.
     away: String,
     members: BTreeMap<String, Member>,
@@ -150,6 +194,8 @@ impl Buffer {
             highlight: false,
             topic: String::new(),
             joined: false,
+            typing: BTreeMap::new(),
+            told_typing: None,
             away: String::new(),
             members: BTreeMap::new(),
             day: Local::now().date_naive(),
@@ -166,6 +212,23 @@ impl Buffer {
         if self.scroll > 0 {
             self.scroll = (self.scroll + 1).min(self.lines.len() - 1);
         }
+    }
+
+    /// The latest message of someone, or else of anyone but `own`.
+    fn latest(&self, nick: &str, own: &str) -> Option<&Line> {
+        self.lines.iter().rev().find(|line| {
+            let fits = if nick.is_empty() {
+                !irc_eq(&line.from, own)
+            } else {
+                irc_eq(&line.from, nick)
+            };
+            fits && !line.id.is_empty()
+        })
+    }
+
+    fn line(&self, id: &str) -> Option<&Line> {
+        let mut lines = self.lines.iter().rev();
+        lines.find(|line| !id.is_empty() && line.id == id)
     }
 
     pub fn has_members(&self) -> bool {
@@ -296,6 +359,16 @@ impl std::fmt::Debug for Login {
     }
 }
 
+/// The start of a message, to show what another one is about.
+fn shorten(text: &str) -> String {
+    let start: String = text.graphemes(true).take(QUOTE_LEN).collect();
+    if start.len() < text.len() {
+        start + "…"
+    } else {
+        start
+    }
+}
+
 /// What to register with.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -352,6 +425,16 @@ pub struct App {
     /// The buffer that missed messages are being replayed to.
     replaying: Option<usize>,
     echo: bool,
+    /// The server passes on client-only tags.
+    tags: bool,
+    /// Our reactions, as message ID and emoji, to take them back.
+    reactions: HashSet<(String, String)>,
+    pub tell_typing: bool,
+    /// Whether to ring the terminal's bell.
+    pub bell: bool,
+    ringing: bool,
+    /// The terminal has the focus, as far as it tells.
+    pub focused: bool,
     /// Why we are away, if we are. Sent again after reconnecting.
     pub away: Option<String>,
     /// The server reports who is away.
@@ -406,6 +489,12 @@ impl App {
             id_order: VecDeque::new(),
             replaying: None,
             echo: false,
+            tags: false,
+            reactions: HashSet::new(),
+            tell_typing: true,
+            bell: false,
+            ringing: false,
+            focused: true,
             away: None,
             away_notify: false,
             absent: HashSet::new(),
@@ -519,6 +608,7 @@ impl App {
             from: String::new(),
             text: sanitize(text.as_ref()),
             highlight: false,
+            id: String::new(),
         };
         self.push(index, line);
     }
@@ -540,12 +630,15 @@ impl App {
 
     pub fn on_closed(&mut self, reason: &str) {
         self.connected = false;
+        self.tags = false;
         if std::mem::take(&mut self.registered) {
             self.reclaim.get_or_insert_with(|| self.nick.clone());
         }
         for index in 0..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             buffer.members.clear();
+            buffer.typing.clear();
+            buffer.told_typing = None;
             let was_joined = std::mem::take(&mut buffer.joined);
             if index == self.active {
                 self.error(format!("Disconnected: {reason}"));
@@ -566,6 +659,7 @@ impl App {
         self.connected = true;
         self.refused = false;
         self.echo = false;
+        self.tags = false;
         self.away_notify = false;
         self.absent.clear();
         self.aliases.clear();
@@ -697,7 +791,8 @@ impl App {
         let arg = |i| message.arg(i).unwrap_or_default();
         match message.command.to_ascii_uppercase().as_str() {
             "PING" => self.send(Message::new("PONG").trailing(arg(0))),
-            "PONG" | "TAGMSG" => {}
+            "PONG" => {}
+            "TAGMSG" => self.on_tags(message),
             "BATCH" if arg(0).starts_with('-') => {
                 if let Some(index) = self.replaying.take().filter(|&i| i < self.buffers.len()) {
                     self.event(index, "End of earlier messages");
@@ -908,6 +1003,7 @@ impl App {
             verdict @ ("ACK" | "NAK") => {
                 let granted = |cap| verdict == "ACK" && arg(2).split_whitespace().any(|c| c == cap);
                 self.echo |= granted("echo-message");
+                self.tags |= granted("message-tags");
                 self.away_notify |= granted("away-notify");
                 if granted("sasl") {
                     self.send(Message::new("AUTHENTICATE").param("PLAIN"));
@@ -990,7 +1086,138 @@ impl App {
             self.replaying = Some(index);
             self.event(index, "Earlier messages:");
         }
-        self.show_text(index, time, &from, text, notice);
+        self.buffers[index].typing.remove(&irc_lower(&from));
+        let incoming = Incoming {
+            time,
+            from: &from,
+            text,
+            notice,
+            id: tag("msgid").unwrap_or_default(),
+            reply: tag("+draft/reply").unwrap_or_default(),
+            live: tag("batch").is_none(),
+        };
+        self.show_text(index, &incoming);
+    }
+
+    /// Handles a message without text: a reaction, or that someone is typing.
+    fn on_tags(&mut self, message: &Message) {
+        let tag = |key| {
+            let tag = message.tags.iter().rfind(|tag| tag.key == key);
+            tag.map(|tag| tag.value.as_str())
+        };
+        let (Some(target), Some(prefix)) = (message.arg(0), &message.prefix) else {
+            return;
+        };
+        let from = prefix.name.as_str();
+        let is_me = irc_eq(from, &self.nick);
+        let name = if is_me || target.starts_with(['#', '&']) {
+            target
+        } else {
+            from
+        };
+        // Neither is worth opening a conversation for.
+        let Some(index) = self.find(name).filter(|_| !self.ignores(from)) else {
+            return;
+        };
+        if let Some(state) = tag("+typing").filter(|_| !is_me) {
+            let typing = &mut self.buffers[index].typing;
+            if state == "active" {
+                let until = Instant::now() + 2 * TYPING_EVERY;
+                typing.insert(irc_lower(from), (sanitize(from), until));
+            } else {
+                typing.remove(&irc_lower(from));
+            }
+        }
+        let Some(id) = tag("+draft/reply") else {
+            return;
+        };
+        let (emoji, added) = match (tag("+draft/react"), tag("+draft/unreact")) {
+            (Some(emoji), _) => (emoji, true),
+            (None, Some(emoji)) => (emoji, false),
+            (None, None) => return,
+        };
+        if is_me {
+            let reaction = (id.to_owned(), emoji.to_owned());
+            if added {
+                self.reactions.insert(reaction);
+            } else {
+                self.reactions.remove(&reaction);
+            }
+        }
+        let emoji: String = emoji.graphemes(true).take(16).collect();
+        let about = self.buffers[index].line(id).map_or_else(
+            || "an earlier message".into(),
+            |line| format!("{}: {}", line.from, shorten(&line.text)),
+        );
+        let text = if added {
+            format!("{from} reacted {emoji} to {about}")
+        } else {
+            format!("{from} took back {emoji} from {about}")
+        };
+        self.event(index, text);
+    }
+
+    /// Who is typing in the active buffer.
+    pub fn typing(&self) -> Vec<&str> {
+        let now = Instant::now();
+        let typing = self.active_buffer().typing.values();
+        typing
+            .filter(|(_, until)| *until > now)
+            .map(|(nick, _)| nick.as_str())
+            .collect()
+    }
+
+    /// Tells others that the user is typing, or has stopped.
+    fn tell_typing(&mut self) {
+        let index = self.active;
+        let buffer = &self.buffers[index];
+        if !self.tags || !(buffer.joined || buffer.kind == BufferKind::Query) {
+            return;
+        }
+        let text = self.input.text.trim_start();
+        // Commands are nobody's business.
+        let command = text.starts_with('/') && !text.starts_with("//");
+        let active = self.tell_typing && !text.is_empty() && !command;
+        let state = match buffer.told_typing {
+            Some(told) if active && told.elapsed() < TYPING_EVERY => return,
+            None if !active => return,
+            _ if active => "active",
+            _ => "done",
+        };
+        let mut message = Message::new("TAGMSG").param(buffer.name.clone());
+        message.tags.push(Tag::new("+typing", state));
+        self.buffers[index].told_typing = active.then(Instant::now);
+        self.send(message);
+    }
+
+    /// Whether to ring the bell, once.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.ringing)
+    }
+
+    fn react(&mut self, emoji: &str, nick: &str) {
+        let buffer = self.active_buffer();
+        let Some(line) = buffer.latest(nick, &self.nick).filter(|_| self.tags) else {
+            return self.error("There is no message to react to");
+        };
+        let reaction = (line.id.clone(), emoji.to_owned());
+        let key = if self.reactions.contains(&reaction) {
+            "+draft/unreact"
+        } else {
+            "+draft/react"
+        };
+        let mut message = Message::new("TAGMSG").param(buffer.name.clone());
+        message.tags.push(Tag::new("+draft/reply", reaction.0));
+        message.tags.push(Tag::new(key, reaction.1));
+        self.send(message);
+    }
+
+    fn reply(&mut self, nick: &str, text: &str) {
+        let line = self.active_buffer().latest(nick, &self.nick);
+        match line.filter(|_| self.tags).map(|line| line.id.clone()) {
+            Some(id) => self.say_here(text, false, &id),
+            None => self.error(format!("There is no message of {nick} to answer")),
+        }
     }
 
     /// Remembers a message ID. False if it was known already.
@@ -1010,10 +1237,15 @@ impl App {
     fn show_text(
         &mut self,
         index: usize,
-        time: DateTime<Local>,
-        from: &str,
-        text: &str,
-        notice: bool,
+        &Incoming {
+            time,
+            from,
+            text,
+            notice,
+            id,
+            reply,
+            live,
+        }: &Incoming,
     ) {
         let action = text
             .strip_prefix("\u{1}ACTION ")
@@ -1028,14 +1260,25 @@ impl App {
             self.event(index, day.format("%A, %-d %B %Y").to_string());
         }
         let private = self.buffers[index].kind == BufferKind::Query;
-        let highlight =
-            !irc_eq(from, &self.nick) && !notice && (private || mentions(text, &self.nick));
+        let original = self.buffers[index].line(reply);
+        let to_us = original.is_some_and(|line| irc_eq(&line.from, &self.nick));
+        let highlight = !irc_eq(from, &self.nick)
+            && !notice
+            && (private || to_us || mentions(text, &self.nick));
+        let about = match original {
+            Some(line) => format!("[re {}: {}] ", line.from, shorten(&line.text)),
+            None => String::new(),
+        };
+        if highlight && live && self.bell && !(self.focused && index == self.active) {
+            self.ringing = true;
+        }
         let line = Line {
             time,
             kind,
             from: sanitize(from),
-            text: sanitize(text),
+            text: about + &sanitize(text),
             highlight,
+            id: id.into(),
         };
         self.push(index, line);
     }
@@ -1318,6 +1561,7 @@ impl App {
         if key.code != KeyCode::Tab {
             self.completion = None;
         }
+        let before = self.input.text.clone();
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit(""),
             KeyCode::Char('n') if ctrl => self.switch((self.active + 1) % self.buffers.len()),
@@ -1354,6 +1598,9 @@ impl App {
             KeyCode::Tab => self.complete(),
             KeyCode::Enter => self.submit(),
             _ => {}
+        }
+        if self.input.text != before {
+            self.tell_typing();
         }
     }
 
@@ -1451,8 +1698,8 @@ impl App {
         match text.strip_prefix('/') {
             // `//text` sends a message that starts with a slash.
             Some(rest) if !rest.starts_with('/') => self.command(rest),
-            Some(literal) => self.say_here(literal, false),
-            None => self.say_here(&text, false),
+            Some(literal) => self.say_here(literal, false, ""),
+            None => self.say_here(&text, false, ""),
         }
     }
 
@@ -1483,6 +1730,21 @@ impl App {
 
         match name.as_str() {
             "/ignore" => return self.ignore(first),
+            "/bell" | "/typing" if matches!(first, "on" | "off") => {
+                let on = first == "on";
+                let text = match (name.as_str(), on) {
+                    ("/bell", true) => "The bell rings for mentions and private messages",
+                    ("/bell", false) => "The bell is off",
+                    (_, true) => "Others see when you are typing",
+                    (_, false) => "Others no longer see that you are typing",
+                };
+                if name == "/bell" {
+                    self.bell = on;
+                } else {
+                    self.tell_typing = on;
+                }
+                return self.info(self.active, text);
+            }
             "/unignore" if !first.is_empty() => return self.unignore(first),
             _ => {}
         }
@@ -1544,7 +1806,7 @@ impl App {
                     self.switch(index);
                 }
                 if !after_first.is_empty() {
-                    self.say(first, after_first, false);
+                    self.say(first, after_first, false, "");
                 }
                 return;
             }
@@ -1555,7 +1817,7 @@ impl App {
                     None => Message::new("AWAY"),
                 }
             }
-            "/me" if !args.is_empty() => return self.say_here(args, true),
+            "/me" if !args.is_empty() => return self.say_here(args, true, ""),
             "/nick" if !first.is_empty() => Message::new("NICK").param(first),
             "/topic" => match scoped() {
                 Some((channel, "")) => Message::new("TOPIC").param(channel),
@@ -1641,6 +1903,8 @@ impl App {
                 }
                 message.param(target).trailing(reason)
             }
+            "/react" if !first.is_empty() => return self.react(first, after_first),
+            "/reply" if !after_first.is_empty() => return self.reply(first, after_first),
             "/history" => {
                 let mut message = Message::new("HISTORY");
                 message.params = args.split_whitespace().map(Into::into).collect();
@@ -1667,7 +1931,8 @@ impl App {
         }
     }
 
-    fn say_here(&mut self, text: &str, action: bool) {
+    /// `reply` is the ID of the message to answer, if any.
+    fn say_here(&mut self, text: &str, action: bool, reply: &str) {
         let buffer = self.active_buffer();
         match buffer.kind {
             _ if !self.connected => {
@@ -1679,13 +1944,17 @@ impl App {
             }
             BufferKind::Channel | BufferKind::Query => {
                 let target = buffer.name.clone();
-                self.say(&target, text, action);
+                self.say(&target, text, action, reply);
             }
         }
     }
 
     /// Sends text, split so that no part is cut off when the server relays it.
-    fn say(&mut self, target: &str, text: &str, action: bool) {
+    fn say(&mut self, target: &str, text: &str, action: bool, mut reply: &str) {
+        if let Some(index) = self.find(target) {
+            // The message itself says that we are done.
+            self.buffers[index].told_typing = None;
+        }
         // The relayed line gains ":nick!user@host ", of which we know only the
         // nickname, so allow for the longest usual user and host.
         let overhead = ":!@ PRIVMSG  :\r\n".len() + self.nick.len() + 11 + 63 + target.len();
@@ -1697,7 +1966,12 @@ impl App {
             } else {
                 part.to_owned()
             };
-            let message = Message::new("PRIVMSG").param(target).trailing(&body);
+            let mut message = Message::new("PRIVMSG").param(target).trailing(&body);
+            // Only the first part is the answer.
+            let reply = std::mem::take(&mut reply);
+            if !reply.is_empty() {
+                message.tags.push(Tag::new("+draft/reply", reply));
+            }
             if message.encode().is_err() {
                 return self.error(format!("Cannot send to '{target}'"));
             }
@@ -1707,7 +1981,16 @@ impl App {
             if !self.echo {
                 let index = self.find(target).unwrap_or(self.active);
                 let nick = self.nick.clone();
-                self.show_text(index, Local::now(), &nick, &body, false);
+                let incoming = Incoming {
+                    time: Local::now(),
+                    from: &nick,
+                    text: &body,
+                    notice: false,
+                    id: "",
+                    reply,
+                    live: true,
+                };
+                self.show_text(index, &incoming);
             }
         }
     }
@@ -2233,6 +2516,57 @@ mod tests {
         assert_eq!(app.login.as_ref().unwrap().password, "new password");
         feed(&mut app, "ERROR :Password changed");
         assert!(app.refused);
+    }
+
+    #[test]
+    fn replies_reactions_and_typing() {
+        let mut app = joined();
+        assert!(enter(&mut app, "/react x").is_empty(), "no tags");
+        app.tags = true;
+        app.echo = true;
+        feed(&mut app, "@msgid=1 :me!u@h PRIVMSG #c :first");
+        feed(&mut app, "@msgid=2 :alice!u@h PRIVMSG #c :second");
+        app.tell_typing = false;
+        let react = "@+draft/reply=2;+draft/react=👍 TAGMSG #c";
+        assert_eq!(enter(&mut app, "/react 👍"), [react]);
+        feed(&mut app, &react.replace(" TAG", " :me!u@h TAG"));
+        assert_eq!(last(&app, 1).text, "me reacted 👍 to alice: second");
+        let undo = react.replace("react", "unreact");
+        assert_eq!(enter(&mut app, "/react 👍 alice"), [undo]);
+        let sent = enter(&mut app, &format!("/reply alice {}", "y ".repeat(300)));
+        assert!(sent[0].starts_with("@+draft/reply=2 PRIVMSG #c :y"));
+        assert!(sent[1].starts_with("PRIVMSG #c :y"));
+        assert!(enter(&mut app, "/reply nobody hm").is_empty());
+
+        app.bell = true;
+        feed(&mut app, "@+draft/reply=1;msgid=3 :vic!u@h PRIVMSG #c :ok");
+        assert_eq!(last(&app, 1).text, "[re me: first] ok");
+        assert!(last(&app, 1).highlight);
+        assert!(!app.take_bell(), "we are looking at it");
+        feed(&mut app, ":vic!u@h PRIVMSG me :psst");
+        assert!(app.take_bell() && !app.take_bell());
+        app.focused = false;
+        feed(&mut app, "@batch=h :vic!u@h PRIVMSG #c :me: old");
+        assert!(!app.take_bell());
+        feed(&mut app, ":vic!u@h PRIVMSG #c :me: new");
+        assert!(app.take_bell());
+
+        enter(&mut app, "/typing on");
+        typed(&mut app, "/nick");
+        assert!(super::tests::sent(&mut app).is_empty(), "a command");
+        ctrl(&mut app, 'u');
+        typed(&mut app, "hi");
+        let sent = |app: &mut App| super::tests::sent(app);
+        assert_eq!(sent(&mut app), ["@+typing=active TAGMSG #c"], "once");
+        ctrl(&mut app, 'u');
+        assert_eq!(sent(&mut app), ["@+typing=done TAGMSG #c"]);
+        feed(&mut app, "@+typing=active :alice!u@h TAGMSG #c");
+        feed(&mut app, "@+typing=active :vic!u@h TAGMSG #c");
+        feed(&mut app, "@+typing=active :op!u@h TAGMSG me");
+        assert_eq!(app.typing(), ["alice", "vic"]);
+        feed(&mut app, "@+typing=done :alice!u@h TAGMSG #c");
+        feed(&mut app, ":vic!u@h PRIVMSG #c :done");
+        assert!(app.typing().is_empty());
     }
 
     #[test]
