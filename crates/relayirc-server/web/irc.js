@@ -7,6 +7,8 @@ const WANTED_CAPS = [
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
 ];
 const MAX_LINES = 2000;
+/** While typing, others are told this often, and believe it for twice as long. */
+const TYPING_EVERY = 3000;
 /** Different reactions to one message. */
 const MAX_EMOJI = 20;
 /** Earlier messages to load on joining, and at a time after that. */
@@ -38,6 +40,7 @@ export const COMMANDS = {
   register: ['<password>', 'create an account for your nickname'],
   reply: ['<nick> <text>', 'answer the latest message of someone'],
   topic: ['[#channel] [text]', 'show or change the topic'],
+  typing: ['<on|off>', 'whether others see that you are typing'],
   unignore: ['<nick>', 'show again what someone writes'],
   unkline: ['<address>', 'lift a server ban'],
   whois: ['<nick>', 'look someone up'],
@@ -210,6 +213,10 @@ class Buffer {
     this.reacted = new Set();
     /** The line that the next message answers. */
     this.replying = null;
+    /** Who is typing: nick -> { nick, until }. */
+    this.typing = new Map();
+    /** When we last said that we are typing, or 0. */
+    this.toldTyping = 0;
   }
 }
 
@@ -229,6 +236,10 @@ export class Client {
     this.channels = [...options.channels];
     /** People whose messages are hidden, by name. */
     this.ignored = new Map((options.ignored ?? []).map((nick) => [lower(nick), nick]));
+    /** Whether to tell others that we are typing. */
+    this.tellTyping = options.typing !== false;
+    /** Called with what may be worth a notification: a buffer and a line. */
+    this.onAlert = () => {};
     this.server = new Buffer('Server', 'server');
     this.buffers = [this.server];
     this.active = this.server;
@@ -288,6 +299,8 @@ export class Client {
       buffer.joined = false;
       buffer.loading = null;
       buffer.members.clear();
+      buffer.typing.clear();
+      buffer.toldTyping = 0;
     }
   }
 
@@ -348,6 +361,7 @@ export class Client {
       buffer.oldest = '';
     }
     this.count(buffer, line);
+    if (TEXTS.includes(kind) && line.highlight && !line.own && !line.hidden) this.onAlert(buffer, line);
     return line;
   }
 
@@ -539,7 +553,31 @@ export class Client {
     const batch = this.batches.get(tags.get('batch'));
     if (batch) return batch.messages.push(message);
     const buffer = this.find(isChannel(target) || same(from, this.nick) ? target : from);
-    if (buffer) this.react(buffer, message);
+    if (!buffer) return;
+    this.react(buffer, message);
+    const typing = tags.get('+typing');
+    if (!typing || same(from, this.nick)) return;
+    if (typing === 'active') buffer.typing.set(lower(from), { nick: clean(from), until: Date.now() + 2 * TYPING_EVERY });
+    else buffer.typing.delete(lower(from));
+  }
+
+  // --- Typing
+
+  /** Who is typing now. */
+  whoTypes(buffer) {
+    for (const [key, { until }] of buffer.typing) if (until <= Date.now()) buffer.typing.delete(key);
+    return [...buffer.typing.values()].map(({ nick }) => nick).filter((nick) => !this.ignores(nick));
+  }
+
+  /** To be called when the user changes the message to be sent. */
+  typing(buffer, text) {
+    if (!this.registered || !this.caps.has('message-tags')) return;
+    if (!buffer.joined && buffer.kind !== 'query') return;
+    // Commands are nobody's business.
+    const active = this.tellTyping && text.trim() !== '' && !/^\/[^/ ]/.test(text);
+    if (active ? Date.now() - buffer.toldTyping < TYPING_EVERY : !buffer.toldTyping) return;
+    buffer.toldTyping = active ? Date.now() : 0;
+    this.transmit(withTags({ '+typing': active ? 'active' : 'done' }, build('TAGMSG', buffer.name)));
   }
 
   event(buffer, text) { return this.add(buffer, 'event', text); }
@@ -765,6 +803,7 @@ export class Client {
 
     // Someone ignored does not get to open a conversation.
     if (!buffer || buffer.ids.has(tags.get('msgid'))) return;
+    buffer.typing.delete(lower(from));
     const line = this.messageLine(buffer, message);
     this.add(buffer, line.kind, line.text, line);
   }
@@ -1002,6 +1041,8 @@ export class Client {
     const overhead = `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length + 63 + (action ? 9 : 0);
     let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
     buffer.replying = null;
+    // The message itself says that we are done.
+    buffer.toldTyping = 0;
     for (const piece of split(text, 512 - overhead)) {
       const body = action ? `${ACTION}${piece}\x01` : piece;
       this.transmit(withTags({ '+draft/reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
@@ -1035,6 +1076,11 @@ export class Client {
     if (name === 'ignore' && !first) {
       const names = [...this.ignored.values()].join(' ');
       return this.info(names ? `Ignored: ${names}` : 'You ignore nobody');
+    }
+    if (name === 'typing') {
+      need(first === 'on' || first === 'off');
+      this.tellTyping = first === 'on';
+      return this.info(this.tellTyping ? 'Others see when you are typing' : 'Others no longer see that you are typing');
     }
     if (name === 'ignore' || name === 'unignore') {
       need(first);

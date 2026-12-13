@@ -38,6 +38,7 @@
   <div id="chat" hidden>
     <nav id="sidebar" aria-label="Conversations">
       <ul id="buffers"></ul>
+      <button id="notify" type="button" aria-pressed="false" hidden></button>
       <div id="me"><span id="my-nick"></span><button id="leave" type="button">Leave</button></div>
     </nav>
     <section id="conversation">
@@ -57,6 +58,7 @@
       <div id="tools" role="toolbar" aria-label="Answer this message" hidden>
         <button id="reply" type="button">Reply</button>
       </div>
+      <p id="typing"></p>
       <div id="replying" hidden><span id="replying-to"></span><button id="no-reply" type="button" aria-label="Do not reply">✕</button></div>
       <form id="compose">
         <input id="line" aria-label="Message" autocomplete="off" enterkeyhint="send">

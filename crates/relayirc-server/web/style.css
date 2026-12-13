@@ -53,6 +53,7 @@ a { color: var(--accent); }
 #buffers .current.gone { color: var(--on-accent); }
 .badge { font-size: .75rem; font-weight: 700; border-radius: 1rem; padding: 0 .45rem; background: var(--line); }
 .badge.highlight { background: var(--alert); color: var(--ground); }
+#notify { margin-bottom: .6rem; font-size: .87rem; }
 #me { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .6rem .3rem 0; border-top: 1px solid var(--line); }
 #my-nick { font-weight: 600; overflow-wrap: anywhere; }
 #member-list li { display: flex; align-items: center; }
@@ -87,6 +88,7 @@ a { color: var(--accent); }
 #tools { position: absolute; right: 1rem; display: flex; gap: .15rem; padding: .15rem; background: var(--ground); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 .2rem .6rem #0003; }
 #tools button { border: 0; padding: .1rem .4rem; }
 #tools button:hover { background: var(--line); }
+#typing { min-height: 1.4rem; padding: 0 1rem; color: var(--quiet); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #replying { display: flex; align-items: center; gap: .5rem; padding: .35rem 1rem 0; color: var(--quiet); font-size: .9rem; }
 #replying span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #replying button { border: 0; padding: .1rem .4rem; }
@@ -117,5 +119,5 @@ a { color: var(--accent); }
   #chat.buffers-open #sidebar { display: flex; }
   #chat.members-open #members { display: block; }
   #buffers button, #member-list button, #tools button { padding-block: .5rem; }
-  #conversation header, #log, #compose, #replying { padding-inline: .6rem; }
+  #conversation header, #log, #compose, #replying, #typing { padding-inline: .6rem; }
 }

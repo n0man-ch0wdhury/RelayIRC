@@ -122,6 +122,35 @@ test('replies and reactions', async ({ visitor }) => {
   await expect(chip(alice)).toHaveCount(0);
 });
 
+test('typing, and notifications', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  // Browsers without a screen show none, so this stands in for them.
+  await alice.page.addInitScript(() => {
+    globalThis.shown = [];
+    globalThis.Notification = class {
+      static permission = 'default';
+      static async requestPermission() { this.permission = 'granted'; return 'granted'; }
+      constructor(title, { body }) { globalThis.shown.push(`${title}: ${body}`); }
+    };
+    document.hasFocus = () => false;
+  });
+  await alice.join('alice');
+  await bob.join('bob');
+  await bob.say('alice: one');
+  await alice.sees('alice: one');
+  await alice.page.getByRole('button', { name: 'Notifications: off' }).click();
+  await expect(alice.page.getByRole('button', { name: 'Notifications: on' })).toBeVisible();
+
+  await bob.line.pressSequentially('al');
+  await expect(alice.page.getByText('bob is typing…')).toBeVisible();
+  await bob.say('alice: two');
+  await alice.sees('alice: two');
+  await expect(alice.page.getByText('bob is typing…')).toBeHidden();
+  await bob.say('three');
+  await alice.sees('three');
+  expect(await alice.page.evaluate(() => globalThis.shown)).toEqual(['bob in #lobby: alice: two']);
+});
+
 test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
   const alice = await visitor();
   await alice.join('alice');

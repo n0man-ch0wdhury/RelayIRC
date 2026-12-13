@@ -1,6 +1,6 @@
 // Run with: node --test crates/relayirc-server/tests/web/irc.test.mjs
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { Client, build, clean, links, lower, mentions, parse, split } from '../../web/irc.js';
 
 function start(options = {}) {
@@ -373,4 +373,41 @@ test('pages of nothing but reactions', () => {
   assert.deepEqual(take().map((l) => l.split(' ')[3]), ['msgid=9', 'msgid=7']);
   feed('BATCH +h chathistory #c', '@batch=h;msgid=5 :vic!u@h PRIVMSG #c :five', 'BATCH -h');
   assert.deepEqual(client.reactionsTo(channel, channel.lines[0]).map((r) => r.nicks), [['vic']]);
+});
+
+test('typing', () => {
+  mock.timers.enable({ apis: ['Date'], now: 1e12 });
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  client.caps.add('message-tags');
+  const type = (text) => { client.typing(channel, text); return take(); };
+  const active = ['@+typing=active TAGMSG #c'];
+  assert.deepEqual([type('/msg bob secret'), type(' '), type('h'), type('hi')], [[], [], active, []]);
+  mock.timers.tick(3000);
+  assert.deepEqual([type('hi t'), type(''), type('')], [active, ['@+typing=done TAGMSG #c'], []]);
+  type('x');
+  client.input('x');
+  take();
+  assert.deepEqual([type(''), type('y')], [[], active], 'sending ends it');
+  client.input('/typing off');
+  assert.deepEqual([type('yy'), type('yyy')], [['@+typing=done TAGMSG #c'], []]);
+
+  const say = (nick, what) => feed(`@+typing=${what} :${nick}!u@h TAGMSG #c`);
+  for (const nick of ['alice', 'vic', 'me', 'op']) say(nick, 'active');
+  say('vic', 'done');
+  feed(':op!u@h PRIVMSG #c :done');
+  assert.deepEqual(client.whoTypes(channel), ['alice']);
+  mock.timers.tick(6000);
+  assert.deepEqual(client.whoTypes(channel), []);
+  mock.timers.reset();
+});
+
+test('what is worth a notification', () => {
+  const { client, feed } = joined();
+  const alerts = [];
+  client.onAlert = (buffer, line) => alerts.push(`${buffer.name} ${line.text}`);
+  client.input('/ignore vic');
+  feed(':alice!u@h PRIVMSG #c :hello', ':alice!u@h PRIVMSG #c :hello me', ':alice!u@h PRIVMSG me :psst',
+    ':vic!u@h PRIVMSG #c :me!', ':me!u@h PRIVMSG alice :yes');
+  assert.deepEqual(alerts, ['#c hello me', 'alice psst']);
 });

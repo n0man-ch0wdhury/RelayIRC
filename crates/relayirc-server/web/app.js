@@ -112,6 +112,8 @@ function save() {
       nick: client.login?.account ?? client.wantedNick,
       channels: client.channels,
       ignored: [...client.ignored.values()],
+      typing: client.tellTyping,
+      notify,
     }));
   } catch {
     // Storage may be turned off. It is only a convenience.
@@ -133,10 +135,12 @@ $('connect').addEventListener('submit', (event) => {
     serverPassword: $('server-password').value,
     channels,
     ignored: saved().ignored,
+    typing: saved().typing,
     secure: SECURE,
   }, (line) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(line);
   });
+  client.onAlert = alertUser;
   attempts = 0;
   connect();
 });
@@ -189,6 +193,8 @@ function draw() {
   drawMembers();
   drawLink();
   drawReplying();
+  drawTyping();
+  drawNotify();
   drawLog();
 }
 
@@ -420,6 +426,58 @@ function drawReplying() {
   if (replying) $('replying-to').textContent = `Replying to ${replying.from}: ${replying.text}`;
 }
 
+let typingTimer = 0;
+function drawTyping() {
+  const nicks = client.whoTypes(client.active);
+  let text = nicks.length > 3 ? 'Several people are typing…' : '';
+  if (nicks.length === 1) text = `${nicks[0]} is typing…`;
+  else if (!text && nicks.length) text = `${nicks.join(', ')} are typing…`;
+  $('typing').textContent = text;
+  // They may stop without telling.
+  clearTimeout(typingTimer);
+  if (nicks.length) typingTimer = setTimeout(changed, 1000);
+}
+
+// --- Notifications
+
+let notify = saved().notify === true;
+const canNotify = 'Notification' in globalThis && isSecureContext;
+
+function drawNotify() {
+  const on = notify && Notification.permission === 'granted';
+  $('notify').hidden = !canNotify;
+  if (!canNotify) return;
+  $('notify').setAttribute('aria-pressed', String(on));
+  $('notify').textContent = `Notifications: ${on ? 'on' : 'off'}`;
+}
+
+/** For mentions, answers and private messages while the user is elsewhere. */
+function alertUser(buffer, { from, text }) {
+  if (!canNotify || !notify || Notification.permission !== 'granted' || document.hasFocus()) return;
+  try {
+    const title = buffer.kind === 'channel' ? `${from} in ${buffer.name}` : from;
+    // A newer one replaces that of the same conversation.
+    const shown = new Notification(title, { body: text, tag: buffer.name });
+    shown.onclick = () => {
+      window.focus();
+      if (client?.buffers.includes(buffer)) show(buffer);
+      shown.close();
+    };
+  } catch {
+    // Some phones have the interface, but allow it only to installed apps.
+    notify = false;
+    client.info('This browser does not allow notifications from web pages');
+  }
+}
+
+$('notify').addEventListener('click', async () => {
+  const on = notify && Notification.permission === 'granted';
+  notify = !on && await Notification.requestPermission() === 'granted';
+  if (!client) return;
+  if (!on && !notify) client.info('Notifications are blocked. Allow them for this page in the settings of your browser');
+  changed();
+});
+
 function cancelReply() {
   client.active.replying = null;
   changed();
@@ -520,7 +578,10 @@ line.addEventListener('keydown', (event) => {
     line.value = typed[next] ?? drafts.get(typed) ?? '';
   }
 });
-line.addEventListener('input', () => { completion = null; });
+line.addEventListener('input', () => {
+  completion = null;
+  client.typing(client.active, line.value);
+});
 
 function toggle(name, on) {
   const button = $(name === 'buffers-open' ? 'show-buffers' : 'show-members');
