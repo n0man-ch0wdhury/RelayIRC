@@ -171,6 +171,8 @@ struct Client {
     /// The account worker has a job from this client. Holds back registration.
     account_busy: bool,
     failed_logins: u8,
+    /// When the client last gave its current password, to set a new one.
+    password_confirmed: Option<Instant>,
     caps: Caps,
     tags_enabled: Arc<AtomicBool>,
     /// Keys of joined channels.
@@ -214,6 +216,7 @@ impl Client {
             sasl: None,
             account_busy: false,
             failed_logins: 0,
+            password_confirmed: None,
             caps: Caps::default(),
             tags_enabled: new.tags_enabled,
             channels: HashSet::new(),

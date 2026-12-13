@@ -14,6 +14,8 @@ const MAX_FAILED_LOGINS: u8 = 3;
 /// Failed logins and registrations allowed per network in each window.
 const MAX_ATTEMPTS: u32 = 10;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(600);
+/// Time to send the new password after the current one.
+const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(120);
 
 pub(super) struct Attempts {
     count: u32,
@@ -119,8 +121,10 @@ impl Hub {
         }
     }
 
-    /// `PASSWD <new password>`, our own command since IRCv3 has none. Being
-    /// logged in is the proof of identity.
+    /// `PASSWD <password>`, our own command since IRCv3 has none. It is sent
+    /// twice: first with the current password, then with the new one. A session
+    /// left open is thus not enough to take over the account, and either
+    /// password may contain spaces.
     pub(super) fn change_password(&mut self, id: ClientId, args: &[String]) {
         let Some(client) = self.clients.get(&id) else {
             return;
@@ -133,17 +137,20 @@ impl Hub {
             return self.account_command_failed(id, "PASSWD", "NOT_LOGGED_IN", "*", text);
         };
         let busy = client.account_busy;
-        let refusal = if let Some(problem) = password_problem(password) {
+        let confirmed = client
+            .password_confirmed
+            .is_some_and(|at| at.elapsed() < CONFIRMATION_LIFETIME);
+        let action = if confirmed {
+            Action::ChangePassword
+        } else {
+            Action::ConfirmPassword
+        };
+        let refusal = if let Some(problem) = password_problem(password).filter(|_| confirmed) {
             Some(problem)
-        } else if busy || !self.allow_attempt(id) {
+        } else if busy || !confirmed && !self.allow_attempt(id) {
             let text = "Too many attempts, try again later";
             Some(("TEMPORARILY_UNAVAILABLE", text))
-        } else if !self.submit(
-            id,
-            Action::ChangePassword,
-            account.clone(),
-            password.clone(),
-        ) {
+        } else if !self.submit(id, action, account.clone(), password.clone()) {
             Some(("TEMPORARILY_UNAVAILABLE", "Try again in a moment"))
         } else {
             None
@@ -179,10 +186,7 @@ impl Hub {
         match outcome {
             Outcome::LoggedIn(name) => {
                 self.metrics.logins.add(1);
-                let network = client.peer.network.clone();
-                if let Some(attempts) = self.attempts.get_mut(&network) {
-                    attempts.count = attempts.count.saturating_sub(1);
-                }
+                self.forgive_attempt(id);
                 self.log_in(id, name);
                 self.error(id, RPL_SASLSUCCESS, &[], "Login successful");
             }
@@ -190,11 +194,23 @@ impl Hub {
             Outcome::LoginFailed => self.login_failed(id, "Login is temporarily unavailable"),
             Outcome::Registered(name) => {
                 self.metrics.accounts_created.add(1);
-                self.account_command_done(id, "REGISTER", &name, "Account created");
+                self.account_command_done(id, "REGISTER", "SUCCESS", &name, "Account created");
                 self.log_in(id, name);
             }
+            Outcome::PasswordConfirmed(name) => {
+                client.password_confirmed = Some(Instant::now());
+                self.forgive_attempt(id);
+                let text = "Now send the new password in the same way";
+                self.account_command_done(id, "PASSWD", "CONTINUE", &name, text);
+            }
+            Outcome::PasswordNotConfirmed(name) => {
+                let text = "This is not your current password, which has to come first";
+                self.account_command_failed(id, "PASSWD", "WRONG_PASSWORD", &name, text);
+                self.count_failed_login(id);
+            }
             Outcome::PasswordChanged(name) => {
-                self.account_command_done(id, "PASSWD", &name, "Password changed");
+                client.password_confirmed = None;
+                self.account_command_done(id, "PASSWD", "SUCCESS", &name, "Password changed");
                 self.end_other_sessions(id, &name);
             }
             Outcome::PasswordChangeFailed(name) => {
@@ -234,8 +250,12 @@ impl Hub {
     }
 
     fn login_failed(&mut self, id: ClientId, text: &str) {
-        self.metrics.failed_logins.add(1);
         self.error(id, ERR_SASLFAIL, &[], text);
+        self.count_failed_login(id);
+    }
+
+    fn count_failed_login(&mut self, id: ClientId) {
+        self.metrics.failed_logins.add(1);
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
@@ -246,10 +266,17 @@ impl Hub {
         }
     }
 
-    fn account_command_done(&mut self, id: ClientId, command: &str, account: &str, text: &str) {
+    fn account_command_done(
+        &mut self,
+        id: ClientId,
+        command: &str,
+        result: &str,
+        account: &str,
+        text: &str,
+    ) {
         let success = Message::new(command)
             .from(Prefix::server(&self.config.server_name))
-            .param("SUCCESS")
+            .param(result)
             .param(account)
             .trailing(text);
         let mut reply = self.reply(id);
@@ -319,6 +346,15 @@ impl Hub {
         }
         attempts.count += 1;
         attempts.count <= MAX_ATTEMPTS
+    }
+
+    /// Takes back an attempt that has turned out to be honest.
+    fn forgive_attempt(&mut self, id: ClientId) {
+        if let Some(client) = self.clients.get(&id)
+            && let Some(attempts) = self.attempts.get_mut(&client.peer.network)
+        {
+            attempts.count = attempts.count.saturating_sub(1);
+        }
     }
 
     pub(super) fn forget_attempts(&mut self) {

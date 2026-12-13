@@ -38,3 +38,28 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test the web client
         run: node --test crates/relayirc-server/tests/web/irc.test.mjs
+
+  # The web client in the engines of Chrome, Firefox and Safari.
+  browsers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/relayirc-server/tests/browser
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the server
+        run: cargo build --locked -p relayirc-server
+      - name: Install Playwright
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps chromium firefox webkit
+      - name: Test
+        run: npm test

@@ -1,0 +1,105 @@
+import { expect, test } from './relay.mjs';
+
+test('people can talk', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await bob.join('bob');
+  await alice.say('hello bob');
+  await bob.sees('hello bob');
+  await expect(alice.log.locator('.message')).toHaveCount(1);
+
+  await alice.line.fill('bo');
+  await alice.line.press('Tab');
+  await expect(alice.line).toHaveValue('bob: ');
+  await bob.say('/msg alice psst');
+  await expect(alice.conversation('bob')).toContainText('1');
+  await expect(alice.page).toHaveTitle(/^\(1\) /);
+  await alice.conversation('bob').click();
+  await alice.sees('psst');
+  await expect(alice.line).toHaveValue('');
+  await alice.conversation('#lobby').click();
+  await expect(alice.line).toHaveValue('bob: ');
+});
+
+test('messages cannot contain anything but text', async ({ visitor }) => {
+  const [alice, mallory] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await mallory.join('mallory');
+  const text = '<img src=x onerror=alert(1)> <script>x</script> javascript:alert(1) https://example.org/a_(b).';
+  await mallory.say(text);
+  await alice.sees(text);
+  await expect(alice.log.locator('img, script')).toHaveCount(0);
+  const link = alice.log.getByRole('link');
+  await expect(link).toHaveCount(1);
+  await expect(link).toHaveAttribute('href', 'https://example.org/a_(b)');
+  await expect(link).toHaveAttribute('rel', /noopener/);
+});
+
+test('accounts', async ({ visitor }) => {
+  const alice = await visitor();
+  await alice.join('alice');
+  await alice.say('/register first password');
+  await alice.sees('Account alice created');
+  await alice.line.press('ArrowUp');
+  await expect(alice.line).toHaveValue('');
+
+  await alice.say('/passwd wrong password');
+  await alice.sees('not your current password');
+  await alice.say('/passwd first password');
+  await alice.sees('Now enter /passwd with your new password');
+  await alice.say('/passwd second password');
+  await alice.sees('Password changed');
+
+  const problem = alice.page.getByRole('alert');
+  await alice.enter('alice', { password: 'first password' });
+  await expect(problem).toHaveText('Wrong nickname or password');
+  await alice.enter('alice', { password: 'second password' });
+  await alice.sees('alice joined');
+  const stored = await alice.page.evaluate(() => JSON.stringify(localStorage));
+  expect(stored).toContain('alice');
+  expect(stored).not.toContain('password');
+});
+
+test('the page comes back after the server does', async ({ visitor, relay }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  await bob.join('bob');
+  await relay.stop();
+  await expect(alice.page.getByText(/Trying again/)).toBeVisible();
+  await relay.start();
+  for (const user of [alice, bob]) {
+    await expect(user.page.locator('#link')).toBeHidden({ timeout: 20_000 });
+    await expect(user.page.locator('#member-list li')).toHaveCount(2, { timeout: 20_000 });
+  }
+  await bob.say('still here');
+  await alice.sees('still here');
+});
+
+test('earlier messages', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  const all = Array.from({ length: 120 }, (_, n) => `message ${n}`);
+  await relay.tell('bob', '#lobby', all);
+  await alice.sees('message 119');
+
+  await alice.join('alice', { password: 'password' });
+  await expect.poll(() => alice.messages()).toEqual(all.slice(-50));
+  await expect(alice.log.getByText('message 119')).toBeInViewport();
+
+  // What is being read stays in place while older messages appear above. In one
+  // step, since they may arrive at any time after scrolling.
+  const place = () => alice.log.evaluate((log, scroll) => {
+    if (scroll) log.scrollTop = scroll;
+    const rows = [...log.querySelectorAll('.text')];
+    return rows.find((row) => row.textContent === 'message 74').getBoundingClientRect().top;
+  }, scroll);
+  let scroll = 120;
+  const before = await place();
+  scroll = 0;
+  await expect.poll(() => alice.messages()).toEqual(all);
+  expect(Math.abs(await place() - before)).toBeLessThan(2);
+});

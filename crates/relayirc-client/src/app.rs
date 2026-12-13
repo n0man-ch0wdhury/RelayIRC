@@ -56,8 +56,8 @@ const COMMANDS: [(&str, &str, &str); 21] = [
     ),
     (
         "/passwd",
-        "<new password>",
-        "change your account's password",
+        "<password>",
+        "change your password: first enter the current one, then the new one",
     ),
     ("/quit", "[reason]", "disconnect and exit"),
     ("/reconnect", "", "connect again now"),
@@ -723,6 +723,11 @@ impl App {
                     account: account.into(),
                     password,
                 });
+            }
+            "PASSWD" if arg(0) == "CONTINUE" => {
+                // That was the current password.
+                self.new_password = None;
+                self.info(self.active, "Now enter /passwd with your new password");
             }
             "PASSWD" if arg(0) == "SUCCESS" => {
                 self.info(self.active, "Password changed");
@@ -2035,6 +2040,10 @@ mod tests {
         typed(&mut app, "/passwd abc");
         assert_eq!(app.input.displayed().0, "/passwd ***");
         ctrl(&mut app, 'u');
+        let line = "PASSWD :old password";
+        assert_eq!(enter(&mut app, "/passwd old password"), [line]);
+        feed(&mut app, ":s PASSWD CONTINUE me :Next");
+        assert!(app.new_password.is_none());
         let line = "PASSWD :new password";
         assert_eq!(enter(&mut app, "/passwd new password"), [line]);
         feed(&mut app, ":s FAIL PASSWD WEAK_PASSWORD me :No");

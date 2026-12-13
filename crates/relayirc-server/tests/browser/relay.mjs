@@ -1,0 +1,125 @@
+// A real server for each test, and what people do with the page.
+
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { test as base, expect } from '@playwright/test';
+
+const BINARY = process.env.RELAYIRC_SERVER
+  ?? fileURLToPath(new URL('../../../../target/debug/relayirc-server', import.meta.url));
+
+class Relay {
+  constructor(directory) {
+    this.directory = directory;
+    this.port = 0;
+  }
+
+  async start() {
+    this.process = spawn(BINARY, [
+      '--bind', '127.0.0.1:0', '--ws-bind', `127.0.0.1:${this.port}`, '--web-client',
+      '--db', join(this.directory, 'irc.db'), '--rate', '1000', '--burst', '1000',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    // Port 0 lets the system choose; the log says which it was.
+    const lines = createInterface({ input: this.process.stderr });
+    for await (const line of lines) {
+      const [, port, websocket] = /listening local=127\.0\.0\.1:(\d+) .*websocket=(\w+)/.exec(line) ?? [];
+      if (websocket === 'false') this.plainPort = Number(port);
+      if (websocket === 'true') {
+        this.port = Number(port);
+        this.process.stderr.resume();
+        return;
+      }
+    }
+    throw new Error(`${BINARY} did not start`);
+  }
+
+  /** Sends messages quickly, as someone with another client. */
+  async tell(nick, channel, texts) {
+    const socket = connect(this.plainPort, '127.0.0.1');
+    const lines = [`NICK ${nick}`, 'USER x 0 * :x', `JOIN ${channel}`,
+      ...texts.map((text) => `PRIVMSG ${channel} :${text}`), 'QUIT'];
+    socket.write(lines.map((line) => `${line}\r\n`).join(''));
+    socket.resume();
+    await new Promise((resolve, reject) => { socket.once('close', resolve).once('error', reject); });
+  }
+
+  async stop() {
+    if (this.process.exitCode !== null) return;
+    const ended = new Promise((resolve) => { this.process.once('exit', resolve); });
+    this.process.kill();
+    await ended;
+  }
+}
+
+export class User {
+  constructor(page, relay) {
+    this.page = page;
+    this.relay = relay;
+    this.line = page.getByLabel('Message', { exact: true });
+    this.log = page.getByRole('log');
+    this.problems = [];
+    page.on('pageerror', (error) => this.problems.push(String(error)));
+  }
+
+  async enter(nick, { password = '', channels = '#lobby' } = {}) {
+    await this.page.goto(`http://localhost:${this.relay.port}/`);
+    await this.page.getByLabel('Nickname').fill(nick);
+    if (password) await this.page.locator('#password').fill(password);
+    await this.page.getByLabel('Channels').fill(channels);
+    await this.page.getByRole('button', { name: 'Connect' }).click();
+  }
+
+  async join(nick, options) {
+    await this.enter(nick, options);
+    await this.sees(`${nick} joined`);
+  }
+
+  async say(text) {
+    await this.line.fill(text);
+    await this.line.press('Enter');
+  }
+
+  async sees(text) {
+    await expect(this.log).toContainText(text);
+  }
+
+  conversation(name) {
+    return this.page.getByLabel('Conversations').getByRole('button', { name });
+  }
+
+  messages() {
+    return this.log.locator('.message .text').allInnerTexts();
+  }
+}
+
+export const test = base.extend({
+  relay: async ({}, use) => {
+    const directory = mkdtempSync(join(tmpdir(), 'relayirc-'));
+    const relay = new Relay(directory);
+    await relay.start();
+    await use(relay);
+    await relay.stop();
+    rmSync(directory, { recursive: true });
+  },
+
+  /** Opens the page as another person, with storage of their own. */
+  visitor: async ({ browser, relay, contextOptions }, use) => {
+    const users = [];
+    await use(async () => {
+      const context = await browser.newContext(contextOptions);
+      const user = new User(await context.newPage(), relay);
+      users.push(user);
+      return user;
+    });
+    for (const user of users) {
+      await user.page.context().close();
+      expect(user.problems).toEqual([]);
+    }
+  },
+});
+
+export { expect };

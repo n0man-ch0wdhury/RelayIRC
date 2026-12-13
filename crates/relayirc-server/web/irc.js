@@ -26,7 +26,7 @@ export const COMMANDS = {
   msg: ['<target> [text]', 'send or open a private message'],
   nick: ['<nick>', 'change your nickname'],
   part: ['[#channel] [reason]', 'leave a channel or close a conversation'],
-  passwd: ['<new password>', "change your account's password"],
+  passwd: ['<password>', 'change your password: first enter the current one, then the new one'],
   quit: ['[reason]', 'disconnect'],
   register: ['<password>', 'create an account for your nickname'],
   topic: ['[#channel] [text]', 'show or change the topic'],
@@ -485,6 +485,11 @@ export class Client {
       case 'INVITE':
         return this.info(`${from} invited you to ${arg(1)}. /join ${arg(1)} to accept`);
       case 'REGISTER': case 'PASSWD':
+        if (arg(0) === 'CONTINUE') {
+          // That was the current password.
+          this.newPassword = null;
+          return this.info('Now enter /passwd with your new password');
+        }
         if (arg(0) !== 'SUCCESS') return;
         // From now on, log in when reconnecting.
         if (this.newPassword) {

@@ -165,5 +165,5 @@ git push origin v0.1.0
 ```
 
 The release workflow builds archives for Linux (x86-64, ARM64) and macOS (ARM64), and drafts a release on
-GitHub for you to check and publish. It also pushes the container image, which is public at once if the
-package is. GitHub creates the package as private the first time; change that in its settings.
+GitHub for you to check and publish. It also pushes the container image, which is public at once, before
+the release is.
