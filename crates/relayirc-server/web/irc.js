@@ -6,6 +6,7 @@ const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
   'invite-notify', 'setname', 'draft/message-redaction', 'relayirc/edit',
+  'soju.im/search',
 ];
 const MAX_LINES = 2000;
 /** While typing, others are told this often, and believe it for twice as long. */
@@ -15,6 +16,8 @@ const MAX_EMOJI = 20;
 /** Earlier messages to load on joining, and at a time after that. */
 const FIRST_PAGE = 50;
 const PAGE = 100;
+/** Messages found by a search. */
+const MAX_FOUND = 100;
 const ACTION = '\x01ACTION ';
 
 const TEXTS = ['message', 'action', 'notice'];
@@ -43,6 +46,7 @@ export const COMMANDS = {
   react: ['<emoji> [nick]', 'react to the latest message, or take it back'],
   register: ['<password>', 'create an account for your nickname'],
   reply: ['<nick> <text>', 'answer the latest message of someone'],
+  search: ['<words>', 'find messages here; add from:nick for those of one person'],
   setname: ['<name>', 'change your real name'],
   topic: ['[#channel] [text]', 'show or change the topic'],
   typing: ['<on|off>', 'whether others see that you are typing'],
@@ -113,12 +117,17 @@ export function build(command, ...params) {
 /** What a message answers. The second is the name from before the standard was final. */
 const repliesTo = (tags) => tags.get('+reply') ?? tags.get('+draft/reply') ?? '';
 
+/** Writes pairs in the form of message tags, without those that are empty. */
+function joinTags(tags) {
+  const escapes = { ';': '\\:', ' ': '\\s', '\\': '\\\\' };
+  return Object.entries(tags).filter(([, value]) => value)
+    .map(([key, value]) => `${key}=${value.replace(/[; \\]/g, (c) => escapes[c])}`).join(';');
+}
+
 /** Puts client-only tags in front of a command. */
 function withTags(tags, line) {
-  const escapes = { ';': '\\:', ' ': '\\s', '\\': '\\\\' };
-  const parts = Object.entries(tags).filter(([, value]) => value)
-    .map(([key, value]) => `${key}=${value.replace(/[; \\]/g, (c) => escapes[c])}`);
-  return parts.length ? `@${parts.join(';')} ${line}` : line;
+  const joined = joinTags(tags);
+  return joined ? `@${joined} ${line}` : line;
 }
 
 /** Colour codes are followed by digits, which would stay behind as text. */
@@ -251,6 +260,8 @@ export class Client {
     this.monitored = new Map((options.monitored ?? []).map((nick) => [lower(nick), { nick, online: null }]));
     /** Whether to tell others that we are typing. */
     this.tellTyping = options.typing !== false;
+    /** What was searched for last, until the user is done with it. See `startSearch`. */
+    this.search = null;
     /** Called with what may be worth a notification: a buffer and a line. */
     this.onAlert = () => {};
     this.server = new Buffer('Server', 'server');
@@ -287,6 +298,8 @@ export class Client {
     this.starting = null;
     /** Batches of earlier messages being received, by name. */
     this.batches = new Map();
+    /** Searches that the server has yet to answer, in order. */
+    this.searches = [];
     this.canMonitor = false;
     this.status = [['o', '@'], ['v', '+']];
     this.alwaysParam = 'bk';
@@ -304,6 +317,7 @@ export class Client {
   closed() {
     const was = this.registered;
     this.registered = false;
+    for (const search of this.searches.splice(0)) this.endSearch(search, 'Disconnected');
     // Channels being joined again must not take the focus.
     for (const b of this.buffers) if (b.joined) this.rejoining.add(lower(b.name));
     for (const buffer of this.buffers) {
@@ -509,8 +523,16 @@ export class Client {
       this.batches.set(name.slice(1), { buffer: this.find(target), messages: [], end });
       return;
     }
-    const { buffer, messages, end } = this.batches.get(name.slice(1)) ?? {};
+    if (name.startsWith('+') && type === 'soju.im/search') {
+      this.batches.set(name.slice(1), { search: this.searches.shift(), messages: [] });
+      return;
+    }
+    const { buffer, search, messages, end } = this.batches.get(name.slice(1)) ?? {};
     this.batches.delete(name.slice(1));
+    if (search) {
+      for (const message of messages) this.found(search, message);
+      this.endSearch(search);
+    }
     if (name.startsWith('-') && buffer) this.insert(buffer, messages, end);
   }
 
@@ -548,6 +570,61 @@ export class Client {
     }
     // Nothing is left of what someone wrote.
     if (done && buffer.kind === 'query' && !buffer.lines.length && buffer !== this.active) this.close(buffer);
+  }
+
+  // --- Searching
+
+  /** Looks in a conversation, or everywhere: at what is here, and on the server. */
+  startSearch(input, buffer = null) {
+    const names = [];
+    const words = input.split(/\s+/).filter((word) => {
+      const [, nick] = /^from:(.+)/i.exec(word) ?? [];
+      if (nick) names.push(nick);
+      return word && !nick;
+    });
+    const [from = ''] = names;
+    if (!words.length && !from) throw new Error('Enter what to search for');
+    const search = { input, buffer, results: new Map(), waiting: false, problem: '', revision: 0 };
+    this.search = search;
+    const wanted = words.map((word) => word.toLowerCase());
+    for (const b of buffer ? [buffer] : this.buffers) {
+      for (const line of b.lines) {
+        if (!TEXTS.includes(line.kind) || line.hidden || line.deleted || (from && !same(line.from, from))) continue;
+        const text = line.text.toLowerCase();
+        if (wanted.every((word) => text.includes(word))) {
+          search.results.set(line.msgid || `line ${line.id}`, { name: b.name, line });
+        }
+      }
+    }
+    const kept = !buffer || buffer.joined || buffer.kind === 'query';
+    if (!this.registered || this.account === null || !this.caps.has('soju.im/search') || !kept) return;
+    search.waiting = true;
+    this.searches.push(search);
+    this.send('SEARCH', joinTags({
+      in: buffer?.name, from, text: words.join(' '), limit: String(MAX_FOUND),
+    }));
+  }
+
+  found(search, message) {
+    const { tags, from, params: [target] } = message;
+    const id = tags.get('msgid');
+    if (search.results.has(id) || this.ignores(from)) return;
+    const name = isChannel(target) || same(from, this.nick) ? target : from;
+    const buffer = this.find(name) ?? new Buffer(name, isChannel(name) ? 'channel' : 'query');
+    const line = this.messageLine(buffer, message);
+    // Deleted here means deleted, even if the answer is older.
+    if (buffer.lines.some((l) => l.msgid === id && l.deleted)) return;
+    search.results.set(id, { name: clean(name), line });
+  }
+
+  endSearch(search, problem = '') {
+    Object.assign(search, { waiting: false, problem, revision: search.revision + 1 });
+  }
+
+  /** What was found, the latest first. */
+  get results() {
+    return [...this.search?.results.values() ?? []]
+      .sort((a, b) => b.line.time - a.line.time || b.line.id - a.line.id).slice(0, MAX_FOUND);
   }
 
   // --- Replies and reactions
@@ -840,6 +917,11 @@ export class Client {
         if (arg(0) === 'CHATHISTORY') {
           const buffer = this.find(arg(3));
           if (buffer) Object.assign(buffer, { loading: null, complete: true });
+          return;
+        }
+        if (arg(0) === 'SEARCH') {
+          const search = this.searches.shift();
+          if (search) this.endSearch(search, params.at(-1));
           return;
         }
         if (arg(0) !== 'REDACT' && arg(0) !== 'PRIVMSG') this.newPassword = null;
@@ -1210,6 +1292,10 @@ export class Client {
     if (name === 'ignore' && !first) {
       const names = [...this.ignored.values()].join(' ');
       return this.info(names ? `Ignored: ${names}` : 'You ignore nobody');
+    }
+    if (name === 'search') {
+      need(first);
+      return this.startSearch(args, this.active === this.server ? null : this.active);
     }
     if (name === 'typing') {
       need(first === 'on' || first === 'off');

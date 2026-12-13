@@ -46,9 +46,20 @@
         <button id="show-buffers" type="button" aria-label="Conversations" aria-expanded="false">☰<span id="elsewhere" hidden></span></button>
         <h2 id="name">RelayIRC</h2>
         <p id="topic"></p>
+        <button id="show-search" type="button" aria-label="Search" aria-expanded="false">🔍</button>
         <button id="show-members" type="button" aria-label="Members" aria-expanded="false"><span id="count"></span></button>
       </header>
       <div id="link" hidden><output id="link-text"></output> <button id="retry" type="button">Try now</button></div>
+      <section id="search" aria-label="Search" hidden>
+        <form id="search-form">
+          <input id="search-text" type="search" aria-label="Search for" placeholder="Words, or from:nick" autocomplete="off">
+          <label><input id="search-all" type="checkbox"> Everywhere</label>
+          <button>Find</button>
+          <button id="end-search" type="button" aria-label="Close search">✕</button>
+        </form>
+        <output id="search-state"></output>
+        <ul id="search-results" aria-label="Search results"></ul>
+      </section>
       <div id="log" role="log" aria-label="Messages">
         <button id="earlier" type="button" hidden></button>
         <p id="beginning" hidden>The server keeps no earlier messages for you.</p>

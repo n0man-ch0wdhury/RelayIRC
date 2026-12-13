@@ -188,6 +188,33 @@ test('editing and deleting', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('second');
 });
 
+test('searching', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  await relay.tell('bob', '#lobby', ['the needle', ...Array.from({ length: 180 }, (_, i) => `hay ${i}`)]);
+  await alice.sees('hay 179');
+  await alice.join('alice', { password: 'password' });
+  await alice.sees('hay 179');
+  await expect(alice.log).not.toContainText('the needle');
+
+  await alice.page.getByRole('button', { name: 'Search', exact: true }).click();
+  await alice.page.getByLabel('Search for').fill('NEEDLE from:bob');
+  await alice.page.getByRole('button', { name: 'Find' }).click();
+  await expect(alice.page.getByText('1 message in #lobby')).toBeVisible();
+  // It has to be loaded first.
+  await alice.page.getByRole('list', { name: 'Search results' }).getByRole('button', { name: 'the needle' }).click();
+  await expect(alice.log.getByText('the needle')).toBeInViewport();
+  await alice.page.getByRole('button', { name: 'Close search' }).click();
+  await expect(alice.page.getByRole('list', { name: 'Search results' })).toBeHidden();
+  await expect(alice.log.getByText('the needle')).toBeInViewport();
+
+  await alice.page.waitForTimeout(1000);
+  await alice.say('/search nothing like it');
+  await expect(alice.page.getByText('No messages in #lobby')).toBeVisible();
+});
+
 test('typing, and notifications', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   // Browsers without a screen show none, so this stands in for them.

@@ -197,7 +197,9 @@ function draw() {
   drawReplying();
   drawTyping();
   drawNotify();
+  drawSearch();
   drawLog();
+  seek();
 }
 
 /**
@@ -518,6 +520,109 @@ function drawTyping() {
   clearTimeout(typingTimer);
   if (nicks.length) typingTimer = setTimeout(changed, 1000);
 }
+
+// --- Searching
+
+let searchOpen = false;
+let drawnSearch = null;
+let drawnResults = -1;
+/** The message to go to, once it is loaded: { buffer, msgid, id }. */
+let seeking = null;
+
+function openSearch(open) {
+  searchOpen = open;
+  if (!open) client.search = null;
+  seeking = null;
+  changed();
+}
+
+function drawSearch() {
+  const { search } = client;
+  if (search && search !== drawnSearch) {
+    // It may have been started with a command.
+    searchOpen = true;
+    $('search-text').value = search.input;
+    $('search-all').checked = !search.buffer;
+  }
+  $('search').hidden = !searchOpen;
+  $('show-search').setAttribute('aria-expanded', String(searchOpen));
+  if (search === drawnSearch && search?.revision === drawnResults) return;
+  drawnSearch = search;
+  drawnResults = search?.revision;
+  const { results } = client;
+  const where = search?.buffer ? ` in ${search.buffer.name}` : '';
+  const count = results.length === 1 ? '1 message' : `${results.length || 'No'} messages`;
+  let state = search ? `${count}${where}` : '';
+  if (search?.waiting) state = 'Searching…';
+  if (search?.problem) state += `. The server did not search: ${search.problem}`;
+  $('search-state').textContent = state;
+  $('search-results').replaceChildren(...results.map((result) => {
+    const { name, line } = result;
+    const time = line.time.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    const place = search.buffer ? time : `${name}, ${time}`;
+    const button = element('button', '', element('span', 'where', place),
+      element('span', `from ${colour(line.from)}`, line.from), ' ', line.text);
+    button.type = 'button';
+    button.addEventListener('click', () => goTo(result));
+    return element('li', '', button);
+  }));
+}
+
+function goTo({ name, line: { msgid, id } }) {
+  const buffer = name === client.server.name ? client.server : client.open(name);
+  show(buffer);
+  seeking = { buffer, msgid, id };
+}
+
+/** Scrolls to the message looked for, loading earlier ones until it is there. */
+function seek() {
+  if (!seeking) return;
+  const { buffer, msgid, id } = seeking;
+  if (buffer !== client.active) {
+    seeking = null;
+    return;
+  }
+  const selector = msgid ? `[data-msgid="${CSS.escape(msgid)}"]` : `[data-id="${id}"]`;
+  const node = rows.querySelector(selector);
+  if (node) {
+    seeking = null;
+    rows.querySelector('.found')?.classList.remove('found');
+    node.classList.add('found');
+    node.scrollIntoView({ block: 'center' });
+  } else if (client.hasHistory(buffer) && !buffer.complete) {
+    client.loadOlder(buffer);
+  } else {
+    seeking = null;
+    client.info('This message is no longer there');
+    changed();
+  }
+}
+
+$('show-search').addEventListener('click', () => {
+  openSearch(!searchOpen);
+  if (!searchOpen) return;
+  // Now rather than soon, so that a phone shows its keyboard.
+  $('search').hidden = false;
+  $('search-text').value = '';
+  $('search-all').checked = client.active === client.server;
+  $('search-text').focus();
+});
+$('end-search').addEventListener('click', () => { openSearch(false); line.focus(); });
+$('search-text').addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  openSearch(false);
+  line.focus();
+});
+$('search-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const everywhere = $('search-all').checked || client.active === client.server;
+  try {
+    client.startSearch($('search-text').value, everywhere ? null : client.active);
+  } catch (error) {
+    $('search-state').textContent = error.message;
+  }
+  changed();
+});
 
 // --- Notifications
 
