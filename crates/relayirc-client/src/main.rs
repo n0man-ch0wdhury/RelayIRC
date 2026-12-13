@@ -11,13 +11,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
+    EventStream,
+};
 use crossterm::execute;
+use crossterm::style::Print;
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use relayirc_proto::{is_valid_channel, is_valid_nick};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::app::{App, Identity, Login};
 use crate::link::{Link, LinkEvent, Target};
@@ -49,6 +53,14 @@ struct Args {
     /// Hide what this person writes; may be repeated
     #[arg(long = "ignore", value_name = "NICK")]
     ignored: Vec<String>,
+
+    /// Ring the terminal's bell for mentions and private messages
+    #[arg(long)]
+    bell: bool,
+
+    /// Do not let others see that you are typing
+    #[arg(long)]
+    no_typing: bool,
 
     /// Connect with TLS
     #[arg(long)]
@@ -140,12 +152,17 @@ async fn main() -> Result<()> {
         channels,
         ignored: args.ignored,
     };
-    let app = App::new(&target.address.host, &identity);
+    let mut app = App::new(&target.address.host, &identity);
+    app.bell = args.bell;
+    app.tell_typing = !args.no_typing;
 
     // `init` also restores the terminal if the program panics.
     let terminal = ratatui::init();
     let pasting = execute!(io::stdout(), EnableBracketedPaste);
+    // To know whether the user is looking. Terminals that cannot tell ignore it.
+    let _ = execute!(io::stdout(), EnableFocusChange);
     let result = run(terminal, app, Link::new(target, connection)).await;
+    let _ = execute!(io::stdout(), DisableFocusChange);
     if pasting.is_ok() {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
     }
@@ -176,6 +193,8 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Res
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) => app.on_key(key, page),
                 Some(Ok(Event::Paste(text))) => app.on_paste(&text),
+                Some(Ok(Event::FocusGained)) => app.focused = true,
+                Some(Ok(Event::FocusLost)) => app.focused = false,
                 Some(Ok(_)) => {} // a resize only needs the redraw
                 Some(Err(error)) => return Err(error).context("cannot read the keyboard"),
                 None => break,
@@ -189,7 +208,12 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Res
                     handle(&mut app, &mut link, LinkEvent::Net(event));
                 }
             }
+            // Whoever is typing may stop without telling.
+            () = sleep(Duration::from_secs(1)), if !app.typing().is_empty() => {}
             () = &mut terminated => break,
+        }
+        if app.take_bell() {
+            let _ = execute!(io::stdout(), Print('\u{7}'));
         }
         if app.take_reconnect() {
             app.on_link("Reconnecting");

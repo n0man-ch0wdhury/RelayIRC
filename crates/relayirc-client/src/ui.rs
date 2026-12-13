@@ -220,6 +220,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     if scroll > 0 {
         spans.push(Span::raw(format!("| {scroll} newer, PgDn ")));
     }
+    match app.typing()[..] {
+        [] => {}
+        [nick] => spans.push(Span::raw(format!("| {nick} is typing "))),
+        [a, b] => spans.push(Span::raw(format!("| {a}, {b} are typing "))),
+        _ => spans.push(Span::raw("| several are typing ")),
+    }
     let activity = app.activity();
     if !activity.is_empty() {
         spans.push(Span::raw("| new: "));

@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use relayirc_proto::{Message, Tag};
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -103,13 +104,22 @@ pub struct Entry {
     pub account: Option<String>,
     /// The sender's `nick!user@host`.
     pub source: String,
-    /// `PRIVMSG` or `NOTICE`.
+    /// `PRIVMSG`, `NOTICE`, or `TAGMSG` for reactions.
     pub command: String,
+    /// What the message replies or reacts to, and how.
+    pub tags: Vec<Tag>,
     pub text: String,
     /// When to delete the message, on the same scale as `id`.
     pub expires: i64,
     /// Delete it earlier, once every reader has received it.
     pub until_seen: bool,
+}
+
+impl Entry {
+    /// Only for clients that know what to do with it.
+    fn is_reaction(&self) -> bool {
+        self.command == "TAGMSG"
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,11 +287,16 @@ impl History {
                         Some((account, source)) => (Some(account.into()), source.into()),
                         None => (None, source),
                     };
+                    let (command, tags) = match command.split_once(' ') {
+                        Some((command, tags)) => (command.into(), parse_tags(tags)),
+                        None => (command, Vec::new()),
+                    };
                     Ok::<_, rusqlite::Error>(Entry {
                         id,
                         account,
                         source,
                         command,
+                        tags,
                         text,
                         expires: row.get(2)?,
                         until_seen: row.get(3)?,
@@ -586,7 +601,7 @@ impl History {
     }
 
     /// What an account has not received yet, oldest first.
-    pub fn missed(&self, channel: &str, account: &str, now: i64) -> Vec<&Entry> {
+    pub fn missed(&self, channel: &str, account: &str, reactions: bool, now: i64) -> Vec<&Entry> {
         let Some(room) = self.rooms.get(channel) else {
             return Vec::new();
         };
@@ -596,6 +611,7 @@ impl History {
         room.entries
             .iter()
             .filter(|entry| entry.id > seen && entry.expires > now)
+            .filter(|entry| reactions || !entry.is_reaction())
             .collect()
     }
 
@@ -607,6 +623,7 @@ impl History {
         account: &str,
         selection: Selection,
         limit: usize,
+        reactions: bool,
         now: i64,
     ) -> Option<Page<'_>> {
         let room = self.rooms.get(channel)?;
@@ -615,6 +632,7 @@ impl History {
             .entries
             .iter()
             .filter(|entry| entry.id > since && entry.expires > now)
+            .filter(|entry| reactions || !entry.is_reaction())
             .collect();
         let before = |at: Position| visible.partition_point(|entry| entry.id < at.first);
         let after = |at: Position| visible.partition_point(|entry| entry.id <= at.last);
@@ -728,6 +746,7 @@ fn encrypt_old(db: &mut Connection, vault: &Vault) -> Result<()> {
             account: None,
             source: row.get(2)?,
             command: row.get(3)?,
+            tags: Vec::new(),
             text: row.get(4)?,
             expires: row.get(5)?,
             until_seen: row.get(6)?,
@@ -746,6 +765,10 @@ fn encrypt_old(db: &mut Connection, vault: &Vault) -> Result<()> {
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     }
     Ok(())
+}
+
+fn parse_tags(tags: &str) -> Vec<Tag> {
+    Message::parse(&format!("@{tags} X")).map_or_else(|_| Vec::new(), |message| message.tags)
 }
 
 /// Ties an encrypted message to its place in the database.
@@ -773,7 +796,13 @@ fn write_message(tx: &Transaction, vault: &Vault, channel: &str, entry: &Entry) 
         Some(account) => format!("{account} {}", entry.source),
         None => entry.source.clone(),
     };
-    let content = [&*source, &*entry.command, &*entry.text].join("\0");
+    // And the tags after the command, for the same reason.
+    let mut command = entry.command.clone();
+    for (index, tag) in entry.tags.iter().enumerate() {
+        command.push(if index == 0 { ' ' } else { ';' });
+        tag.encode(&mut command)?;
+    }
+    let content = [&*source, &*command, &*entry.text].join("\0");
     let content = vault.seal(&seal_context(channel, entry.id), &content)?;
     tx.prepare_cached(
         "INSERT INTO messages (id, channel, expires, until_seen, content)
@@ -843,6 +872,7 @@ mod tests {
             account: None,
             source: "a!b@c".into(),
             command: "PRIVMSG".into(),
+            tags: vec![Tag::new("+draft/reply", "a b;\\")],
             text: format!("message {id}"),
             expires,
             until_seen,
@@ -850,7 +880,7 @@ mod tests {
     }
 
     fn missed(history: &History, account: &str, now: i64) -> Vec<MessageId> {
-        let entries = history.missed("#c", account, now);
+        let entries = history.missed("#c", account, true, now);
         entries.iter().map(|entry| entry.id).collect()
     }
 
@@ -925,7 +955,7 @@ mod tests {
             ..entry(id, 100, false)
         };
         let missed = |history: &History, account: &str| -> Vec<MessageId> {
-            let entries = history.missed("alice bob", account, 10);
+            let entries = history.missed("alice bob", account, true, 10);
             entries.iter().map(|entry| entry.id).collect()
         };
         assert!(history.record_private("alice", "bob", private(2, "alice")));
@@ -939,7 +969,7 @@ mod tests {
         let (mut history, _writer, _) = History::start(open(), test_vault(), 10).unwrap();
         assert_eq!(history.between("bob", "alice"), kept);
         assert_eq!(missed(&history, "bob"), [2, 3, 4]);
-        let first = history.missed("alice bob", "bob", 10)[0].clone();
+        let first = history.missed("alice bob", "bob", true, 10)[0].clone();
         assert_eq!(first, private(2, "alice"));
         assert_eq!(history.conversations("bob"), ["alice bob"]);
         history.drop_conversations("bob");
@@ -976,7 +1006,7 @@ mod tests {
             );
         }
         let page = |account, selection, limit| {
-            let page = history.page("#c", account, selection, limit, 10)?;
+            let page = history.page("#c", account, selection, limit, true, 10)?;
             let ids: Vec<i64> = page.entries.iter().map(|entry| entry.id).collect();
             Some((ids, page.end))
         };
@@ -1118,7 +1148,10 @@ mod tests {
         assert_eq!(missed(&history, "alice", 20), [3]);
         assert_eq!(missed(&history, "bob", 20), [1, 3]);
         assert_eq!(history.rooms["#c"].readers["alice"].since, 0);
-        assert_eq!(history.missed("#c", "bob", 20)[1], &entry(3, 100, true));
+        assert_eq!(
+            history.missed("#c", "bob", true, 20)[1],
+            &entry(3, 100, true)
+        );
         assert!(!history.rooms.contains_key("#gone"));
         let count: i64 = open()
             .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
@@ -1139,7 +1172,11 @@ mod tests {
             .unwrap();
         for id in [2, 3] {
             let (mut history, writer, _) = History::start(open(), test_vault(), 0).unwrap();
-            assert_eq!(history.missed("#c", "alice", 0)[0], &entry(1, 100, false));
+            let old = Entry {
+                tags: Vec::new(),
+                ..entry(1, 100, false)
+            };
+            assert_eq!(history.missed("#c", "alice", true, 0)[0], &old);
             history.record("#c", entry(id, 100, false));
             drop(history);
             writer.await.unwrap();

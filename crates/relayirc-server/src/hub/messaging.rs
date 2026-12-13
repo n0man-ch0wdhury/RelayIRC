@@ -5,6 +5,21 @@ use super::*;
 /// Targets allowed in one command.
 pub const MAX_TARGETS: usize = 4;
 
+/// Client-only tags that are stored with a message. Others, such as `+typing`,
+/// only matter at the time.
+const STORED_TAGS: [&str; 3] = ["+draft/reply", "+draft/react", "+draft/unreact"];
+/// Longer ones are passed on but not stored, in bytes.
+const MAX_STORED_TAG: usize = 64;
+
+fn tags_to_store(tags: &[Tag]) -> Vec<Tag> {
+    STORED_TAGS
+        .iter()
+        .filter_map(|key| tags.iter().rfind(|tag| tag.key == *key))
+        .filter(|tag| (1..=MAX_STORED_TAG).contains(&tag.value.len()))
+        .cloned()
+        .collect()
+}
+
 impl Hub {
     pub(super) fn relay_message(&mut self, id: ClientId, command: &str, message: &Message) {
         // RFC 1459 forbids automatic replies to NOTICE, and TAGMSG is advisory.
@@ -18,8 +33,9 @@ impl Hub {
             let text = format!("No recipient given ({command})");
             return fail(self, ERR_NORECIPIENT, &[], &text);
         };
-        let text = message.arg(1).filter(|t| !t.is_empty());
-        if text.is_none() && command != "TAGMSG" {
+        let tag_only = command == "TAGMSG";
+        let text = message.arg(1).filter(|t| !t.is_empty() && !tag_only);
+        if text.is_none() && !tag_only {
             return fail(self, ERR_NOTEXTTOSEND, &[], "No text to send");
         }
         let client_tags: Vec<Tag> = message
@@ -28,6 +44,11 @@ impl Hub {
             .filter(|tag| tag.key.starts_with('+'))
             .cloned()
             .collect();
+        let stored_tags = tags_to_store(&client_tags);
+        // What to store. Without text, only reactions are worth it, which say what
+        // they are about.
+        let is_reaction = stored_tags.len() > 1 && stored_tags[0].key == STORED_TAGS[0];
+        let content = text.or((tag_only && is_reaction).then_some(""));
         if loud && let Some(user) = self.identity_mut(id) {
             user.last_spoke = Instant::now();
         }
@@ -43,8 +64,8 @@ impl Hub {
             if seen.len() > MAX_TARGETS {
                 return fail(self, ERR_TOOMANYTARGETS, &[target], "Too many targets");
             }
-            let stored_for = text
-                .filter(|_| command != "TAGMSG" && !target.starts_with('#'))
+            let stored_for = content
+                .filter(|_| !target.starts_with('#'))
                 .and_then(|_| self.stored_for(id, target));
             let mut offline = false;
             let (name, mut recipients) = if target.starts_with('#') {
@@ -97,13 +118,14 @@ impl Hub {
             if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
                 recipients.push(id);
             }
-            if command == "TAGMSG" {
+            if tag_only {
                 recipients.retain(|r| self.clients.get(r).is_some_and(|c| c.caps.message_tags));
             }
 
             let id_of_message = self.next_message_id();
-            let stored = text.zip(stored_for).is_some_and(|(text, account)| {
-                self.record_private(id, &account, id_of_message, command, text)
+            let stored = content.zip(stored_for).is_some_and(|(text, account)| {
+                let tags = stored_tags.clone();
+                self.record_private(id, &account, id_of_message, command, tags, text)
             });
             if offline && !stored {
                 let text = "They are offline and cannot receive more messages";
@@ -114,13 +136,16 @@ impl Hub {
                 let text = "Offline. Your message is stored until they return";
                 self.error(id, RPL_AWAY, &[target], text);
             }
-            self.metrics.messages.add(1);
+            if !tag_only {
+                self.metrics.messages.add(1);
+            }
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
-            if let Some(text) = text.filter(|_| command != "TAGMSG") {
+            if let Some(text) = text {
                 outgoing = outgoing.trailing(text);
-                if target.starts_with('#') {
-                    self.record(id, id_of_message, command, &irc_lower(target), text);
-                }
+            }
+            if let Some(text) = content.filter(|_| target.starts_with('#')) {
+                let (key, tags) = (irc_lower(target), stored_tags.clone());
+                self.record(id, id_of_message, command, tags, &key, text);
             }
             if let Some(relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
                 let mut relay = relay.with_account(self.account_of(id));

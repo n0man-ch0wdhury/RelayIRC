@@ -92,6 +92,65 @@ test('an account on two devices', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('alice quit');
 });
 
+test('replies and reactions', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  await bob.join('bob');
+  await alice.say('lunch?');
+  await bob.sees('lunch?');
+  const lunch = (user) => user.log.locator('.row', { has: user.page.getByText('lunch?', { exact: true }) });
+
+  await lunch(bob).locator('.text').click();
+  await bob.page.getByRole('button', { name: 'React with 👍' }).click();
+  const chip = (user) => lunch(user).getByRole('button', { name: '👍 from bob' });
+  await expect(chip(alice)).toHaveText('👍 1');
+  await expect(chip(bob)).toHaveAttribute('aria-pressed', 'true');
+
+  await lunch(bob).locator('.text').click();
+  await bob.page.getByRole('button', { name: 'Reply', exact: true }).click();
+  await expect(bob.page.getByText('Replying to alice: lunch?')).toBeVisible();
+  await bob.say('in ten minutes');
+  await expect(bob.page.getByText('Replying to')).toBeHidden();
+  await expect(alice.log.getByRole('button', { name: '↩ alice: lunch?' })).toBeVisible();
+
+  await alice.join('alice', { password: 'password' });
+  await expect(chip(alice)).toHaveText('👍 1');
+  await expect(alice.log.getByRole('button', { name: '↩ alice: lunch?' })).toBeVisible();
+  await chip(bob).click();
+  await expect(chip(alice)).toHaveCount(0);
+});
+
+test('typing, and notifications', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  // Browsers without a screen show none, so this stands in for them.
+  await alice.page.addInitScript(() => {
+    globalThis.shown = [];
+    globalThis.Notification = class {
+      static permission = 'default';
+      static async requestPermission() { this.permission = 'granted'; return 'granted'; }
+      constructor(title, { body }) { globalThis.shown.push(`${title}: ${body}`); }
+    };
+    document.hasFocus = () => false;
+  });
+  await alice.join('alice');
+  await bob.join('bob');
+  await bob.say('alice: one');
+  await alice.sees('alice: one');
+  await alice.page.getByRole('button', { name: 'Notifications: off' }).click();
+  await expect(alice.page.getByRole('button', { name: 'Notifications: on' })).toBeVisible();
+
+  await bob.line.pressSequentially('al');
+  await expect(alice.page.getByText('bob is typing…')).toBeVisible();
+  await bob.say('alice: two');
+  await alice.sees('alice: two');
+  await expect(alice.page.getByText('bob is typing…')).toBeHidden();
+  await bob.say('three');
+  await alice.sees('three');
+  expect(await alice.page.evaluate(() => globalThis.shown)).toEqual(['bob in #lobby: alice: two']);
+});
+
 test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
   const alice = await visitor();
   await alice.join('alice');

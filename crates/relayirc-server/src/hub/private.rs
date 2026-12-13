@@ -105,6 +105,7 @@ impl Hub {
         to: &str,
         id: MessageId,
         command: &str,
+        tags: Vec<Tag>,
         text: &str,
     ) -> bool {
         let source = self.hostmask(sender);
@@ -121,6 +122,7 @@ impl Hub {
             account: Some(from.clone()),
             source,
             command: command.into(),
+            tags,
             text: text.into(),
             expires: id.saturating_add(micros(time)),
             until_seen,
