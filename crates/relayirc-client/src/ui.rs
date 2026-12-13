@@ -307,6 +307,7 @@ mod tests {
             private: true,
             channels: vec![],
             ignored: vec![],
+            monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         for line in [

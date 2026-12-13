@@ -411,3 +411,23 @@ test('what is worth a notification', () => {
     ':vic!u@h PRIVMSG #c :me!', ':me!u@h PRIVMSG alice :yes');
   assert.deepEqual(alerts, ['#c hello me', 'alice psst']);
 });
+
+test('hearing about people', () => {
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  const shown = () => channel.lines.splice(0).map((l) => l.text);
+  shown();
+  client.input('/monitor bob');
+  feed(':s 005 me MONITOR=100 :are supported');
+  client.input('/monitor Bob');
+  feed(':s 731 me :Bob', ':s 730 me :bob!u@h,other!u@h', ':s 730 me :bob!u@h');
+  client.input('/monitor');
+  feed(':s 731 me :bob', ':op!u@h INVITE bob #c');
+  assert.deepEqual(shown(), ['This server does not offer that', 'You will be told when Bob comes and goes',
+    'bob is online', 'You are told about Bob (online)', 'bob is offline', 'op invited bob']);
+  assert.deepEqual(take(), ['MONITOR + Bob']);
+  feed(':s 376 me :End');
+  client.input('/unmonitor bob');
+  client.input('/setname A B');
+  assert.deepEqual(take(), ['MONITOR + Bob', 'MONITOR - bob', 'SETNAME :A B']);
+});

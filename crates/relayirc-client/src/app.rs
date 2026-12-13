@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Local, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use relayirc_proto::numerics::*;
-use relayirc_proto::{Message, Tag, irc_eq, irc_lower, truncate_utf8};
+use relayirc_proto::{Message, Tag, irc_eq, irc_lower, is_valid_nick, truncate_utf8};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 const MAX_LINES: usize = 5000;
@@ -21,7 +21,7 @@ const MAX_IDS: usize = 5000;
 const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Graphemes of a message shown where another refers to it.
 const QUOTE_LEN: usize = 30;
-const WANTED_CAPS: [&str; 8] = [
+const WANTED_CAPS: [&str; 10] = [
     "message-tags",
     "server-time",
     "echo-message",
@@ -30,9 +30,11 @@ const WANTED_CAPS: [&str; 8] = [
     "away-notify",
     "account-notify",
     "extended-join",
+    "invite-notify",
+    "setname",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 28] = [
+const COMMANDS: [(&str, &str, &str); 31] = [
     (
         "/bell",
         "<on|off>",
@@ -66,6 +68,11 @@ const COMMANDS: [(&str, &str, &str); 28] = [
     ("/list", "", "list channels"),
     ("/me", "<action>", "describe an action"),
     ("/mode", "[target] [modes] [params]", "show or change modes"),
+    (
+        "/monitor",
+        "[nick]",
+        "be told when someone comes and goes, or list them",
+    ),
     ("/msg", "<target> [text]", "send or open a private message"),
     ("/names", "[#channel]", "refresh the member list"),
     ("/nick", "<nick>", "change your nickname"),
@@ -96,6 +103,7 @@ const COMMANDS: [(&str, &str, &str); 28] = [
         "<nick> <text>",
         "answer the latest message of someone",
     ),
+    ("/setname", "<name>", "change your real name"),
     ("/topic", "[#channel] [text]", "show or change the topic"),
     (
         "/typing",
@@ -104,6 +112,7 @@ const COMMANDS: [(&str, &str, &str); 28] = [
     ),
     ("/unignore", "<nick>", "show again what someone writes"),
     ("/unkline", "<address>", "lift a server ban"),
+    ("/unmonitor", "<nick>", "no longer be told"),
     ("/whois", "<nick>", "look someone up"),
 ];
 
@@ -245,6 +254,7 @@ struct Support {
     always_param: String,
     /// Channel mode letters that take one only when set.
     set_param: String,
+    monitor: bool,
 }
 
 impl Default for Support {
@@ -253,6 +263,7 @@ impl Default for Support {
             status: vec![('o', '@'), ('v', '+')],
             always_param: "bk".into(),
             set_param: "l".into(),
+            monitor: false,
         }
     }
 }
@@ -264,6 +275,8 @@ impl Support {
             .and_then(|rest| rest.split_once(')'))
         {
             self.status = letters.chars().zip(symbols.chars()).collect();
+        } else if token.starts_with("MONITOR") {
+            self.monitor = true;
         } else if let Some(modes) = token.strip_prefix("CHANMODES=") {
             let mut groups = modes.split(',');
             let mut next = || groups.next().unwrap_or_default();
@@ -381,6 +394,8 @@ pub struct Identity {
     pub channels: Vec<String>,
     /// Nicknames of people whose messages are hidden.
     pub ignored: Vec<String>,
+    /// Nicknames of people to be told about when they come and go.
+    pub monitored: Vec<String>,
 }
 
 pub struct App {
@@ -443,6 +458,8 @@ pub struct App {
     absent: HashSet<String>,
     /// People whose messages are hidden, by key.
     ignored: BTreeMap<String, String>,
+    /// People we want to hear about, by key, and whether they are online.
+    monitored: BTreeMap<String, (String, Option<bool>)>,
     /// Keys of other names that ignored people have taken, and of the name
     /// ignored.
     aliases: HashMap<String, String>,
@@ -504,6 +521,11 @@ impl App {
                 .map(|nick| (irc_lower(nick), nick.clone()))
                 .collect(),
             aliases: HashMap::new(),
+            monitored: identity
+                .monitored
+                .iter()
+                .map(|nick| (irc_lower(nick), (nick.clone(), None)))
+                .collect(),
             asked_who: HashSet::new(),
             in_whois: false,
             offered_caps: Vec::new(),
@@ -746,6 +768,75 @@ impl App {
         }
     }
 
+    /// Adds (`+`) or removes (`-`) names on the server.
+    fn monitor(&mut self, action: &str, names: &[String]) {
+        if !self.support.monitor {
+            return;
+        }
+        // As many as certainly fit a line.
+        for names in names.chunks(10) {
+            let message = Message::new("MONITOR").param(action);
+            self.send(message.param(names.join(",")));
+        }
+    }
+
+    fn on_monitored(&mut self, names: &str, online: bool) {
+        for name in names.split(',') {
+            let nick = name.split('!').next().unwrap_or_default();
+            let Some((_, known)) = self.monitored.get_mut(&irc_lower(nick)) else {
+                continue;
+            };
+            let before = known.replace(online);
+            // That someone is not there yet is no news.
+            if before == Some(online) || (before.is_none() && !online) {
+                continue;
+            }
+            let state = if online { "online" } else { "offline" };
+            self.info(self.active, format!("{nick} is {state}"));
+        }
+    }
+
+    /// `/monitor` and `/unmonitor`.
+    fn change_monitored(&mut self, nick: &str, wanted: bool) {
+        if nick.is_empty() {
+            let mut names = Vec::new();
+            for (nick, online) in self.monitored.values() {
+                let state = if *online == Some(true) {
+                    " (online)"
+                } else {
+                    ""
+                };
+                names.push(format!("{nick}{state}"));
+            }
+            let text = if names.is_empty() {
+                "You are not told about anyone".into()
+            } else {
+                format!("You are told about {}", names.join(", "))
+            };
+            return self.info(self.active, text);
+        }
+        if !is_valid_nick(nick) {
+            return self.error(format!("'{nick}' is not a valid nickname"));
+        }
+        if !self.support.monitor {
+            return self.error("This server does not offer that");
+        }
+        let key = irc_lower(nick);
+        let names = [nick.to_owned()];
+        if wanted && !self.monitored.contains_key(&key) {
+            self.monitored.insert(key, (nick.into(), None));
+            let text = format!("You will be told when {nick} comes and goes");
+            self.info(self.active, text);
+            self.monitor("+", &names);
+        } else if !wanted && self.monitored.remove(&key).is_some() {
+            self.info(self.active, format!("You are no longer told about {nick}"));
+            self.monitor("-", &names);
+        } else {
+            let state = if wanted { "already" } else { "not" };
+            self.error(format!("{nick} is {state} on the list"));
+        }
+    }
+
     fn ignore(&mut self, nick: &str) {
         if nick.is_empty() {
             let names: Vec<&str> = self.ignored.values().map(String::as_str).collect();
@@ -917,6 +1008,15 @@ impl App {
                 }
             }
             "INVITE" if self.ignores(from) => {}
+            "INVITE" if !irc_eq(arg(0), &self.nick) => {
+                let index = self.find(arg(1)).unwrap_or(0);
+                self.event(index, format!("{from} invited {}", arg(0)));
+            }
+            "SETNAME" if is_me => {
+                let text = format!("Your real name is now {}", arg(0));
+                self.info(self.active, text);
+            }
+            "SETNAME" => {}
             "INVITE" => {
                 let text = format!("{from} invited you to {0}. /join {0} to accept", arg(1));
                 self.info(self.active, text);
@@ -982,6 +1082,12 @@ impl App {
                 self.offered_caps.extend(names.map(str::to_owned));
                 if more {
                     return;
+                }
+                if list.split_whitespace().any(|c| c.starts_with("sts=")) && !self.private {
+                    self.info(
+                        0,
+                        "This server asks for encrypted connections: start with --tls",
+                    );
                 }
                 let offered = |cap: &&str| self.offered_caps.iter().any(|o| o == cap);
                 let sasl = self.login.as_ref().map(|_| "sasl");
@@ -1427,6 +1533,8 @@ impl App {
                 }
             }
             RPL_ENDOFMOTD | ERR_NOMOTD => {
+                let names: Vec<String> = self.monitored.values().map(|(n, _)| n.clone()).collect();
+                self.monitor("+", &names);
                 if self.starting.is_some() {
                     self.join_channels();
                     self.starting = None;
@@ -1444,6 +1552,9 @@ impl App {
                 let index = self.find(name).unwrap_or(self.active);
                 let text = format!("{name} needs the right password: /join {name} <password>");
                 self.note(index, LineKind::Error, text);
+            }
+            RPL_MONONLINE | RPL_MONOFFLINE => {
+                self.on_monitored(arg(1), code == RPL_MONONLINE);
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
             RPL_NAMREPLY => {
@@ -1904,6 +2015,9 @@ impl App {
                 }
                 message.param(target).trailing(reason)
             }
+            "/monitor" => return self.change_monitored(first, true),
+            "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
+            "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
             "/react" if !first.is_empty() => return self.react(first, after_first),
             "/reply" if !after_first.is_empty() => return self.reply(first, after_first),
             "/history" => {
@@ -2141,6 +2255,7 @@ mod tests {
             private: true,
             channels: vec!["#c".into()],
             ignored: vec![],
+            monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         app.take_outgoing();
@@ -2201,6 +2316,7 @@ mod tests {
             private: true,
             channels: vec!["#c".into()],
             ignored: vec![],
+            monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         assert_eq!(
@@ -2408,6 +2524,7 @@ mod tests {
             private: true,
             channels: vec![],
             ignored: vec![],
+            monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
         sent(&mut app);
@@ -2517,6 +2634,34 @@ mod tests {
         assert_eq!(app.login.as_ref().unwrap().password, "new password");
         feed(&mut app, "ERROR :Password changed");
         assert!(app.refused);
+    }
+
+    #[test]
+    fn hearing_about_people() {
+        let mut app = joined();
+        assert!(enter(&mut app, "/monitor bob").is_empty());
+        assert_eq!(last(&app, 1).kind, LineKind::Error);
+        feed(&mut app, ":s 005 me MONITOR=100 :are supported");
+        assert_eq!(enter(&mut app, "/monitor Bob"), ["MONITOR + Bob"]);
+        feed(&mut app, ":s 731 me :Bob");
+        assert!(last(&app, 1).text.starts_with("You will be told"));
+        feed(&mut app, ":s 730 me :bob!u@h,other!u@h");
+        assert_eq!(last(&app, 1).text, "bob is online");
+        enter(&mut app, "/monitor");
+        assert_eq!(last(&app, 1).text, "You are told about Bob (online)");
+        // Only changes are news, also after a lost connection.
+        let lines = app.buffers[1].lines.len();
+        feed(&mut app, ":s 376 me :End");
+        assert_eq!(sent(&mut app), ["MONITOR + Bob"]);
+        feed(&mut app, ":s 730 me :bob!u@h");
+        assert_eq!(app.buffers[1].lines.len(), lines);
+        feed(&mut app, ":s 731 me :bob");
+        assert_eq!(last(&app, 1).text, "bob is offline");
+        assert_eq!(enter(&mut app, "/unmonitor bob"), ["MONITOR - bob"]);
+
+        feed(&mut app, ":op!u@h INVITE bob #c");
+        assert_eq!(last(&app, 1).text, "op invited bob");
+        assert_eq!(enter(&mut app, "/setname A B"), ["SETNAME :A B"]);
     }
 
     #[test]

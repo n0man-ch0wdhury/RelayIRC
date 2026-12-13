@@ -54,6 +54,10 @@ struct Args {
     #[arg(long = "ignore", value_name = "NICK")]
     ignored: Vec<String>,
 
+    /// Tell when this person comes and goes; may be repeated
+    #[arg(long = "monitor", value_name = "NICK")]
+    monitored: Vec<String>,
+
     /// Ring the terminal's bell for mentions and private messages
     #[arg(long)]
     bell: bool,
@@ -113,6 +117,9 @@ async fn main() -> Result<()> {
             "'{channel}' is not a valid channel name"
         );
     }
+    for nick in &args.monitored {
+        ensure!(is_valid_nick(nick), "'{nick}' is not a valid nickname");
+    }
     ensure!(io::stdout().is_terminal(), "this program needs a terminal");
 
     let address = Address::parse(&args.server, if args.tls { 6697 } else { 6667 })?;
@@ -151,6 +158,7 @@ async fn main() -> Result<()> {
         private,
         channels,
         ignored: args.ignored,
+        monitored: args.monitored,
     };
     let mut app = App::new(&target.address.host, &identity);
     app.bell = args.bell;

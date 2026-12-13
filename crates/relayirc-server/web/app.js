@@ -112,6 +112,7 @@ function save() {
       nick: client.login?.account ?? client.wantedNick,
       channels: client.channels,
       ignored: [...client.ignored.values()],
+      monitored: [...client.monitored.values()].map((m) => m.nick),
       typing: client.tellTyping,
       notify,
     }));
@@ -135,6 +136,7 @@ $('connect').addEventListener('submit', (event) => {
     serverPassword: $('server-password').value,
     channels,
     ignored: saved().ignored,
+    monitored: saved().monitored,
     typing: saved().typing,
     secure: SECURE,
   }, (line) => {
