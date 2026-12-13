@@ -53,8 +53,11 @@ impl Hub {
     /// it sends something, which a dead connection cannot. Messages still on
     /// their way at that moment are counted too early, but only those.
     pub(super) fn confirm_received(&mut self, id: ClientId) {
+        // A fresh ID, not the last one: on a quiet server that could be old
+        // enough for the reader to count as long gone.
+        let now = self.next_message_id();
         if let Some(client) = self.clients.get_mut(&id) {
-            client.confirmed = self.last_message;
+            client.confirmed = now;
             client.replayed.clear();
         }
     }
@@ -88,6 +91,7 @@ impl Hub {
     /// Makes a logged-in client's account a reader of a channel it is in. If it
     /// already was, sends what it has missed.
     pub(super) fn replay_missed(&mut self, id: ClientId, key: &str) {
+        let now = self.next_message_id();
         let (Some(history), Some(channel), Some(client)) = (
             &mut self.history,
             self.channels.get(key),
@@ -98,8 +102,8 @@ impl Hub {
         let Some(account) = client.account.as_deref().map(irc_lower) else {
             return;
         };
-        history.add_reader(key, &account, self.last_message);
-        let missed = history.missed(key, &account, Utc::now().timestamp_micros());
+        history.add_reader(key, &account, now);
+        let missed = history.missed(key, &account, now);
         if missed.is_empty() {
             return;
         }
