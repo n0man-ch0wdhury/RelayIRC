@@ -14,68 +14,111 @@ impl Hub {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
-        let changed = client.away != reason;
-        client.away = reason;
-        if client.away.is_some() {
-            self.error(id, RPL_NOWAWAY, &[], "You have been marked as being away");
+        let user = client.user;
+        client.away.clone_from(&reason);
+        let leaving = reason.is_some();
+        self.update_away(user, reason);
+        let away = self.users.get(&user).is_some_and(|u| u.away.is_some());
+        let (code, text) = match (leaving, away) {
+            (false, _) => (RPL_UNAWAY, "You are no longer marked as being away"),
+            (true, true) => (RPL_NOWAWAY, "You have been marked as being away"),
+            (true, false) => (
+                RPL_NOWAWAY,
+                "You will be marked as being away once your other devices are",
+            ),
+        };
+        self.error(id, code, &[], text);
+    }
+
+    /// Works out whether a user is away, after one of their devices came, went
+    /// or changed. They are if all devices are, for the reason given last.
+    pub(super) fn update_away(&mut self, id: UserId, latest: Option<String>) {
+        let Some(user) = self.users.get(&id) else {
+            return;
+        };
+        let mut reasons: Vec<Option<&String>> = user
+            .devices
+            .iter()
+            .filter_map(|device| self.clients.get(device))
+            .map(|client| client.away.as_ref())
+            .collect();
+        // With several to choose from, the current one stays.
+        reasons.sort_by_key(|reason| *reason != user.away.as_ref());
+        let away = if reasons.iter().all(Option::is_some) {
+            latest.or_else(|| reasons.first().copied().flatten().cloned())
         } else {
-            let text = "You are no longer marked as being away";
-            self.error(id, RPL_UNAWAY, &[], text);
-        }
-        if changed {
-            let peers = self.peers(id);
-            self.notify_away(id, peers);
+            None
+        };
+        if away != user.away
+            && let Some(user) = self.users.get_mut(&id)
+        {
+            user.away = away;
+            if user.registered {
+                self.notify_away(id, &self.peers(id));
+            }
         }
     }
 
     /// Tells those who asked for it whether a user is away.
-    fn notify_away(&mut self, id: ClientId, audience: impl IntoIterator<Item = ClientId>) {
-        let Some(client) = self.clients.get(&id) else {
+    fn notify_away<'a>(&mut self, id: UserId, audience: impl IntoIterator<Item = &'a UserId>) {
+        let Some(user) = self.users.get(&id) else {
             return;
         };
-        let mut notice = Message::new("AWAY").from(client.prefix());
-        if let Some(reason) = &client.away {
+        let mut notice = Message::new("AWAY").from(user.prefix());
+        if let Some(reason) = &user.away {
             notice = notice.trailing(reason);
         }
-        let audience = self.with_cap(audience, |caps| caps.away_notify);
+        let audience = self.with_cap(self.devices(audience), |caps| caps.away_notify);
         self.broadcast(audience, &notice);
     }
 
     /// Tells a channel about a new member who is away already.
-    pub(super) fn announce_if_away(&mut self, id: ClientId, key: &str) {
-        if self.clients.get(&id).is_some_and(|c| c.away.is_some()) {
-            let mut members = self.member_ids(key);
-            members.retain(|&member| member != id);
-            self.notify_away(id, members);
+    pub(super) fn announce_if_away(&mut self, id: UserId, key: &str) {
+        if self.users.get(&id).is_some_and(|u| u.away.is_some())
+            && let Some(channel) = self.channels.get(key)
+        {
+            let others: Vec<UserId> = channel.members.keys().copied().collect();
+            self.notify_away(id, others.iter().filter(|&&member| member != id));
         }
     }
 
     /// Announces a new member. With `extended-join`, that includes the account
     /// and the real name.
-    pub(super) fn announce_join(&mut self, id: ClientId, key: &str, name: &str) {
-        let Some(client) = self.clients.get(&id) else {
+    pub(super) fn announce_join(&mut self, id: UserId, key: &str) {
+        let Some((join, extended)) = self.join_messages(id, key) else {
             return;
         };
-        let join = Message::new("JOIN").from(client.prefix()).param(name);
-        let account = client.account.as_deref().unwrap_or("*");
-        let extended = join.clone().param(account).trailing(&client.realname);
-        let members = self.member_ids(key);
+        let members = self.audience(key);
         let audience = self.with_cap(members.iter().copied(), |caps| !caps.extended_join);
         self.broadcast(audience, &join);
         let audience = self.with_cap(members, |caps| caps.extended_join);
         self.broadcast(audience, &extended);
     }
 
+    /// A user's `JOIN`, without and with `extended-join`.
+    pub(super) fn join_messages(&self, id: UserId, key: &str) -> Option<(Message, Message)> {
+        let (user, channel) = (self.users.get(&id)?, self.channels.get(key)?);
+        let join = Message::new("JOIN")
+            .from(user.prefix())
+            .param(&channel.name);
+        let account = user.account.as_deref().unwrap_or("*");
+        let extended = join.clone().param(account).trailing(&user.realname);
+        Some((join, extended))
+    }
+
     /// Tells those who asked for it that a user has logged in.
     pub(super) fn announce_login(&mut self, id: ClientId) {
-        let Some(client) = self.clients.get(&id).filter(|c| c.registered) else {
+        let (Some(id), Some(user)) = (self.user_id(id), self.identity(id)) else {
             return;
         };
-        let account = client.account.as_deref().unwrap_or("*");
-        let notice = Message::new("ACCOUNT").from(client.prefix()).param(account);
+        if !user.registered {
+            return;
+        }
+        let account = user.account.as_deref().unwrap_or("*");
+        let notice = Message::new("ACCOUNT").from(user.prefix()).param(account);
         let mut audience = self.peers(id);
         audience.insert(id);
-        let audience = self.with_cap(audience, |caps| caps.account_notify);
+        let audience = self.with_cap(self.devices(&audience), |caps| caps.account_notify);
         self.broadcast(audience, &notice);
     }
 

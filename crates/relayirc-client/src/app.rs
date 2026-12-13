@@ -325,6 +325,11 @@ pub struct App {
     channels: Vec<String>,
     /// Keys of channels being joined again, which must not take the focus.
     rejoining: HashSet<String>,
+    /// While the server may still tell us about channels that our other devices
+    /// are in: the keys of the channels we want.
+    starting: Option<HashSet<String>>,
+    /// We have been in our channels before.
+    returning: bool,
     reconnect: bool,
     /// IDs of recent messages, also in order of arrival.
     ids: HashSet<String>,
@@ -373,6 +378,8 @@ impl App {
             reclaim: None,
             channels: identity.channels.clone(),
             rejoining: HashSet::new(),
+            starting: None,
+            returning: false,
             reconnect: false,
             ids: HashSet::new(),
             id_order: VecDeque::new(),
@@ -468,8 +475,10 @@ impl App {
     }
 
     fn push(&mut self, index: usize, line: Line) {
+        // Our own may come from another device.
+        let own = irc_eq(&line.from, &self.nick);
         let buffer = &mut self.buffers[index];
-        if index != self.active && !matches!(line.kind, LineKind::Event | LineKind::Info) {
+        if index != self.active && !own && !matches!(line.kind, LineKind::Event | LineKind::Info) {
             buffer.unread += 1;
             buffer.highlight |= line.highlight;
         }
@@ -540,6 +549,7 @@ impl App {
         // Anything still queued was meant for the old session.
         self.outgoing.clear();
         self.replaying = None;
+        self.starting = None;
         self.nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
         self.event(0, "Reconnected");
         self.register();
@@ -558,16 +568,29 @@ impl App {
         }
     }
 
-    /// Joins every wanted channel, with as few messages as possible.
+    /// Joins the wanted channels, except those that our other devices have left,
+    /// with as few messages as possible.
     fn join_channels(&mut self) {
-        self.rejoining = self
-            .channels
-            .iter()
-            .filter(|c| self.find(c).is_some())
-            .map(|c| irc_lower(c))
-            .collect();
+        let restored = self.buffers.iter().position(|b| b.joined);
+        let is_joined = |name: &String| self.find(name).is_some_and(|i| self.buffers[i].joined);
+        let mut missing = self.channels.clone();
+        missing.retain(|name| !is_joined(name));
+        if self.returning && restored.is_some() {
+            for name in std::mem::take(&mut missing) {
+                self.want_channel(&name, false);
+                self.rejoining.remove(&irc_lower(&name));
+                if let Some(index) = self.find(&name) {
+                    self.event(index, "You left this channel on another device");
+                }
+            }
+        }
+        if let Some(index) = restored.filter(|_| !self.returning && self.active == 0) {
+            self.switch(index);
+        }
+        self.returning = true;
+
         let mut batches: Vec<String> = Vec::new();
-        for channel in &self.channels {
+        for channel in &missing {
             match batches.last_mut() {
                 Some(batch) if batch.len() + channel.len() < 400 => {
                     batch.push(',');
@@ -593,7 +616,7 @@ impl App {
             "PONG" | "TAGMSG" => {}
             "BATCH" if arg(0).starts_with('-') => {
                 if let Some(index) = self.replaying.take().filter(|&i| i < self.buffers.len()) {
-                    self.event(index, "End of missed messages");
+                    self.event(index, "End of earlier messages");
                 }
             }
             "BATCH" => {}
@@ -606,7 +629,9 @@ impl App {
                     self.buffers[index].joined = true;
                     self.buffers[index].members.clear();
                     self.want_channel(arg(0), true);
-                    if !self.rejoining.remove(&irc_lower(arg(0))) {
+                    let key = irc_lower(arg(0));
+                    let unasked = self.starting.as_ref().is_some_and(|s| !s.contains(&key));
+                    if !self.rejoining.remove(&key) && !unasked {
                         self.switch(index);
                     }
                     index
@@ -868,7 +893,7 @@ impl App {
         };
         if tag("batch").is_some() && self.replaying.is_none() {
             self.replaying = Some(index);
-            self.event(index, "Messages you missed:");
+            self.event(index, "Earlier messages:");
         }
         self.show_text(index, time, &from, text, notice);
     }
@@ -1020,12 +1045,16 @@ impl App {
         match code {
             RPL_WELCOME => {
                 self.registered = true;
+                // Not what we asked for: it is the name our other devices use.
+                let given = !irc_eq(&self.nick, arg(0));
                 self.nick = arg(0).into();
                 self.info(0, arg(1));
-                self.reclaim.take_if(|nick| irc_eq(nick, &self.nick));
+                self.reclaim
+                    .take_if(|nick| given || irc_eq(nick, &self.nick));
                 let nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
                 // Owning the nickname, we need not wait for it to be free.
-                if !irc_eq(&nick, &self.nick)
+                if !given
+                    && !irc_eq(&nick, &self.nick)
                     && self.account.as_ref().is_some_and(|a| irc_eq(a, &nick))
                 {
                     self.send(Message::new("NICK").param(nick));
@@ -1033,7 +1062,21 @@ impl App {
                 if let Some(reason) = &self.away {
                     self.send(Message::new("AWAY").trailing(reason.clone()));
                 }
-                self.join_channels();
+                let keys = |names: &[String]| names.iter().map(|c| irc_lower(c)).collect();
+                let mut known = self.channels.clone();
+                known.retain(|name| self.find(name).is_some());
+                self.rejoining = keys(&known);
+                if self.account.is_some() {
+                    self.starting = Some(keys(&self.channels));
+                } else {
+                    self.join_channels();
+                }
+            }
+            RPL_ENDOFMOTD | ERR_NOMOTD => {
+                if self.starting.is_some() {
+                    self.join_channels();
+                    self.starting = None;
+                }
             }
             RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
             RPL_NAMREPLY => {
@@ -1063,7 +1106,7 @@ impl App {
                 None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
             },
             RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_ENDOFSTATS | RPL_ENDOFAUTOOPLIST
-            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST | RPL_ENDOFMOTD => {}
+            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST => {}
             RPL_WHOREPLY if self.asked_who.contains(&irc_lower(arg(1))) => {
                 self.set_absent(arg(5), arg(6).starts_with('G'));
             }
@@ -2101,6 +2144,50 @@ mod tests {
     }
 
     #[test]
+    fn channels_are_shared_with_other_devices() {
+        let mut app = with_login("secret");
+        app.channels = vec!["#b".into(), "#new".into()];
+        let connect = |app: &mut App, channels: &[&str]| {
+            feed(app, ":s 900 * * me :in");
+            feed(app, ":s 001 name :Welcome");
+            for channel in channels {
+                feed(app, &format!(":name!u@h JOIN {channel}"));
+            }
+            sent(app);
+            feed(app, ":s 376 name :End");
+        };
+        app.on_closed("gone");
+        app.on_reconnected();
+        app.returning = false;
+        connect(&mut app, &["#a", "#b", "#z"]);
+        assert_eq!(sent(&mut app), ["JOIN #new"], "and no NICK");
+        assert_eq!(app.active_buffer().name, "#b", "one that was asked for");
+        feed(&mut app, ":name!u@h JOIN #new");
+        assert_eq!(app.active_buffer().name, "#new");
+
+        // Meanwhile, another device leaves one and joins one.
+        app.on_closed("gone");
+        app.on_reconnected();
+        connect(&mut app, &["#a", "#b", "#new", "#other"]);
+        assert!(sent(&mut app).is_empty());
+        let left = app.find("#z").unwrap();
+        assert!(last(&app, left).text.ends_with("on another device"));
+        assert_eq!(app.channels, ["#a", "#b", "#new", "#other"]);
+        assert_eq!(app.active_buffer().name, "#new");
+
+        // After a restart of the server, nobody is in any channel.
+        app.on_closed("gone");
+        app.on_reconnected();
+        connect(&mut app, &[]);
+        assert_eq!(sent(&mut app), ["JOIN #a,#b,#new,#other"]);
+
+        feed(&mut app, ":name!u@h PRIVMSG bob :from my phone");
+        let bob = app.find("bob").unwrap();
+        assert_eq!(last(&app, bob).text, "from my phone");
+        assert_eq!(app.buffers[bob].unread, 0);
+    }
+
+    #[test]
     fn nickname_is_reclaimed_from_a_dead_session() {
         let mut app = joined();
         for _ in 0..2 {
@@ -2191,9 +2278,9 @@ mod tests {
             .skip(before)
             .map(|line| line.text.as_str())
             .collect();
-        assert_eq!(lines[0], "Messages you missed:");
+        assert_eq!(lines[0], "Earlier messages:");
         assert!(lines[1].ends_with("February 2020"), "{lines:?}");
-        assert_eq!(lines[2..5], ["m2", "m3", "End of missed messages"]);
+        assert_eq!(lines[2..5], ["m2", "m3", "End of earlier messages"]);
         assert_eq!(
             (lines.len(), lines[6]),
             (7, "now"),

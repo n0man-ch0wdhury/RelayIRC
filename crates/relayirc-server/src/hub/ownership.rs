@@ -7,10 +7,10 @@ use crate::registry::MAX_CHANNELS_PER_OWNER;
 pub const MAX_PERMANENT_OPERATORS: usize = 20;
 
 impl Hub {
-    /// Whether the client's account is the channel's owner or a permanent
+    /// Whether the user's account is the channel's owner or a permanent
     /// operator.
     pub(super) fn has_standing(&self, id: ClientId, key: &str) -> bool {
-        let account = self.clients.get(&id).and_then(|c| c.account.as_deref());
+        let account = self.account_of(id);
         let ownership = self.channels.get(key).and_then(|c| c.ownership.as_ref());
         match (account, ownership) {
             (Some(account), Some(ownership)) => ownership.is_operator(account),
@@ -23,11 +23,11 @@ impl Hub {
         if !self.has_standing(id, key) {
             return;
         }
-        let nick = self.clients.get(&id).map_or("*", Client::nick).to_owned();
-        let Some(channel) = self.channels.get_mut(key) else {
+        let nick = self.nick_of(id).to_owned();
+        let (Some(user), Some(channel)) = (self.user_id(id), self.channels.get_mut(key)) else {
             return;
         };
-        if let Some(member) = channel.members.get_mut(&id)
+        if let Some(member) = channel.members.get_mut(&user)
             && !std::mem::replace(&mut member.op, true)
         {
             let change = Message::new("MODE")
@@ -41,14 +41,14 @@ impl Hub {
 
     /// Checks for the owner or a server operator, sending 482 to others.
     fn require_owner(&mut self, id: ClientId, key: &str) -> bool {
-        let Some((channel, client)) = self.channels.get(key).zip(self.clients.get(&id)) else {
+        let Some((channel, user)) = self.channels.get(key).zip(self.identity(id)) else {
             return false;
         };
-        let owner = match (&channel.ownership, &client.account) {
+        let owner = match (&channel.ownership, &user.account) {
             (Some(ownership), Some(account)) => ownership.is_owner(account),
             _ => false,
         };
-        if !owner && !client.operator {
+        if !owner && !user.operator {
             let name = channel.name.clone();
             let text = "You're not the channel's owner";
             self.error(id, ERR_CHANOPRIVSNEEDED, &[&name], text);
@@ -76,7 +76,7 @@ impl Hub {
             self.channels.get_mut(key)?.ownership = None;
             return Some(None);
         }
-        let Some(owner) = self.clients.get(&id)?.account.clone() else {
+        let Some(owner) = self.account_of(id).map(str::to_owned) else {
             self.server_notice(id, "Log in to an account to register a channel");
             return None;
         };

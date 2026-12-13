@@ -9,6 +9,7 @@
 
 mod accounts;
 mod channels;
+mod devices;
 mod history;
 mod messaging;
 mod operators;
@@ -41,7 +42,13 @@ use crate::registry::Registry;
 use crate::session::{Close, Peer};
 use history::{MAX_PAGE, RECEIPT_INTERVAL};
 
+/// A connection.
 pub type ClientId = u64;
+
+/// Someone as others see them, whatever they are connected with. Named after
+/// their first connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UserId(pub ClientId);
 
 /// What a session tells the hub.
 #[derive(Debug)]
@@ -149,88 +156,49 @@ impl Caps {
     }
 }
 
-struct Client {
+/// What others can see of someone, and what belongs to them rather than to one
+/// of their connections.
+struct User {
     nick: Option<String>,
     user: Option<String>,
     realname: String,
-    peer: Peer,
-    password: Option<String>,
-    /// `CAP` negotiation is open, which holds back registration.
-    negotiating: bool,
+    host: String,
     registered: bool,
     /// User mode `+o`: a server operator.
     operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
-    /// Why the user is away, if they are.
+    /// Why the user is away, if all of their devices are.
     away: Option<String>,
-    /// The account this client has logged in to.
+    /// The account this user has logged in to.
     account: Option<String>,
-    /// An unfinished SASL exchange, holding the base64 received so far.
-    sasl: Option<String>,
-    /// The account worker has a job from this client. Holds back registration.
-    account_busy: bool,
-    failed_logins: u8,
-    /// When the client last gave its current password, to set a new one.
-    password_confirmed: Option<Instant>,
-    caps: Caps,
-    tags_enabled: Arc<AtomicBool>,
     /// Keys of joined channels.
     channels: HashSet<String>,
-    /// Keys of channels holding an unused invitation for this client.
+    /// Keys of channels holding an unused invitation for this user.
     invites: HashSet<String>,
-    /// The client has certainly received all messages up to this ID.
-    confirmed: MessageId,
-    /// The ID in the last `PING` that asked for confirmation.
-    asked: MessageId,
-    /// When missed messages were sent for each channel, as an ID. Until that is
-    /// confirmed, `confirmed` says nothing about those older messages.
-    replayed: HashMap<String, MessageId>,
-    /// Missed messages that a client using `CHATHISTORY` has yet to ask for, by
-    /// channel. Meanwhile, the entry in `replayed` cannot be confirmed.
-    unfetched: HashMap<String, HashSet<MessageId>>,
-    connected: Instant,
     signed_on: i64,
     last_spoke: Instant,
-    out: mpsc::Sender<Bytes>,
-    close: watch::Sender<Option<Close>>,
-    /// The SendQ overflowed; removal follows at the end of the current event.
-    overflowed: bool,
+    /// At least one.
+    devices: Vec<ClientId>,
 }
 
-impl Client {
-    fn new(new: NewClient) -> Self {
-        let now = Instant::now();
+impl User {
+    fn new(first: ClientId, host: &str) -> Self {
         Self {
             nick: None,
             user: None,
             realname: String::new(),
-            peer: new.peer,
-            password: None,
-            negotiating: false,
+            host: host.into(),
             registered: false,
             operator: false,
             invisible: false,
             away: None,
             account: None,
-            sasl: None,
-            account_busy: false,
-            failed_logins: 0,
-            password_confirmed: None,
-            caps: Caps::default(),
-            tags_enabled: new.tags_enabled,
             channels: HashSet::new(),
             invites: HashSet::new(),
-            confirmed: 0,
-            asked: 0,
-            replayed: HashMap::new(),
-            unfetched: HashMap::new(),
-            connected: now,
             signed_on: 0,
-            last_spoke: now,
-            out: new.out,
-            close: new.close,
-            overflowed: false,
+            last_spoke: Instant::now(),
+            devices: vec![first],
         }
     }
 
@@ -242,13 +210,74 @@ impl Client {
         self.user.as_deref().unwrap_or("~unknown")
     }
 
-    /// Whether a case-folded nickname is this client's account name.
+    /// Whether a case-folded nickname is this user's account name.
     fn owns(&self, key: &str) -> bool {
         self.account.as_deref().is_some_and(|a| irc_lower(a) == key)
     }
 
     fn prefix(&self) -> Prefix {
-        Prefix::user(self.nick(), self.user(), &self.peer.host)
+        Prefix::user(self.nick(), self.user(), &self.host)
+    }
+}
+
+/// One connection.
+struct Client {
+    user: UserId,
+    /// Why the user is away from this device, if they are.
+    away: Option<String>,
+    peer: Peer,
+    password: Option<String>,
+    /// `CAP` negotiation is open, which holds back registration.
+    negotiating: bool,
+    /// An unfinished SASL exchange, holding the base64 received so far.
+    sasl: Option<String>,
+    /// The account worker has a job from this client. Holds back registration.
+    account_busy: bool,
+    failed_logins: u8,
+    /// When the client last gave its current password, to set a new one.
+    password_confirmed: Option<Instant>,
+    caps: Caps,
+    tags_enabled: Arc<AtomicBool>,
+    /// The client has certainly received all messages up to this ID.
+    confirmed: MessageId,
+    /// The ID in the last `PING` that asked for confirmation.
+    asked: MessageId,
+    /// When missed messages were sent for each channel, as an ID. Until that is
+    /// confirmed, `confirmed` says nothing about those older messages.
+    replayed: HashMap<String, MessageId>,
+    /// Missed messages that a client using `CHATHISTORY` has yet to ask for, by
+    /// channel. Meanwhile, the entry in `replayed` cannot be confirmed.
+    unfetched: HashMap<String, HashSet<MessageId>>,
+    connected: Instant,
+    out: mpsc::Sender<Bytes>,
+    close: watch::Sender<Option<Close>>,
+    /// The SendQ overflowed; removal follows at the end of the current event.
+    overflowed: bool,
+}
+
+impl Client {
+    fn new(new: NewClient) -> Self {
+        Self {
+            user: UserId(new.id),
+            away: None,
+            peer: new.peer,
+            password: None,
+            negotiating: false,
+            sasl: None,
+            account_busy: false,
+            failed_logins: 0,
+            password_confirmed: None,
+            caps: Caps::default(),
+            tags_enabled: new.tags_enabled,
+            confirmed: 0,
+            asked: 0,
+            replayed: HashMap::new(),
+            unfetched: HashMap::new(),
+            connected: Instant::now(),
+            out: new.out,
+            close: new.close,
+            overflowed: false,
+        }
     }
 }
 
@@ -371,8 +400,12 @@ pub struct Hub {
     config: Arc<Config>,
     started: DateTime<Utc>,
     clients: HashMap<ClientId, Client>,
-    /// Case-folded nickname to owner. Includes clients still registering.
-    nicks: HashMap<String, ClientId>,
+    /// Includes those still registering. Each has a connection.
+    users: HashMap<UserId, User>,
+    /// Case-folded nickname to holder. Includes users still registering.
+    nicks: HashMap<String, UserId>,
+    /// Case-folded account name to the registered user logged in to it.
+    online: HashMap<String, UserId>,
     /// Case-folded name to channel. Every channel has at least one member.
     channels: HashMap<String, Channel>,
     /// `None` if the server runs without a database.
@@ -397,7 +430,9 @@ impl Hub {
             config,
             started: Utc::now(),
             clients: HashMap::new(),
+            users: HashMap::new(),
             nicks: HashMap::new(),
+            online: HashMap::new(),
             channels: HashMap::new(),
             accounts,
             history: None,
@@ -447,6 +482,8 @@ impl Hub {
         match event {
             HubEvent::Connect(new) => {
                 let id = new.id;
+                let user = User::new(id, &new.peer.host);
+                self.users.insert(UserId(id), user);
                 self.clients.insert(id, Client::new(new));
                 self.refuse_banned(id);
             }
@@ -466,10 +503,10 @@ impl Hub {
 
     fn dispatch(&mut self, id: ClientId, message: Message) {
         // A removed client's last commands may still be in the event queue.
-        let Some(client) = self.clients.get(&id) else {
+        let Some(user) = self.identity(id) else {
             return;
         };
-        let registered = client.registered;
+        let registered = user.registered;
         self.metrics.commands.add(1);
         let command = message.command.to_ascii_uppercase();
         let args = &message.params;
@@ -512,9 +549,7 @@ impl Hub {
             "CHATHISTORY" => self.chathistory(id, args),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {
-                let mut reply = self.reply(id);
-                self.add_motd(&mut reply);
-                self.send(id, reply);
+                self.send_motd(id);
             }
             _ => self.error(id, ERR_UNKNOWNCOMMAND, &[&command], "Unknown command"),
         }
@@ -551,20 +586,20 @@ impl Hub {
             let sender = message.prefix.as_ref().filter(|p| p.user.is_some());
             let account = sender
                 .and_then(|p| self.nicks.get(&irc_lower(&p.name)))
-                .and_then(|id| self.clients.get(id)?.account.as_deref());
+                .and_then(|user| self.users.get(user)?.account.as_deref());
             let mut relay = relay.with_account(account);
             self.relay(targets, &mut relay);
         }
     }
 
     fn broadcast_channel(&mut self, key: &str, message: &Message) {
-        self.broadcast(self.member_ids(key), message);
+        self.broadcast(self.audience(key), message);
     }
 
     /// Tells a channel what `by` did. A server operator may not be a member, but
     /// gets to see the result as well.
     fn announce(&mut self, by: ClientId, key: &str, message: &Message) {
-        let mut audience = self.member_ids(key);
+        let mut audience = self.audience(key);
         if !audience.contains(&by) {
             audience.push(by);
         }
@@ -574,7 +609,7 @@ impl Hub {
     fn reply(&self, id: ClientId) -> Reply {
         Reply {
             server: self.config.server_name.clone(),
-            nick: self.clients.get(&id).map_or("*", Client::nick).into(),
+            nick: self.nick_of(id).into(),
             lines: String::new(),
         }
     }
@@ -611,46 +646,69 @@ impl Hub {
 
     // --- Lookups and shared rules -----------------------------------------
 
-    fn member_ids(&self, key: &str) -> Vec<ClientId> {
-        self.channels
-            .get(key)
-            .map(|c| c.members.keys().copied().collect())
-            .unwrap_or_default()
+    /// Who is behind a connection.
+    fn identity(&self, id: ClientId) -> Option<&User> {
+        self.users.get(&self.clients.get(&id)?.user)
     }
 
-    /// Everyone sharing a channel with `id`, once each, without `id` itself.
-    fn peers(&self, id: ClientId) -> HashSet<ClientId> {
-        let mut peers: HashSet<ClientId> = self
-            .clients
-            .get(&id)
+    fn identity_mut(&mut self, id: ClientId) -> Option<&mut User> {
+        self.users.get_mut(&self.clients.get(&id)?.user)
+    }
+
+    fn user_id(&self, id: ClientId) -> Option<UserId> {
+        self.clients.get(&id).map(|client| client.user)
+    }
+
+    fn nick_of(&self, id: ClientId) -> &str {
+        self.identity(id).map_or("*", User::nick)
+    }
+
+    /// The connections of some users.
+    fn devices<'a>(&self, users: impl IntoIterator<Item = &'a UserId>) -> Vec<ClientId> {
+        users
             .into_iter()
-            .flat_map(|client| &client.channels)
+            .filter_map(|user| self.users.get(user))
+            .flat_map(|user| user.devices.iter().copied())
+            .collect()
+    }
+
+    /// The connections of a channel's members.
+    fn audience(&self, key: &str) -> Vec<ClientId> {
+        let channel = self.channels.get(key);
+        self.devices(channel.into_iter().flat_map(|c| c.members.keys()))
+    }
+
+    /// Everyone sharing a channel with a user, without that user.
+    fn peers(&self, user: UserId) -> HashSet<UserId> {
+        let mut peers: HashSet<UserId> = self
+            .users
+            .get(&user)
+            .into_iter()
+            .flat_map(|user| &user.channels)
             .filter_map(|key| self.channels.get(key))
             .flat_map(|channel| channel.members.keys().copied())
             .collect();
-        peers.remove(&id);
+        peers.remove(&user);
         peers
     }
 
     fn hostmask(&self, id: ClientId) -> String {
-        self.clients
-            .get(&id)
-            .map(|c| c.prefix().to_string())
+        self.identity(id)
+            .map(|u| u.prefix().to_string())
             .unwrap_or_default()
     }
 
     fn prefix(&self, id: ClientId) -> Prefix {
-        self.clients
-            .get(&id)
-            .map_or_else(|| Prefix::server(&self.config.server_name), Client::prefix)
+        self.identity(id)
+            .map_or_else(|| Prefix::server(&self.config.server_name), User::prefix)
     }
 
-    /// A registered client by nickname. Those still connecting are not visible.
-    fn find_user(&self, nick: &str) -> Option<ClientId> {
+    /// A registered user by nickname. Those still connecting are not visible.
+    fn find_user(&self, nick: &str) -> Option<UserId> {
         self.nicks
             .get(&irc_lower(nick))
             .copied()
-            .filter(|id| self.clients.get(id).is_some_and(|c| c.registered))
+            .filter(|user| self.users.get(user).is_some_and(|u| u.registered))
     }
 
     /// Checks that the channel exists, sending 403 if not.
@@ -667,7 +725,8 @@ impl Hub {
     /// Checks channel membership, sending 403 or 442 if absent.
     fn require_member(&mut self, id: ClientId, name: &str) -> Option<String> {
         let key = self.require_channel(id, name)?;
-        if self.channels[&key].members.contains_key(&id) {
+        let user = self.user_id(id)?;
+        if self.channels[&key].members.contains_key(&user) {
             Some(key)
         } else {
             self.error(id, ERR_NOTONCHANNEL, &[name], "You're not on that channel");
@@ -689,7 +748,7 @@ impl Hub {
     /// server, and otherwise sends 403, 442 or 482.
     fn require_operator(&mut self, id: ClientId, name: &str) -> Option<String> {
         let key = self.require_presence(id, name)?;
-        if self.channels[&key].is_op(id) || self.has_standing(id, &key) {
+        if self.channels[&key].is_op(self.user_id(id)?) || self.has_standing(id, &key) {
             Some(key)
         } else if self.is_server_operator(id) {
             info!(
@@ -711,55 +770,90 @@ impl Hub {
 
     // --- Removal ----------------------------------------------------------
 
-    /// Takes a client out of one channel, deleting the channel once empty.
-    fn leave_channel(&mut self, id: ClientId, key: &str) {
-        if let Some(client) = self.clients.get_mut(&id) {
-            client.channels.remove(key);
+    /// Takes a user out of one channel, deleting the channel once empty.
+    fn leave_channel(&mut self, user: UserId, key: &str) {
+        if let Some(user) = self.users.get_mut(&user) {
+            user.channels.remove(key);
         }
         let Some(channel) = self.channels.get_mut(key) else {
             return;
         };
-        channel.members.remove(&id);
+        channel.members.remove(&user);
         if channel.members.is_empty()
             && let Some(channel) = self.channels.remove(key)
         {
             for invitee in channel.invited {
-                if let Some(client) = self.clients.get_mut(&invitee) {
-                    client.invites.remove(key);
+                if let Some(user) = self.users.get_mut(&invitee) {
+                    user.invites.remove(key);
                 }
             }
         }
     }
 
-    /// Removes a client entirely, tells its peers, and closes its connection.
+    /// Closes a connection. With a user's last one, the user is gone.
     fn remove(&mut self, id: ClientId, reason: &str, drain: bool) {
-        let peers = self.peers(id);
         self.save_position(id);
         let Some(client) = self.clients.remove(&id) else {
             return;
         };
-        debug!(id, nick = client.nick(), reason, "client removed");
+        debug!(id, reason, "client removed");
         self.metrics.disconnected(reason);
-        if let Some(nick) = &client.nick {
-            self.nicks.remove(&irc_lower(nick));
-        }
-        for key in &client.invites {
-            if let Some(channel) = self.channels.get_mut(key) {
-                channel.invited.remove(&id);
+        if let Some(user) = self.users.get_mut(&client.user) {
+            self.registered -= usize::from(user.registered);
+            user.devices.retain(|&device| device != id);
+            if user.devices.is_empty() {
+                self.remove_user(client.user, reason);
+            } else {
+                self.update_away(client.user, None);
             }
-        }
-        for key in &client.channels {
-            self.leave_channel(id, key);
-        }
-        if client.registered {
-            self.registered -= 1;
-            let quit = Message::new("QUIT").from(client.prefix()).trailing(reason);
-            self.broadcast(peers, &quit);
         }
         client.close.send_replace(Some(Close {
             reason: reason.into(),
             drain,
         }));
+    }
+
+    /// Forgets a user without connections, and tells those who knew them.
+    fn remove_user(&mut self, id: UserId, reason: &str) {
+        let peers = self.peers(id);
+        let Some(user) = self.users.remove(&id) else {
+            return;
+        };
+        if let Some(nick) = &user.nick {
+            self.release_nick(id, nick);
+        }
+        if let Some(account) = &user.account
+            && self.online_as(account) == Some(id)
+        {
+            self.online.remove(&irc_lower(account));
+        }
+        for key in &user.invites {
+            if let Some(channel) = self.channels.get_mut(key) {
+                channel.invited.remove(&id);
+            }
+        }
+        for key in &user.channels {
+            self.leave_channel(id, key);
+        }
+        if user.registered {
+            let quit = Message::new("QUIT").from(user.prefix()).trailing(reason);
+            self.broadcast(self.devices(&peers), &quit);
+        }
+    }
+
+    /// Closes all of a user's connections.
+    fn disconnect_user(&mut self, id: UserId, reason: &str) {
+        for device in self.devices([&id]) {
+            self.remove(device, reason, true);
+        }
+    }
+
+    /// Frees a nickname, if this user is the one who holds it.
+    fn release_nick(&mut self, user: UserId, nick: &str) {
+        let key = irc_lower(nick);
+        if self.nicks.get(&key) == Some(&user) {
+            self.nicks.remove(&key);
+        }
     }
 
     /// Disconnects slow consumers. Announcing one departure can overflow
@@ -776,8 +870,9 @@ impl Hub {
         let expired: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, c)| !c.registered && c.connected.elapsed() >= limit)
+            .filter(|(_, c)| c.connected.elapsed() >= limit)
             .map(|(&id, _)| id)
+            .filter(|&id| self.identity(id).is_some_and(|u| !u.registered))
             .collect();
         for id in expired {
             self.remove(id, "Registration timeout", true);

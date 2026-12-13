@@ -107,7 +107,7 @@ function saved() {
 /** Never includes passwords. */
 function save() {
   try {
-    localStorage.setItem(STORE, JSON.stringify({ nick: client.wantedNick, channels: client.channels }));
+    localStorage.setItem(STORE, JSON.stringify({ nick: client.login?.account ?? client.wantedNick, channels: client.channels }));
   } catch {
     // Storage may be turned off. It is only a convenience.
   }

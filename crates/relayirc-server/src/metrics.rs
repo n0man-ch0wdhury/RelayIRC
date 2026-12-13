@@ -46,7 +46,7 @@ const TRANSPORTS: [&str; 4] = ["tcp", "tls", "ws", "wss"];
 
 /// How reasons for a disconnection begin, and their labels. Some go on with
 /// text by users, who must not be able to create labels.
-const REASONS: [(&str, &str); 15] = [
+const REASONS: [(&str, &str); 16] = [
     ("Quit", "quit"),
     ("Connection closed", "closed"),
     ("Ping timeout", "ping_timeout"),
@@ -58,6 +58,7 @@ const REASONS: [(&str, &str); 15] = [
     ("Bad password", "bad_password"),
     ("Too many failed logins", "failed_logins"),
     ("Replaced by the account owner", "replaced"),
+    ("Too many devices", "too_many_devices"),
     ("Password changed", "password_changed"),
     ("Killed", "killed"),
     ("Banned", "banned"),

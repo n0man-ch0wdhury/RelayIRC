@@ -28,10 +28,13 @@ impl Hub {
             .filter(|tag| tag.key.starts_with('+'))
             .cloned()
             .collect();
-        if loud && let Some(client) = self.clients.get_mut(&id) {
-            client.last_spoke = Instant::now();
+        if loud && let Some(user) = self.identity_mut(id) {
+            user.last_spoke = Instant::now();
         }
 
+        let Some(sender) = self.user_id(id) else {
+            return;
+        };
         let mut seen = HashSet::new();
         for target in targets.split(',').filter(|t| !t.is_empty()) {
             if !seen.insert(irc_lower(target)) {
@@ -45,7 +48,7 @@ impl Hub {
                     fail(self, ERR_NOSUCHCHANNEL, &[target], "No such channel");
                     continue;
                 };
-                if !channel.can_speak(id, &self.hostmask(id)) {
+                if !channel.can_speak(sender, &self.hostmask(id)) {
                     fail(
                         self,
                         ERR_CANNOTSENDTOCHAN,
@@ -54,23 +57,29 @@ impl Hub {
                     );
                     continue;
                 }
-                let mut members: Vec<ClientId> = channel.members.keys().copied().collect();
-                members.retain(|&member| member != id);
-                (channel.name.clone(), members)
+                let others = channel.members.keys().filter(|&&user| user != sender);
+                (channel.name.clone(), self.devices(others))
             } else {
-                let Some(user) = self.find_user(target) else {
+                let Some(recipient) = self.find_user(target) else {
                     fail(self, ERR_NOSUCHNICK, &[target], "No such nick/channel");
                     continue;
                 };
                 let (nick, away) = {
-                    let user = &self.clients[&user];
+                    let user = &self.users[&recipient];
                     (user.nick().to_owned(), user.away.clone())
                 };
                 if let Some(reason) = away.filter(|_| loud) {
                     self.error(id, RPL_AWAY, &[&nick], &reason);
                 }
-                (nick, vec![user])
+                (nick, self.devices([&recipient]))
             };
+            // The sender's other devices show it as well, unless they have just
+            // been found to be recipients.
+            for device in self.devices([&sender]) {
+                if device != id && !recipients.contains(&device) {
+                    recipients.push(device);
+                }
+            }
             if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
                 recipients.push(id);
             }
@@ -88,8 +97,7 @@ impl Hub {
                 }
             }
             if let Some(relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
-                let account = self.clients.get(&id).and_then(|c| c.account.as_deref());
-                let mut relay = relay.with_account(account);
+                let mut relay = relay.with_account(self.account_of(id));
                 self.relay(recipients, &mut relay);
             }
         }

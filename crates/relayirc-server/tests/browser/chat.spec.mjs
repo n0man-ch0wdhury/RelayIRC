@@ -60,6 +60,38 @@ test('accounts', async ({ visitor }) => {
   expect(stored).not.toContain('password');
 });
 
+test('an account on two devices', async ({ visitor }) => {
+  const [laptop, phone, bob] = [await visitor(), await visitor(), await visitor()];
+  await laptop.join('alice');
+  await laptop.say('/register password');
+  await laptop.sees('Account alice created');
+  await bob.join('bob');
+  await laptop.say('said before');
+  await bob.sees('said before');
+
+  await phone.join('alice', { password: 'password', channels: '#lobby #phone' });
+  await laptop.conversation('#phone').click();
+  await laptop.conversation('#lobby').click();
+  await phone.conversation('#lobby').click();
+  await phone.sees('said before');
+  await expect(bob.page.locator('#member-list li')).toHaveCount(2);
+
+  await phone.say('from the phone');
+  await laptop.sees('from the phone');
+  await laptop.say('/msg bob privately');
+  await phone.conversation('bob').click();
+  await phone.sees('privately');
+  await laptop.conversation('#phone').click();
+  await laptop.say('/part');
+  await expect(phone.conversation('#phone')).toHaveCount(0);
+
+  await phone.page.close();
+  await bob.say('still there?');
+  await laptop.conversation('#lobby').click();
+  await laptop.sees('still there?');
+  await expect(bob.log).not.toContainText('alice quit');
+});
+
 test('the page comes back after the server does', async ({ visitor, relay }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   await alice.join('alice');

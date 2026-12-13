@@ -10,22 +10,27 @@ use relayirc_proto::truncate_utf8;
 
 impl Hub {
     pub(super) fn is_server_operator(&self, id: ClientId) -> bool {
-        self.clients.get(&id).is_some_and(|c| c.operator)
+        self.identity(id).is_some_and(|u| u.operator)
     }
 
     /// Makes a registered client an operator if its account is one.
     pub(super) fn grant_operator(&mut self, id: ClientId) {
-        let Some(client) = self.clients.get_mut(&id) else {
+        let operators = &self.config.operators;
+        let Some(user) = self
+            .clients
+            .get(&id)
+            .and_then(|client| self.users.get_mut(&client.user))
+        else {
             return;
         };
-        let listed = |name: &String| client.owns(&irc_lower(name));
-        if !client.registered || client.operator || !self.config.operators.iter().any(listed) {
+        let listed = |name: &String| user.owns(&irc_lower(name));
+        if !user.registered || user.operator || !operators.iter().any(listed) {
             return;
         }
-        client.operator = true;
+        user.operator = true;
         let change = Message::new("MODE")
-            .from(client.prefix())
-            .param(client.nick())
+            .from(user.prefix())
+            .param(user.nick())
             .trailing("+o");
         info!(id, client = self.hostmask(id), "is a server operator");
         self.broadcast([id], &change);
@@ -68,13 +73,12 @@ impl Hub {
         let reason = args.get(1).map_or("", |r| truncate_utf8(r, MAX_KICK_LEN));
         info!(
             by = self.hostmask(id),
-            client = self.hostmask(victim),
+            client = self.users[&victim].prefix().to_string(),
             reason,
             "kill"
         );
-        let own_nick = self.clients.get(&id).map_or("*", Client::nick);
-        let reason = format!("Killed by {own_nick}: {reason}");
-        self.remove(victim, reason.trim_end_matches([':', ' ']), true);
+        let reason = format!("Killed by {}: {reason}", self.nick_of(id));
+        self.disconnect_user(victim, reason.trim_end_matches([':', ' ']));
     }
 
     pub fn use_registry(&mut self, registry: Registry) {
@@ -113,50 +117,59 @@ impl Hub {
         let Some(target) = args.first() else {
             return self.need_more_params(id, "KLINE");
         };
-        let user = self.find_user(target).and_then(|u| self.clients.get(&u));
-        let network = match user {
-            Some(user) => Network::of(user.peer.address),
-            None => match Network::parse(target) {
-                Ok(network) => network,
+        // For a user, the network of each device.
+        let mut networks: Vec<Network> = Vec::new();
+        if let Some(user) = self.find_user(target) {
+            for device in self.devices([&user]) {
+                let network = self.clients.get(&device).map(|c| c.peer.address);
+                let network = network.map(Network::of);
+                networks.extend(network.filter(|n| !networks.contains(n)));
+            }
+        } else {
+            match Network::parse(target) {
+                Ok(network) => networks.push(network),
                 Err(error) => {
                     let text = format!("Cannot ban {target}: {error}");
                     return self.server_notice(id, &text);
                 }
-            },
-        };
+            }
+        }
+        let names: Vec<String> = networks.iter().map(Network::to_string).collect();
+        let names = names.join(", ");
         let covered: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, client)| network.contains(client.peer.address))
+            .filter(|(_, client)| networks.iter().any(|n| n.contains(client.peer.address)))
             .map(|(&id, _)| id)
             .collect();
         // Above all, this keeps operators from locking themselves out.
         if covered.iter().any(|&id| self.is_server_operator(id)) {
-            let text = format!("Cannot ban {network}: a server operator is connected from there");
+            let text = format!("Cannot ban {names}: a server operator is connected from there");
             return self.server_notice(id, &text);
         }
-        let (Some(registry), Some(client)) = (&mut self.registry, self.clients.get(&id)) else {
+        let set_by = self.account_of(id).unwrap_or_default().to_owned();
+        let Some(registry) = &mut self.registry else {
             return;
         };
         let reason = args.get(1).map_or("", |r| truncate_utf8(r, MAX_KICK_LEN));
         let now = Utc::now().timestamp();
         let ban = ServerBan {
             reason: reason.into(),
-            set_by: client.account.clone().unwrap_or_default(),
+            set_by,
             set_at: now,
             expires: duration.map(|seconds| now + seconds),
         };
         let until = until(&ban);
-        if !registry.ban(network, ban) {
+        if !networks.iter().all(|&n| registry.ban(n, ban.clone())) {
             return self.server_notice(id, "Cannot ban: there are too many bans");
         }
         let by = self.hostmask(id);
-        info!(by, %network, until, reason, "server ban");
+        info!(by, networks = names, until, reason, "server ban");
         for &client in &covered {
             self.remove(client, &banned_text(reason), true);
         }
         let count = covered.len();
-        let text = format!("Banned {network} {until}; disconnected {count}");
+        let text = format!("Banned {names} {until}; disconnected {count}");
         self.server_notice(id, &text);
     }
 

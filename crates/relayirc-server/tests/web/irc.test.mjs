@@ -56,6 +56,8 @@ test('the nickname is claimed only after logging in', () => {
   feed(':s 900 * * me :You are now logged in as me', ':s 903 * :ok');
   assert.deepEqual(take(), ['NICK me', 'USER web 0 * me', 'CAP END']);
   feed(':s 001 me :Welcome');
+  assert.deepEqual(take(), [], 'other devices may be there already');
+  feed(':s 376 me :End');
   assert.deepEqual(take(), ['JOIN #c']);
 });
 
@@ -207,4 +209,38 @@ test('coming back', () => {
   assert.deepEqual(take(), ['NICK me']);
   feed('ERROR :Replaced by the account owner');
   assert.match(client.refused, /Replaced/);
+});
+
+test('sharing channels with other devices', () => {
+  const { client, feed, take } = start({ password: 'secret', channels: ['#b', '#new'] });
+  const connect = (...channels) => {
+    client.opened();
+    feed('CAP * LS :sasl', 'CAP * ACK :sasl', ':s 900 * * me :in', ':s 903 * :ok', ':s 001 name :Welcome');
+    feed(...channels.map((c) => `:name!u@h JOIN ${c}`));
+    take();
+    feed(':s 376 name :End');
+  };
+  connect('#a', '#b', '#z');
+  assert.equal(client.nick, 'name');
+  assert.deepEqual(take(), ['JOIN #new'], 'and no NICK, which would rename the others');
+  assert.equal(client.active.name, '#b', 'one that was asked for');
+  feed(':name!u@h JOIN #new');
+  assert.equal(client.active.name, '#new');
+
+  // Meanwhile, another device leaves one and joins one.
+  client.closed();
+  connect('#a', '#b', '#new', '#other');
+  assert.deepEqual(take(), []);
+  assert.match(last(client.find('#z')).text, /on another device/);
+  assert.deepEqual(client.channels, ['#a', '#b', '#new', '#other']);
+  assert.equal(client.active.name, '#new');
+
+  // After a restart of the server, nobody is in any channel.
+  client.closed();
+  connect();
+  assert.deepEqual(take(), ['JOIN #a', 'JOIN #b', 'JOIN #new', 'JOIN #other']);
+
+  feed(':name!u@h PRIVMSG bob :from my phone');
+  assert.equal(last(client.find('bob')).text, 'from my phone');
+  assert.equal(client.find('bob').unread, 0);
 });
