@@ -34,6 +34,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--tls-only` | off | No plaintext listener |
 | `--ws-bind`, `--wss-bind` | none | WebSocket listen addresses, without and with TLS |
 | `--ws-origin` | none | Site whose pages may connect by WebSocket; may be repeated |
+| `--web-client` | off | Serve a web page to chat from, on the WebSocket addresses |
 | `--ws-proxy` | none | Proxy that reports the actual client's address; may be repeated |
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
@@ -144,10 +145,29 @@ until the next login.
 Bans go by address, so people who share one are banned together, and a banned person can return from
 another address. A ban that would include a connected server operator is refused.
 
+### Web client
+
+The server can offer a web page to chat from:
+
+```sh
+./target/release/relayirc-server --ws-bind 127.0.0.1:8067 --web-client
+```
+
+Open <http://localhost:8067>, also in a second window to talk to yourself. For others to use it, serve it
+with TLS, or they cannot log in to accounts:
+
+```sh
+./target/release/relayirc-server --tls-cert cert.pem --tls-key key.pem \
+  --wss-bind 0.0.0.0:8443 --web-client
+```
+
+The page works on phones, reconnects by itself, and has most commands of the terminal client; `/help`
+lists them. It remembers the nickname and channels, never passwords. Messages are kept only as long as the
+page is open, apart from those the server [keeps](#message-history) for you while you are away.
+
 ### WebSocket
 
-Web pages can connect by WebSocket, following the [IRCv3 specification](https://ircv3.net/specs/extensions/websocket).
-This is for web-based IRC clients; RelayIRC does not include one.
+Other web pages can connect by WebSocket, following the [IRCv3 specification](https://ircv3.net/specs/extensions/websocket).
 
 ```sh
 ./target/release/relayirc-server --tls-cert cert.pem --tls-key key.pem \

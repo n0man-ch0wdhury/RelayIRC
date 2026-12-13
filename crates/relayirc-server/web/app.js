@@ -1,0 +1,409 @@
+// The page: shows the state kept by `Client`, and runs the connection.
+
+import { Client, links, lower } from './irc.js';
+
+const $ = (id) => document.getElementById(id);
+const STORE = 'relayirc';
+const MAX_ROWS = 2000;
+/** Passwords may only be typed where nobody can listen in. */
+const SECURE = location.protocol === 'https:'
+  || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
+let client = null;
+let socket = null;
+let attempts = 0;
+let retryTimer = 0;
+let retryAt = 0;
+let heard = 0;
+
+// --- Connection
+
+function connect() {
+  clearTimeout(retryTimer);
+  retryAt = 0;
+  const url = new URL('./', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const current = new WebSocket(url.href.split(/[?#]/)[0], ['text.ircv3.net']);
+  socket = current;
+  heard = Date.now();
+  current.onopen = () => client.opened();
+  current.onmessage = ({ data }) => {
+    heard = Date.now();
+    client.receive(data);
+    if (client.registered) attempts = 0;
+    // A failed login, for example. The server would wait for another try.
+    if (client.refused && !client.registered) current.close();
+    changed();
+  };
+  current.onclose = () => lost(current);
+  changed();
+}
+
+function lost(which) {
+  if (which !== socket) return;
+  which.onopen = which.onmessage = which.onclose = null;
+  which.close();
+  socket = null;
+  client.closed();
+  if (client.refused || !client.everRegistered) {
+    const reason = client.server.lines.findLast((line) => line.kind === 'error')?.text;
+    const text = client.refused ?? reason
+      ?? 'Could not connect. The server may be down, or may not accept connections from this address.';
+    // Before the first success there is nothing to look at but the form.
+    if (!client.everRegistered || client.refused === 'You have left') {
+      client = null;
+      return welcome(text === 'You have left' ? '' : text);
+    }
+    return changed();
+  }
+  const delay = Math.min(30, 2 ** attempts) * (0.75 + Math.random() / 2) * 1000;
+  attempts += 1;
+  retryAt = Date.now() + delay;
+  retryTimer = setTimeout(connect, delay);
+  changed();
+}
+
+function reconnect() {
+  if (!client || socket) return;
+  client.refused = null;
+  connect();
+}
+
+// A connection can die without notice, as when a laptop sleeps.
+setInterval(() => {
+  if (retryAt) drawLink();
+  if (!socket || !client) return;
+  const silence = Date.now() - heard;
+  if (silence > 120_000) lost(socket);
+  else if (silence > 45_000 && client.registered) client.send('PING', 'alive');
+}, 1000 * 5);
+addEventListener('online', reconnectIfWaiting);
+function reconnectIfWaiting() {
+  if (retryAt) reconnect();
+}
+
+// --- The form
+
+function welcome(problem) {
+  $('chat').hidden = true;
+  $('welcome').hidden = false;
+  $('problem').hidden = !problem;
+  $('problem').textContent = problem;
+  $('submit').disabled = false;
+  $('submit').textContent = 'Connect';
+  document.title = 'RelayIRC';
+  $($('nick').value ? 'submit' : 'nick').focus();
+}
+
+function saved() {
+  try {
+    return JSON.parse(localStorage.getItem(STORE)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** Never includes passwords. */
+function save() {
+  try {
+    localStorage.setItem(STORE, JSON.stringify({ nick: client.wantedNick, channels: client.channels }));
+  } catch {
+    // Storage may be turned off. It is only a convenience.
+  }
+}
+
+$('connect').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const channels = $('channels').value.split(/[\s,]+/).filter(Boolean)
+    .map((name) => (/^[#&]/.test(name) ? name : `#${name}`));
+  const nick = $('nick').value.trim();
+  if (!nick || /\s|^:/.test(nick)) return welcome('A nickname cannot contain spaces');
+  $('problem').hidden = true;
+  $('submit').disabled = true;
+  $('submit').textContent = 'Connecting…';
+  client = new Client({
+    nick,
+    password: SECURE ? $('password').value : '',
+    serverPassword: $('server-password').value,
+    channels,
+    secure: SECURE,
+  }, (line) => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(line);
+  });
+  attempts = 0;
+  connect();
+});
+
+// --- Drawing
+
+let scheduled = false;
+/** Draws soon, once for any number of messages. */
+function changed() {
+  if (scheduled) return;
+  scheduled = true;
+  // Not an animation frame: those stop in a hidden tab, and so would the title.
+  setTimeout(() => {
+    scheduled = false;
+    if (client?.everRegistered) draw();
+  }, 16);
+}
+
+function element(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children);
+  return node;
+}
+
+function colour(nick) {
+  let hash = 0;
+  for (const char of lower(nick)) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return `n${hash % 8}`;
+}
+
+function draw() {
+  if ($('chat').hidden) {
+    $('welcome').hidden = true;
+    $('chat').hidden = false;
+    $('password').value = '';
+    $('line').focus();
+  }
+  const active = client.active;
+  if (document.hasFocus() && atEnd()) client.seen();
+  save();
+
+  $('my-nick').textContent = client.nick + (client.away === null ? '' : ' (away)');
+  $('name').textContent = active.name;
+  $('topic').replaceChildren(...linked(active.topic));
+  $('topic').title = active.topic;
+  $('line').placeholder = active.kind === 'server' ? 'Type /join #channel, or /help' : `Message ${active.name}`;
+
+  drawBuffers();
+  drawMembers();
+  drawLink();
+  drawLog();
+}
+
+function drawBuffers() {
+  let mentions = 0;
+  const focused = document.activeElement?.closest('#buffers li');
+  const position = focused ? [...$('buffers').children].indexOf(focused) : -1;
+  $('buffers').replaceChildren(...client.buffers.map((buffer) => {
+    const current = buffer === client.active;
+    const button = element('button', '', element('span', '', buffer.name));
+    button.type = 'button';
+    button.classList.toggle('current', current);
+    button.classList.toggle('unread', buffer.unread > 0);
+    button.classList.toggle('gone', buffer.kind === 'channel' && !buffer.joined);
+    if (current) button.setAttribute('aria-current', 'true');
+    if (buffer.unread) {
+      const badge = element('span', `badge${buffer.highlight ? ' highlight' : ''}`, String(buffer.unread));
+      badge.setAttribute('aria-label', `${buffer.unread} unread`);
+      button.append(badge);
+    }
+    if (buffer.highlight) mentions += 1;
+    button.addEventListener('click', () => show(buffer));
+    return element('li', '', button);
+  }));
+  $('buffers').children[position]?.firstChild.focus();
+  $('elsewhere').hidden = !client.buffers.some((b) => b !== client.active && b.unread);
+  document.title = `${mentions ? `(${mentions}) ` : ''}${client.active.name} – RelayIRC`;
+}
+
+let membersDrawn = '';
+function drawMembers() {
+  const isChannel = client.active.kind === 'channel';
+  $('chat').classList.toggle('alone', !isChannel);
+  const members = isChannel ? client.members(client.active) : [];
+  $('count').textContent = `${members.length} 👤`;
+  // Large channels are slow to draw, and seldom change.
+  const state = JSON.stringify(members);
+  if (state === membersDrawn) return;
+  membersDrawn = state;
+  $('member-list').replaceChildren(...members.map(({ nick, status, absent }) => {
+    const button = element('button', absent ? '' : colour(nick), nick);
+    button.type = 'button';
+    button.title = absent ? `${nick} is away` : `Talk to ${nick}`;
+    button.addEventListener('click', () => show(client.open(nick)));
+    return element('li', absent ? 'absent' : '', element('span', 'symbol', status[0] ?? ''), button);
+  }));
+}
+
+function drawLink() {
+  $('link').hidden = client.registered;
+  if (client.registered) return;
+  const wait = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+  const text = client.refused ? `Disconnected: ${client.refused}.`
+    : retryAt ? `Disconnected. Trying again in ${wait} s.` : 'Connecting…';
+  if ($('link-text').textContent !== text) $('link-text').textContent = text;
+  $('retry').hidden = Boolean(socket);
+}
+
+const log = $('log');
+let drawnBuffer = null;
+let drawnLine = 0;
+let drawnDay = '';
+const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+
+function drawLog() {
+  const buffer = client.active;
+  const fresh = buffer !== drawnBuffer;
+  const follow = fresh || atEnd();
+  if (fresh) {
+    log.replaceChildren();
+    drawnBuffer = buffer;
+    drawnLine = 0;
+    drawnDay = '';
+  }
+  // New lines are at the end, so there is no need to look through all.
+  let first = buffer.lines.length;
+  while (first > 0 && buffer.lines[first - 1].id > drawnLine) first -= 1;
+  const rows = buffer.lines.slice(first).flatMap(row);
+  if (rows.length) {
+    drawnLine = buffer.lines.at(-1).id;
+    log.append(...rows);
+    if (follow) while (log.childElementCount > MAX_ROWS) log.firstChild.remove();
+  }
+  if (follow) log.scrollTop = log.scrollHeight;
+  else if (rows.length) $('newer').hidden = false;
+  if (follow) $('newer').hidden = true;
+}
+
+function row(line) {
+  const rows = [];
+  const day = line.time.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  if (day !== drawnDay) {
+    drawnDay = day;
+    rows.push(element('div', 'day', day));
+  }
+  const time = element('time', '', line.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+  time.dateTime = line.time.toISOString();
+  const content = element('p');
+  if (line.from) {
+    content.append(element('span', `from ${colour(line.from)}`, line.kind === 'action' ? `* ${line.from}` : line.from), ' ');
+  }
+  content.append(element('span', 'text', ...linked(line.text)));
+  rows.push(element('div', `row ${line.kind}${line.highlight ? ' highlight' : ''}`, time, content));
+  return rows;
+}
+
+/** Text is only ever added as text, never as HTML. */
+function linked(text) {
+  return links(text).map((part) => {
+    if (typeof part === 'string') return part;
+    const link = element('a', '', part.url);
+    link.href = part.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  });
+}
+
+// --- The user
+
+const drafts = new WeakMap();
+const typed = [];
+let recalled = 0;
+let completion = null;
+const line = $('line');
+
+function show(buffer) {
+  toggle('buffers-open', false);
+  toggle('members-open', false);
+  switching(() => client.show(buffer));
+  line.focus();
+}
+
+/** Keeps an unfinished message with the conversation it was meant for. */
+function switching(action) {
+  const before = client.active;
+  action();
+  if (client.active !== before) {
+    drafts.set(before, line.value);
+    line.value = drafts.get(client.active) ?? '';
+  }
+  changed();
+}
+
+$('compose').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const text = line.value;
+  if (!text.trim()) return;
+  // Not the passwords of accounts.
+  if (!/^\/(register|passwd)\b/i.test(text)) typed.push(text);
+  recalled = typed.length;
+  completion = null;
+  // A message that could not be sent is not lost.
+  if (client.registered || text.startsWith('/')) line.value = '';
+  switching(() => client.input(text));
+  log.scrollTop = log.scrollHeight;
+  if (client.refused === 'You have left') {
+    if (socket) setTimeout(lost, 300, socket);
+    else {
+      client = null;
+      clearTimeout(retryTimer);
+      retryAt = 0;
+      welcome('');
+    }
+  }
+});
+
+line.addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
+  if (event.key === 'Tab' && !event.shiftKey && line.value) {
+    event.preventDefault();
+    if (!completion) {
+      const { start, options } = client.complete(line.value, line.selectionStart);
+      if (!options.length) return;
+      completion = { start, options, next: 0, after: line.value.slice(line.selectionStart) };
+    }
+    const { start, options, after } = completion;
+    const before = line.value.slice(0, start) + options[completion.next];
+    completion.next = (completion.next + 1) % options.length;
+    line.value = before + after;
+    line.setSelectionRange(before.length, before.length);
+    return;
+  }
+  completion = null;
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    event.preventDefault();
+    const next = recalled + (event.key === 'ArrowUp' ? -1 : 1);
+    if (next < 0 || next > typed.length) return;
+    if (recalled === typed.length) drafts.set(typed, line.value);
+    recalled = next;
+    line.value = typed[next] ?? drafts.get(typed) ?? '';
+  }
+});
+line.addEventListener('input', () => { completion = null; });
+
+function toggle(name, on) {
+  const button = $(name === 'buffers-open' ? 'show-buffers' : 'show-members');
+  button.setAttribute('aria-expanded', String($('chat').classList.toggle(name, on)));
+}
+$('show-buffers').addEventListener('click', () => { toggle('members-open', false); toggle('buffers-open'); });
+$('show-members').addEventListener('click', () => { toggle('buffers-open', false); toggle('members-open'); });
+log.addEventListener('click', () => { toggle('buffers-open', false); toggle('members-open', false); });
+log.addEventListener('scroll', () => {
+  if (atEnd() && !$('newer').hidden) { $('newer').hidden = true; changed(); }
+});
+$('newer').addEventListener('click', () => { log.scrollTop = log.scrollHeight; line.focus(); });
+$('retry').addEventListener('click', reconnect);
+$('leave').addEventListener('click', () => {
+  line.value = '/quit';
+  $('compose').requestSubmit();
+});
+addEventListener('focus', () => { if (client) changed(); });
+// Opening the keyboard on a phone must not hide the newest messages.
+let height = log.clientHeight;
+new ResizeObserver(() => {
+  const was = height;
+  height = log.clientHeight;
+  if (log.scrollHeight - log.scrollTop - was < 40) log.scrollTop = log.scrollHeight;
+}).observe(log);
+
+const { nick = '', channels = ['#lobby'] } = saved();
+$('nick').value = nick;
+$('channels').value = channels.join(' ');
+$('password-field').hidden = !SECURE;
+$('insecure').hidden = SECURE;
+welcome('');

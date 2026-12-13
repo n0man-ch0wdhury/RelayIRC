@@ -60,7 +60,8 @@ where
     #[allow(clippy::result_large_err)]
     let check = |request: &Request, mut response: Response| {
         let headers = request.headers();
-        if !is_allowed_origin(headers, &config.ws_origins) {
+        let own_page = config.web_client && is_own_page(headers, peer.secure);
+        if !own_page && !is_allowed_origin(headers, &config.ws_origins) {
             debug!(origin = ?headers.get(header::ORIGIN), "refused origin");
             let mut refusal = ErrorResponse::new(Some(
                 "This site is not allowed to connect. See --ws-origin.\n".into(),
@@ -100,6 +101,30 @@ fn is_allowed_origin(headers: &HeaderMap, allowed: &[String]) -> bool {
         };
         allowed.iter().any(same)
     })
+}
+
+/// Whether the request comes from the web client as served by us.
+///
+/// `Host` alone does not prove it: anyone can point a domain of theirs at our
+/// address, and their page then has that domain as its origin, too. They cannot
+/// get past our certificate, though, nor do so with a bare address.
+fn is_own_page(headers: &HeaderMap, secure: bool) -> bool {
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let (Some(origin), Some(host)) = (text(header::ORIGIN), text(header::HOST)) else {
+        return false;
+    };
+    let scheme = if secure { "https" } else { "http" };
+    let name = host.rsplit_once(':').map_or(
+        host,
+        |(name, port)| {
+            if port.ends_with(']') { host } else { name }
+        },
+    );
+    let address = name.trim_start_matches('[').trim_end_matches(']');
+    let genuine = secure || name == "localhost" || address.parse::<IpAddr>().is_ok();
+    headers.get_all(header::ORIGIN).iter().count() == 1
+        && genuine
+        && origin.eq_ignore_ascii_case(&format!("{scheme}://{host}"))
 }
 
 /// The items of a header that may be repeated and hold comma-separated lists.
@@ -257,6 +282,37 @@ mod tests {
             ("origin", "https://evil.net"),
         ]);
         assert!(!is_allowed_origin(&two, &allowed));
+    }
+
+    #[test]
+    fn the_own_page_is_allowed() {
+        let check = |origin, host, secure| {
+            is_own_page(&headers(&[("origin", origin), ("host", host)]), secure)
+        };
+        assert!(check(
+            "https://irc.example.org:8443",
+            "irc.example.org:8443",
+            true
+        ));
+        assert!(check("http://localhost:8067", "localhost:8067", false));
+        assert!(check("http://192.168.1.5:8067", "192.168.1.5:8067", false));
+        assert!(check("http://[::1]:8067", "[::1]:8067", false));
+        assert!(check("http://[::1]", "[::1]", false));
+        // A domain pointed at us by someone else.
+        assert!(!check(
+            "http://evil.example:8067",
+            "evil.example:8067",
+            false
+        ));
+        assert!(!check(
+            "http://1.2.3.4.evil.example",
+            "1.2.3.4.evil.example",
+            false
+        ));
+        assert!(!check("https://evil.example", "irc.example.org", true));
+        assert!(!check("http://irc.example.org", "irc.example.org", true));
+        assert!(!check("http://localhost:3000", "localhost:8067", false));
+        assert!(!check("null", "localhost", false));
     }
 
     #[test]

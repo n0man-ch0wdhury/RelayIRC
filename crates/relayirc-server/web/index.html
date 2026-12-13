@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>RelayIRC</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230f766e'/%3E%3Cpath d='M6 3 5 13M11 3l-1 10M3 6h10M3 10h10' stroke='white' stroke-width='1.4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main id="welcome">
+    <form id="connect">
+      <h1>RelayIRC</h1>
+      <p id="problem" role="alert" hidden></p>
+      <label>Nickname
+        <input id="nick" required maxlength="30" autocomplete="username" autocapitalize="off" spellcheck="false">
+      </label>
+      <label id="password-field">Password <small>only if you have an account</small>
+        <input id="password" type="password" autocomplete="current-password">
+      </label>
+      <p id="insecure" hidden>This connection is not encrypted, so you cannot log in to an account.</p>
+      <label>Channels
+        <input id="channels" placeholder="#lobby" autocapitalize="off" spellcheck="false">
+      </label>
+      <details>
+        <summary>Server password</summary>
+        <label>Only if this server asks for one
+          <input id="server-password" type="password" autocomplete="off">
+        </label>
+      </details>
+      <button id="submit">Connect</button>
+      <noscript><p>This page needs JavaScript.</p></noscript>
+    </form>
+  </main>
+
+  <div id="chat" hidden>
+    <nav id="sidebar" aria-label="Conversations">
+      <ul id="buffers"></ul>
+      <div id="me"><span id="my-nick"></span><button id="leave" type="button">Leave</button></div>
+    </nav>
+    <section id="conversation">
+      <header>
+        <button id="show-buffers" type="button" aria-label="Conversations" aria-expanded="false">☰<span id="elsewhere" hidden></span></button>
+        <h2 id="name"></h2>
+        <p id="topic"></p>
+        <button id="show-members" type="button" aria-label="Members" aria-expanded="false"><span id="count"></span></button>
+      </header>
+      <p id="link" role="status" hidden><span id="link-text"></span> <button id="retry" type="button">Try now</button></p>
+      <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
+      <button id="newer" type="button" hidden>New messages ↓</button>
+      <form id="compose">
+        <input id="line" aria-label="Message" autocomplete="off" enterkeyhint="send">
+        <button>Send</button>
+      </form>
+    </section>
+    <aside id="members" aria-label="Members"><ul id="member-list"></ul></aside>
+  </div>
+</body>
+</html>

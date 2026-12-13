@@ -1,0 +1,150 @@
+// Run with: node --test crates/relayirc-server/tests/web/irc.test.mjs
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Client, build, clean, links, lower, mentions, parse, split } from '../../web/irc.js';
+
+function start(options = {}) {
+  const sent = [];
+  const client = new Client({ nick: 'me', channels: ['#c'], secure: true, ...options }, (l) => sent.push(l));
+  const feed = (...lines) => lines.forEach((l) => client.receive(l));
+  const take = () => sent.splice(0);
+  return { client, feed, take };
+}
+
+function joined() {
+  const all = start();
+  all.client.opened();
+  all.feed('CAP * LS :echo-message away-notify draft/account-registration', 'CAP * ACK :echo-message away-notify',
+    ':s 001 me :Welcome', ':me!u@h JOIN #c', ':s 353 me = #c :@op me +vic alice', ':s 366 me #c :End', ':s 315 me #c :End');
+  all.take();
+  return all;
+}
+
+const last = (buffer) => buffer.lines.at(-1);
+
+test('parsing and building', () => {
+  const message = parse('@time=x;note=a\\sb\\:c\\\\ :bob!u@h privmsg #c :hi  there \r\n');
+  assert.equal(message.tags.get('note'), 'a b;c\\');
+  assert.deepEqual([message.from, message.isUser, message.command], ['bob', true, 'PRIVMSG']);
+  assert.deepEqual(message.params, ['#c', 'hi  there ']);
+  assert.deepEqual(parse('X a  b :').params, ['a', 'b', '']);
+  assert.equal(build('TOPIC', '#c', 'a b'), 'TOPIC #c :a b');
+  assert.equal(build('AWAY', ':)'), 'AWAY ::)');
+  assert.throws(() => build('KICK', 'a b', 'c'));
+  assert.throws(() => build('AWAY', 'x\r\nQUIT'));
+  assert.equal(lower('A[]\\~Z'), 'a{}|^z');
+});
+
+test('text', () => {
+  assert.equal(clean('\x02bold\x02 \x0304,12red\x03 ‮evil'), 'bold red evil');
+  assert.deepEqual(split('aaa bbb ccc', 8), ['aaa bbb', 'ccc']);
+  assert.deepEqual(split('éééé', 5), ['éé', 'éé']);
+  assert.ok(mentions('hi Bob, ok', 'bob') && !mentions('bobby', 'bob') && mentions('bobby bob', 'bob'));
+  assert.deepEqual(links('see (https://a.b/c_(d)). javascript:alert(1)'),
+    ['see (', { url: 'https://a.b/c_(d)' }, '). javascript:alert(1)']);
+});
+
+test('the nickname is claimed only after logging in', () => {
+  const { client, feed, take } = start({ password: 'sécret' });
+  client.opened();
+  feed('CAP * LS * :batch', 'CAP * LS :sasl=PLAIN echo-message');
+  assert.deepEqual(take(), ['CAP LS 302', 'CAP REQ :echo-message batch sasl']);
+  feed('CAP * ACK :echo-message batch sasl', 'AUTHENTICATE +');
+  const [, data] = take();
+  assert.equal(Buffer.from(data.split(' ')[1], 'base64').toString(), '\0me\0sécret');
+  feed(':s 900 * * me :You are now logged in as me', ':s 903 * :ok');
+  assert.deepEqual(take(), ['NICK me', 'USER web 0 * me', 'CAP END']);
+  feed(':s 001 me :Welcome');
+  assert.deepEqual(take(), ['JOIN #c']);
+});
+
+test('a refused login ends the attempt', () => {
+  const { client, feed, take } = start({ password: 'x' });
+  client.opened();
+  feed('CAP * LS :sasl', 'CAP * ACK :sasl', ':s 904 * :no');
+  assert.match(client.refused, /Wrong/);
+  assert.ok(!take().includes('CAP END'));
+  const other = start({ password: 'x' });
+  other.feed('CAP * LS :batch');
+  assert.match(other.client.refused, /does not offer/);
+});
+
+test('members', () => {
+  const { client, feed } = joined();
+  const names = () => client.members(client.active).map((m) => m.status + m.nick).join(' ');
+  assert.equal(names(), '@op +vic alice me');
+  feed(':op!u@h MODE #c +ob-v alice *!*@x vic', ':vic!u@h NICK Zed', ':op!u@h QUIT :bye');
+  assert.equal(names(), '@alice me Zed');
+  feed(':Zed!u@h AWAY :tea');
+  assert.ok(client.members(client.active).find((m) => m.nick === 'Zed').absent);
+  feed(':alice!u@h KICK #c me :out');
+  assert.match(last(client.active).text, /kicked by alice \(out\)/);
+  assert.deepEqual(client.channels, []);
+});
+
+test('messages', () => {
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  client.input('hello');
+  assert.deepEqual(take(), ['PRIVMSG #c :hello']);
+  assert.equal(last(channel).kind, 'event', 'shown only once echoed');
+  feed('@msgid=1 :me!u@h PRIVMSG #c :hello');
+  assert.ok(last(channel).own);
+  client.show(client.server);
+  feed('@msgid=2 :op!u@h PRIVMSG #c :hey Me!', '@msgid=2 :op!u@h PRIVMSG #c :hey Me!');
+  assert.deepEqual([channel.unread, channel.highlight], [1, true]);
+  feed(':op!u@h PRIVMSG me :\x01ACTION waves\x01');
+  assert.deepEqual([client.find('op').kind, last(client.find('op')).kind], ['query', 'action']);
+  client.show(channel);
+  client.input('//slash');
+  client.input('/me ' + 'x'.repeat(600));
+  const lines = take();
+  assert.equal(lines[0], 'PRIVMSG #c :/slash');
+  assert.ok(lines.length === 3 && lines.every((l) => l.length < 480));
+  feed('BATCH +h chathistory #c', '@batch=h;msgid=3;time=2026-01-01T00:00:00.000Z :op!u@h PRIVMSG #c :old', 'BATCH -h');
+  assert.deepEqual(channel.lines.slice(-3).map((l) => l.text),
+    ['Messages you missed:', 'old', 'End of missed messages']);
+});
+
+test('commands', () => {
+  const { client, take } = joined();
+  for (const [typed, expected] of [
+    ['/topic new one', 'TOPIC #c :new one'],
+    ['/kick #d bob be nice', 'KICK #d bob :be nice'],
+    ['/mode +o bob', 'MODE #c +o bob'],
+    ['/join lobby', 'JOIN #lobby'],
+    ['/kline 2h bob spam', 'KLINE 2h bob spam'],
+    ['/register pass word', 'REGISTER * * :pass word'],
+    ['/part bye', 'PART #c bye'],
+  ]) {
+    client.input(typed);
+    assert.deepEqual(take(), [expected], typed);
+  }
+  for (const wrong of ['/constructor', '/whois', '/nick :x y']) {
+    client.input(wrong);
+    if (wrong !== '/nick :x y') assert.deepEqual(take(), [], wrong);
+  }
+  assert.deepEqual(client.complete('al', 2), { start: 0, options: ['alice: '] });
+  assert.deepEqual(client.complete('hi al', 5).options, ['alice ']);
+});
+
+test('coming back', () => {
+  const { client, feed, take } = joined();
+  client.input('/away tea');
+  client.closed();
+  client.opened();
+  client.closed();
+  client.opened();
+  feed('CAP * LS :', ':s 433 * me :in use');
+  assert.equal(take().at(-1), 'NICK me_');
+  feed(':s 001 me_ :Welcome');
+  assert.deepEqual(take(), ['AWAY tea', 'JOIN #c']);
+  client.show(client.server);
+  feed(':me_!u@h JOIN #c');
+  assert.equal(client.active, client.server, 'does not take the focus');
+  take();
+  feed(':me!u@h QUIT :Ping timeout');
+  assert.deepEqual(take(), ['NICK me']);
+  feed('ERROR :Replaced by the account owner');
+  assert.match(client.refused, /Replaced/);
+});

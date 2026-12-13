@@ -12,6 +12,7 @@ A bare `\n` is also accepted. Text must be UTF-8 (`UTF8ONLY`); other messages ar
 Each message carries one line, without the line ending. The server supports the subprotocols
 `text.ircv3.net` and `binary.ircv3.net`, and uses text if the client names neither. Any path is accepted. A
 browser whose `Origin` is not allowed gets HTTP status 403. Messages over 8192 bytes end the connection.
+With `--web-client`, requests that do not ask for a WebSocket are answered with the web client's files.
 Otherwise everything below applies unchanged.
 
 ## Limits

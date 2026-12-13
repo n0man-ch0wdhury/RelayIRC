@@ -78,6 +78,10 @@ struct Args {
     )]
     ws_origin: Vec<String>,
 
+    /// Serve a web page to chat from, on the WebSocket addresses
+    #[arg(long, env = "RELAYIRC_WEB_CLIENT")]
+    web_client: bool,
+
     /// Address or range of a proxy that reports the actual client in
     /// X-Forwarded-For and X-Forwarded-Proto. May be repeated, or a list
     /// separated by commas
@@ -231,6 +235,7 @@ impl Args {
             history_until_seen: self.history_until_seen,
             history_key: self.history_key.clone(),
             ws_origins: self.ws_origin.clone(),
+            web_client: self.web_client,
             ws_proxies: self.ws_proxy.clone(),
             max_clients: self.max_clients as usize,
             rate: self.rate.into(),
@@ -342,6 +347,11 @@ async fn main() -> Result<()> {
             .await
             .with_context(|| format!("cannot listen on {bind}"))?;
     }
+
+    ensure!(
+        !args.web_client || args.ws_bind.is_some() || args.wss_bind.is_some(),
+        "--web-client needs an address: add --ws-bind or --wss-bind"
+    );
 
     let shutdown = CancellationToken::new();
     let running = tokio::spawn(server.run(shutdown.clone()));
