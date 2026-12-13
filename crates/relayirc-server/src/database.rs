@@ -1,0 +1,74 @@
+//! The SQLite file that holds everything meant to survive a restart.
+
+use std::fs::OpenOptions;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::Connection;
+
+/// Each entry upgrades the schema by one version. Entries are never edited once
+/// released, only added.
+const MIGRATIONS: [&str; 1] = ["CREATE TABLE accounts (
+        key           TEXT PRIMARY KEY, -- case-folded name
+        name          TEXT NOT NULL,
+        password_hash TEXT NOT NULL,    -- PHC string
+        created_at    INTEGER NOT NULL  -- Unix seconds
+    ) STRICT;"];
+
+/// Opens the database, creating or upgrading it if necessary.
+pub fn open(path: &Path) -> Result<Connection> {
+    // Created here rather than by SQLite, so that its contents are never
+    // readable by other users. SQLite gives its side files the same mode.
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| prepare(Connection::open(path)?))
+        .with_context(|| format!("cannot open database {}", path.display()))
+}
+
+fn prepare(mut db: Connection) -> Result<Connection> {
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = db.transaction()?;
+    let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let current = MIGRATIONS.len() as u32;
+    ensure!(
+        version <= current,
+        "it was created by a newer version of RelayIRC"
+    );
+    for migration in MIGRATIONS.iter().skip(version as usize) {
+        tx.execute_batch(migration)?;
+    }
+    tx.pragma_update(None, "user_version", current)?;
+    tx.commit()?;
+    Ok(db)
+}
+
+#[cfg(test)]
+pub fn in_memory() -> Connection {
+    prepare(Connection::open_in_memory().unwrap()).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_is_private_and_newer_versions_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("irc.db");
+        let db = open(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        open(&path).expect("opening twice is fine");
+        db.pragma_update(None, "user_version", 99).unwrap();
+        assert!(open(&path).is_err());
+    }
+}

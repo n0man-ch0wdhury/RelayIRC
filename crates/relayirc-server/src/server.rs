@@ -18,6 +18,7 @@ use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::accounts::{AccountStore, Accounts};
 use crate::config::Config;
+use crate::database;
 use crate::hub::Hub;
 use crate::session::{self, Peer};
 
@@ -63,7 +64,7 @@ impl Server {
 
     /// Enables accounts, stored in the given SQLite file.
     pub fn use_database(&mut self, path: &Path) -> anyhow::Result<()> {
-        let store = AccountStore::open(path)?;
+        let store = AccountStore::new(database::open(path)?);
         let keys = store.keys()?;
         self.accounts = Some((store, keys));
         Ok(())

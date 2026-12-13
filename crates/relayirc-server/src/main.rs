@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use relayirc_server::accounts::{AccountStore, password_problem};
-use relayirc_server::{Config, Server, tls};
+use relayirc_server::{Config, Server, database, tls};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -150,7 +150,7 @@ fn read_new_password(account: &str) -> Result<String> {
 fn set_password(db: &Path, account: &str) -> Result<()> {
     // Opening would create it, and then report a missing account instead.
     ensure!(db.exists(), "there is no database at {}", db.display());
-    let store = AccountStore::open(db)?;
+    let store = AccountStore::new(database::open(db)?);
     let password = read_new_password(account).context("cannot read the password")?;
     if let Some((_, problem)) = password_problem(&password) {
         bail!("{problem}");
