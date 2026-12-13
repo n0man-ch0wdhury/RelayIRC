@@ -1,0 +1,449 @@
+//! Channel membership and management: `JOIN`, `PART`, `TOPIC`, `MODE`, `KICK`,
+//! `INVITE`.
+
+use super::*;
+use crate::channel::{Ban, JoinDenied, MAX_BANS, MAX_MASK_LEN, Member, Topic, normalize_mask};
+use relayirc_proto::{is_valid_channel, truncate_utf8};
+
+pub const MAX_CHANNELS_PER_CLIENT: usize = 50;
+pub const MAX_TOPIC_LEN: usize = 300;
+pub const MAX_KICK_LEN: usize = 200;
+/// Mode changes with a parameter allowed in one command.
+pub const MAX_MODE_PARAMS: usize = 3;
+
+impl Hub {
+    pub(super) fn join(&mut self, id: ClientId, args: &[String]) {
+        let Some(names) = args.first() else {
+            return self.need_more_params(id, "JOIN");
+        };
+        if names == "0" {
+            let keys: Vec<String> = self
+                .clients
+                .get(&id)
+                .map(|c| c.channels.iter().cloned().collect())
+                .unwrap_or_default();
+            for key in keys {
+                self.part_one(id, &key, None);
+            }
+            return;
+        }
+        for name in names.split(',').filter(|n| !n.is_empty()) {
+            self.join_one(id, name);
+        }
+    }
+
+    fn join_one(&mut self, id: ClientId, name: &str) {
+        if !is_valid_channel(name) {
+            return self.error(id, ERR_NOSUCHCHANNEL, &[name], "No such channel");
+        }
+        let key = irc_lower(name);
+        let hostmask = self.hostmask(id);
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if client.channels.contains(&key) {
+            return;
+        }
+        if client.channels.len() >= MAX_CHANNELS_PER_CLIENT {
+            let text = "You have joined too many channels";
+            return self.error(id, ERR_TOOMANYCHANNELS, &[name], text);
+        }
+        if let Some(Err(denied)) = self.channels.get(&key).map(|c| c.check_join(id, &hostmask)) {
+            let (code, text) = match denied {
+                JoinDenied::InviteOnly => (ERR_INVITEONLYCHAN, "Cannot join channel (+i)"),
+                JoinDenied::Banned => (ERR_BANNEDFROMCHAN, "Cannot join channel (+b)"),
+            };
+            return self.error(id, code, &[name], text);
+        }
+
+        client.channels.insert(key.clone());
+        client.invites.remove(&key);
+        let channel = self
+            .channels
+            .entry(key.clone())
+            .or_insert_with(|| Channel::new(name, Utc::now().timestamp()));
+        let first = channel.members.is_empty();
+        let member = Member {
+            op: first,
+            voice: false,
+        };
+        channel.members.insert(id, member);
+        channel.invited.remove(&id);
+        let name = channel.name.clone();
+
+        let join = Message::new("JOIN").from(self.prefix(id)).param(&name);
+        self.broadcast_channel(&key, &join);
+        let mut reply = self.reply(id);
+        if self.channels[&key].topic.is_some() {
+            self.add_topic(&mut reply, &key);
+        }
+        self.add_names(&mut reply, id, &name);
+        self.send(id, reply);
+    }
+
+    pub(super) fn part(&mut self, id: ClientId, args: &[String]) {
+        let Some(names) = args.first() else {
+            return self.need_more_params(id, "PART");
+        };
+        for name in names.split(',').filter(|n| !n.is_empty()) {
+            if let Some(key) = self.require_member(id, name) {
+                self.part_one(id, &key, args.get(1).map(String::as_str));
+            }
+        }
+    }
+
+    fn part_one(&mut self, id: ClientId, key: &str, reason: Option<&str>) {
+        let Some(channel) = self.channels.get(key) else {
+            return;
+        };
+        let mut part = Message::new("PART")
+            .from(self.prefix(id))
+            .param(&channel.name);
+        if let Some(reason) = reason {
+            part = part.trailing(reason);
+        }
+        self.broadcast_channel(key, &part);
+        self.leave_channel(id, key);
+    }
+
+    fn add_topic(&self, reply: &mut Reply, key: &str) {
+        let Some(channel) = self.channels.get(key) else {
+            return;
+        };
+        match &channel.topic {
+            Some(topic) => {
+                reply.numeric(RPL_TOPIC, &[&channel.name], Some(&topic.text));
+                let at = topic.set_at.to_string();
+                reply.numeric(RPL_TOPICWHOTIME, &[&channel.name, &topic.set_by, &at], None);
+            }
+            None => reply.numeric(RPL_NOTOPIC, &[&channel.name], Some("No topic is set")),
+        }
+    }
+
+    pub(super) fn topic(&mut self, id: ClientId, args: &[String]) {
+        let Some(name) = args.first() else {
+            return self.need_more_params(id, "TOPIC");
+        };
+        let Some(text) = args.get(1) else {
+            if let Some(key) = self.require_channel(id, name) {
+                let mut reply = self.reply(id);
+                self.add_topic(&mut reply, &key);
+                self.send(id, reply);
+            }
+            return;
+        };
+
+        let Some(key) = self.require_member(id, name) else {
+            return;
+        };
+        if self.channels[&key].modes.topic_lock && self.require_operator(id, name).is_none() {
+            return;
+        }
+        let text = truncate_utf8(text, MAX_TOPIC_LEN).to_owned();
+        let set_by = self.hostmask(id);
+        let Some(channel) = self.channels.get_mut(&key) else {
+            return;
+        };
+        let change = Message::new("TOPIC").param(&channel.name).trailing(&text);
+        channel.topic = (!text.is_empty()).then(|| Topic {
+            text,
+            set_by,
+            set_at: Utc::now().timestamp(),
+        });
+        let change = change.from(self.prefix(id));
+        self.broadcast_channel(&key, &change);
+    }
+
+    pub(super) fn kick(&mut self, id: ClientId, args: &[String]) {
+        let (Some(name), Some(nicks)) = (args.first(), args.get(1)) else {
+            return self.need_more_params(id, "KICK");
+        };
+        for nick in nicks.split(',').filter(|n| !n.is_empty()) {
+            // Checked per victim: an operator may kick themselves midway.
+            let Some(key) = self.require_operator(id, name) else {
+                return;
+            };
+            let Some(victim) = self.require_target(id, &key, nick) else {
+                continue;
+            };
+            let own_nick = self.clients.get(&id).map_or("", Client::nick);
+            let reason = args.get(2).filter(|r| !r.is_empty());
+            let reason = reason.map_or(own_nick, String::as_str);
+            let kick = Message::new("KICK")
+                .from(self.prefix(id))
+                .param(&self.channels[&key].name)
+                .param(self.clients.get(&victim).map_or("*", Client::nick))
+                .trailing(truncate_utf8(reason, MAX_KICK_LEN));
+            self.broadcast_channel(&key, &kick);
+            self.leave_channel(victim, &key);
+        }
+    }
+
+    /// Resolves the nickname of a channel member, sending 401 or 441 if there
+    /// is none.
+    fn require_target(&mut self, id: ClientId, key: &str, nick: &str) -> Option<ClientId> {
+        let Some(target) = self.find_user(nick) else {
+            self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel");
+            return None;
+        };
+        let channel = self.channels.get(key)?;
+        if channel.members.contains_key(&target) {
+            return Some(target);
+        }
+        let name = channel.name.clone();
+        let text = "They aren't on that channel";
+        self.error(id, ERR_USERNOTINCHANNEL, &[nick, &name], text);
+        None
+    }
+
+    pub(super) fn invite(&mut self, id: ClientId, args: &[String]) {
+        let (Some(nick), Some(name)) = (args.first(), args.get(1)) else {
+            return self.need_more_params(id, "INVITE");
+        };
+        let Some(key) = self.require_member(id, name) else {
+            return;
+        };
+        if self.channels[&key].modes.invite_only && self.require_operator(id, name).is_none() {
+            return;
+        }
+        let Some(target) = self.find_user(nick) else {
+            return self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel");
+        };
+        let (Some(channel), Some(invitee)) =
+            (self.channels.get_mut(&key), self.clients.get_mut(&target))
+        else {
+            return;
+        };
+        if channel.members.contains_key(&target) {
+            let text = "is already on channel";
+            return self.error(id, ERR_USERONCHANNEL, &[nick, name], text);
+        }
+        channel.invited.insert(target);
+        invitee.invites.insert(key);
+        let (nick, name) = (invitee.nick().to_owned(), channel.name.clone());
+        self.numeric(id, RPL_INVITING, &[&nick, &name], None);
+        let invite = Message::new("INVITE")
+            .from(self.prefix(id))
+            .param(nick)
+            .param(name);
+        self.broadcast([target], &invite);
+    }
+
+    pub(super) fn mode(&mut self, id: ClientId, args: &[String]) {
+        match args.split_first() {
+            None => self.need_more_params(id, "MODE"),
+            Some((name, rest)) if name.starts_with('#') => self.channel_mode(id, name, rest),
+            Some((nick, rest)) => self.user_mode(id, nick, rest),
+        }
+    }
+
+    fn user_mode(&mut self, id: ClientId, nick: &str, args: &[String]) {
+        match self.find_user(nick) {
+            Some(target) if target == id => {}
+            Some(_) => {
+                let text = "Can't change mode for other users";
+                return self.error(id, ERR_USERSDONTMATCH, &[], text);
+            }
+            None => return self.error(id, ERR_NOSUCHNICK, &[nick], "No such nick/channel"),
+        }
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        let Some(changes) = args.first() else {
+            let modes = if client.invisible { "+i" } else { "+" };
+            return self.numeric(id, RPL_UMODEIS, &[modes], None);
+        };
+        let before = client.invisible;
+        let (mut adding, mut unknown) = (true, false);
+        for letter in changes.chars() {
+            match letter {
+                '+' | '-' => adding = letter == '+',
+                'i' => client.invisible = adding,
+                _ => unknown = true,
+            }
+        }
+        if client.invisible != before {
+            let change = Message::new("MODE")
+                .from(client.prefix())
+                .param(client.nick())
+                .trailing(if client.invisible { "+i" } else { "-i" });
+            self.broadcast([id], &change);
+        }
+        if unknown {
+            self.error(id, ERR_UMODEUNKNOWNFLAG, &[], "Unknown MODE flag");
+        }
+    }
+
+    fn channel_mode(&mut self, id: ClientId, name: &str, args: &[String]) {
+        let Some((letters, params)) = args.split_first() else {
+            if let Some(key) = self.require_channel(id, name) {
+                let channel = &self.channels[&key];
+                let mut reply = self.reply(id);
+                let modes = channel.modes.to_string();
+                reply.numeric(RPL_CHANNELMODEIS, &[&channel.name, &modes], None);
+                let created = channel.created_at.to_string();
+                reply.numeric(RPL_CREATIONTIME, &[&channel.name, &created], None);
+                self.send(id, reply);
+            }
+            return;
+        };
+        // Anyone may read the ban list.
+        if params.is_empty() && matches!(letters.as_str(), "b" | "+b") {
+            if let Some(key) = self.require_channel(id, name) {
+                self.send_bans(id, &key);
+            }
+            return;
+        }
+        let Some(key) = self.require_operator(id, name) else {
+            return;
+        };
+
+        let mut applied: Vec<(bool, char, Option<String>)> = Vec::new();
+        let mut adding = true;
+        let mut params = params.iter().take(MAX_MODE_PARAMS);
+        for letter in letters.chars() {
+            let change = match letter {
+                '+' | '-' => {
+                    adding = letter == '+';
+                    None
+                }
+                'o' | 'v' => match params.next() {
+                    Some(nick) => self.set_member_mode(id, &key, letter, adding, nick),
+                    None => {
+                        self.need_more_params(id, "MODE");
+                        None
+                    }
+                },
+                'b' => match params.next() {
+                    Some(mask) => self.set_ban(id, &key, adding, mask),
+                    None => {
+                        self.send_bans(id, &key);
+                        None
+                    }
+                },
+                _ => {
+                    let channel = self.channels.get_mut(&key);
+                    match channel.and_then(|c| c.modes.flag_mut(letter)) {
+                        Some(flag) if *flag != adding => {
+                            *flag = adding;
+                            Some(None)
+                        }
+                        Some(_) => None,
+                        None => {
+                            let letter = letter.to_string();
+                            let text = "is unknown mode char to me";
+                            self.error(id, ERR_UNKNOWNMODE, &[&letter], text);
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(param) = change {
+                applied.push((adding, letter, param));
+            }
+        }
+        if applied.is_empty() {
+            return;
+        }
+
+        let mut letters = String::new();
+        let mut sign = None;
+        for (adding, letter, _) in &applied {
+            if sign != Some(*adding) {
+                letters.push(if *adding { '+' } else { '-' });
+                sign = Some(*adding);
+            }
+            letters.push(*letter);
+        }
+        let mut change = Message::new("MODE")
+            .from(self.prefix(id))
+            .param(&self.channels[&key].name)
+            .param(letters);
+        for param in applied.into_iter().filter_map(|(_, _, param)| param) {
+            change = change.param(param);
+        }
+        self.broadcast_channel(&key, &change);
+    }
+
+    /// Applies `±o` or `±v`. Returns the parameter to announce, or `None` if
+    /// nothing changed.
+    fn set_member_mode(
+        &mut self,
+        id: ClientId,
+        key: &str,
+        letter: char,
+        adding: bool,
+        nick: &str,
+    ) -> Option<Option<String>> {
+        let target = self.require_target(id, key, nick)?;
+        let member = self.channels.get_mut(key)?.members.get_mut(&target)?;
+        let flag = if letter == 'o' {
+            &mut member.op
+        } else {
+            &mut member.voice
+        };
+        if *flag == adding {
+            return None;
+        }
+        *flag = adding;
+        Some(self.clients.get(&target).map(|c| c.nick().to_owned()))
+    }
+
+    /// Applies `±b`, with the same return convention as `set_member_mode`.
+    fn set_ban(
+        &mut self,
+        id: ClientId,
+        key: &str,
+        adding: bool,
+        mask: &str,
+    ) -> Option<Option<String>> {
+        let mask = normalize_mask(mask);
+        if mask.len() > MAX_MASK_LEN || mask.contains(' ') || mask.starts_with(':') {
+            return None;
+        }
+        let set_by = self.hostmask(id);
+        let channel = self.channels.get_mut(key)?;
+        let folded = irc_lower(&mask);
+        let existing = channel
+            .bans
+            .iter()
+            .position(|ban| irc_lower(&ban.mask) == folded);
+        match (adding, existing) {
+            (true, None) if channel.bans.len() >= MAX_BANS => {
+                let name = channel.name.clone();
+                self.error(
+                    id,
+                    ERR_BANLISTFULL,
+                    &[&name, "b"],
+                    "Channel ban list is full",
+                );
+                None
+            }
+            (true, None) => {
+                channel.bans.push(Ban {
+                    mask: mask.clone(),
+                    set_by,
+                    set_at: Utc::now().timestamp(),
+                });
+                Some(Some(mask))
+            }
+            (false, Some(index)) => Some(Some(channel.bans.remove(index).mask)),
+            _ => None,
+        }
+    }
+
+    fn send_bans(&mut self, id: ClientId, key: &str) {
+        let Some(channel) = self.channels.get(key) else {
+            return;
+        };
+        let mut reply = self.reply(id);
+        for ban in &channel.bans {
+            let at = ban.set_at.to_string();
+            let row = [channel.name.as_str(), &ban.mask, &ban.set_by, &at];
+            reply.numeric(RPL_BANLIST, &row, None);
+        }
+        let end = Some("End of channel ban list");
+        reply.numeric(RPL_ENDOFBANLIST, &[&channel.name], end);
+        self.send(id, reply);
+    }
+}

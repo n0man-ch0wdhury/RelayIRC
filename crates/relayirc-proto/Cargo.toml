@@ -1,0 +1,15 @@
+[package]
+name = "relayirc-proto"
+description = "RFC 1459 / IRCv3 message parser, serializer, framing codec and numerics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true

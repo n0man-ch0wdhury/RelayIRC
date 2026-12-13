@@ -1,0 +1,48 @@
+//! Server settings, independent of how they were supplied.
+
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Name used as the prefix of server messages. Must be a single word.
+    pub server_name: String,
+    pub network: String,
+    pub motd: Vec<String>,
+    /// If set, clients must send a matching `PASS` before registering.
+    pub password: Option<String>,
+    /// Simultaneous connections, registered or not.
+    pub max_clients: usize,
+    /// Queue entries a client may fall behind by before it is dropped.
+    pub sendq: usize,
+    /// Sustained messages per second, per connection.
+    pub rate: f64,
+    /// Messages a connection may send at once before `rate` applies.
+    pub burst: f64,
+    /// Silence after which the server sends `PING`.
+    pub ping_interval: Duration,
+    /// Further silence after which the client is dropped.
+    pub pong_timeout: Duration,
+    /// Time allowed to complete the TLS and IRC handshakes.
+    pub registration_timeout: Duration,
+    /// Time allowed to write out the final lines to a closing connection.
+    pub flush_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server_name: "irc.relayirc.local".into(),
+            network: "RelayIRC".into(),
+            motd: vec!["Welcome to RelayIRC.".into()],
+            password: None,
+            max_clients: 1024,
+            sendq: 256,
+            rate: 5.0,
+            burst: 10.0,
+            ping_interval: Duration::from_secs(60),
+            pong_timeout: Duration::from_secs(30),
+            registration_timeout: Duration::from_secs(60),
+            flush_timeout: Duration::from_secs(5),
+        }
+    }
+}

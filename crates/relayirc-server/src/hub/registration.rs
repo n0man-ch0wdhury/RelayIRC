@@ -1,0 +1,246 @@
+//! Connection registration: `CAP`, `PASS`, `NICK`, `USER`, `PING`.
+
+use super::*;
+use crate::channel::{MAX_BANS, MAX_MASK_LEN};
+use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
+use crate::hub::messaging::MAX_TARGETS;
+use relayirc_proto::names::{MAX_CHANNEL_LEN, MAX_NICK_LEN};
+use relayirc_proto::{is_valid_nick, truncate_utf8};
+
+/// Longest username, counting the `~` that marks it as unverified.
+const MAX_USER_LEN: usize = 10;
+const MAX_REALNAME_LEN: usize = 100;
+
+impl Hub {
+    pub(super) fn cap(&mut self, id: ClientId, args: &[String]) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        let subcommand = args.first().map(|s| s.to_ascii_uppercase());
+        let answer = |nick: &str, kind: &str, list: String| {
+            Message::new("CAP")
+                .from(Prefix::server(&self.config.server_name))
+                .param(nick)
+                .param(kind)
+                .trailing(list)
+        };
+        let message = match subcommand.as_deref() {
+            Some("LS") => {
+                client.negotiating |= !client.registered;
+                answer(client.nick(), "LS", Caps::NAMES.join(" "))
+            }
+            Some("LIST") => answer(client.nick(), "LIST", client.caps.enabled().join(" ")),
+            Some("REQ") => {
+                client.negotiating |= !client.registered;
+                let requested = args.get(1).map_or("", String::as_str);
+                // All or nothing: one unknown name rejects the request.
+                let mut caps = client.caps;
+                let known = requested.split_whitespace().all(|item| {
+                    let (name, on) = match item.strip_prefix('-') {
+                        Some(name) => (name, false),
+                        None => (item, true),
+                    };
+                    caps.get_mut(name).map(|cap| *cap = on).is_some()
+                });
+                if known {
+                    client.caps = caps;
+                    client
+                        .tags_enabled
+                        .store(caps.message_tags, Ordering::Relaxed);
+                }
+                let verdict = if known { "ACK" } else { "NAK" };
+                answer(client.nick(), verdict, requested.into())
+            }
+            Some("END") => {
+                client.negotiating = false;
+                return self.try_register(id);
+            }
+            other => {
+                let name = other.unwrap_or("*").to_owned();
+                return self.error(id, ERR_INVALIDCAPCMD, &[&name], "Invalid CAP command");
+            }
+        };
+        let mut reply = self.reply(id);
+        reply.message(&message);
+        self.send(id, reply);
+    }
+
+    /// Sends 462 if already registered.
+    fn refuse_reregistration(&mut self, id: ClientId) -> bool {
+        let registered = self.clients.get(&id).is_some_and(|c| c.registered);
+        if registered {
+            self.error(id, ERR_ALREADYREGISTERED, &[], "You may not reregister");
+        }
+        registered
+    }
+
+    pub(super) fn pass(&mut self, id: ClientId, args: &[String]) {
+        if self.refuse_reregistration(id) {
+            return;
+        }
+        let Some(password) = args.first() else {
+            return self.need_more_params(id, "PASS");
+        };
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.password = Some(password.clone());
+        }
+    }
+
+    pub(super) fn user(&mut self, id: ClientId, args: &[String]) {
+        if self.refuse_reregistration(id) {
+            return;
+        }
+        let (Some(user), Some(realname)) = (args.first(), args.get(3)) else {
+            return self.need_more_params(id, "USER");
+        };
+        let user: String = user
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(MAX_USER_LEN - 1)
+            .collect();
+        if user.is_empty() {
+            return self.need_more_params(id, "USER");
+        }
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.user = Some(format!("~{user}"));
+            client.realname = truncate_utf8(realname, MAX_REALNAME_LEN).into();
+        }
+        self.try_register(id);
+    }
+
+    pub(super) fn nick(&mut self, id: ClientId, args: &[String]) {
+        let Some(nick) = args.first().filter(|n| !n.is_empty()) else {
+            return self.error(id, ERR_NONICKNAMEGIVEN, &[], "No nickname given");
+        };
+        if !is_valid_nick(nick) {
+            return self.error(id, ERR_ERRONEUSNICKNAME, &[nick], "Erroneous nickname");
+        }
+        let key = irc_lower(nick);
+        // Owning the key already means this is only a change of case.
+        if self.nicks.get(&key).is_some_and(|&owner| owner != id) {
+            return self.error(id, ERR_NICKNAMEINUSE, &[nick], "Nickname is already in use");
+        }
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if client.nick.as_ref() == Some(nick) {
+            return;
+        }
+        let old_prefix = client.prefix();
+        let registered = client.registered;
+        if let Some(old) = client.nick.replace(nick.clone()) {
+            self.nicks.remove(&irc_lower(&old));
+        }
+        self.nicks.insert(key, id);
+        if registered {
+            let mut audience = self.peers(id);
+            audience.insert(id);
+            let change = Message::new("NICK").from(old_prefix).trailing(nick);
+            self.broadcast(audience, &change);
+        } else {
+            self.try_register(id);
+        }
+    }
+
+    pub(super) fn ping(&mut self, id: ClientId, args: &[String]) {
+        let Some(token) = args.first() else {
+            return self.error(id, ERR_NOORIGIN, &[], "No origin specified");
+        };
+        let pong = Message::new("PONG")
+            .from(Prefix::server(&self.config.server_name))
+            .param(&self.config.server_name)
+            .trailing(token);
+        let mut reply = self.reply(id);
+        reply.message(&pong);
+        self.send(id, reply);
+    }
+
+    /// Completes registration once `NICK`, `USER` and any `CAP` negotiation
+    /// are all done.
+    fn try_register(&mut self, id: ClientId) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if client.registered || client.negotiating || client.nick.is_none() || client.user.is_none()
+        {
+            return;
+        }
+        let given = client.password.take().unwrap_or_default();
+        if let Some(expected) = &self.config.password
+            && !constant_time_eq(expected.as_bytes(), given.as_bytes())
+        {
+            self.error(id, ERR_PASSWDMISMATCH, &[], "Password incorrect");
+            return self.remove(id, "Bad password", true);
+        }
+        client.registered = true;
+        client.signed_on = Utc::now().timestamp();
+        client.last_spoke = Instant::now();
+        let hostmask = client.prefix().to_string();
+        info!(id, client = hostmask, "registered");
+
+        let Config {
+            server_name,
+            network,
+            ..
+        } = &*self.config;
+        let version = concat!("relayirc-", env!("CARGO_PKG_VERSION"));
+        let created = self.started.format("%Y-%m-%d %H:%M:%S UTC");
+        let mut reply = self.reply(id);
+        let mut text = |code, text: String| reply.numeric(code, &[], Some(&text));
+        text(
+            RPL_WELCOME,
+            format!("Welcome to the {network} Network, {hostmask}"),
+        );
+        text(
+            RPL_YOURHOST,
+            format!("Your host is {server_name}, running version {version}"),
+        );
+        text(RPL_CREATED, format!("This server was created {created}"));
+        // User modes, then channel modes.
+        reply.numeric(RPL_MYINFO, &[server_name, version, "i", "bimnotv"], None);
+        for tokens in [
+            vec![
+                "CASEMAPPING=rfc1459".to_owned(),
+                "CHANTYPES=#".into(),
+                "PREFIX=(ov)@+".into(),
+                "CHANMODES=b,,,imnt".into(),
+                format!("CHANLIMIT=#:{MAX_CHANNELS_PER_CLIENT}"),
+                format!("MAXLIST=b:{MAX_BANS}"),
+                format!("MODES={MAX_MODE_PARAMS}"),
+                format!("NETWORK={network}"),
+            ],
+            vec![
+                format!("NICKLEN={MAX_NICK_LEN}"),
+                format!("USERLEN={MAX_USER_LEN}"),
+                format!("CHANNELLEN={MAX_CHANNEL_LEN}"),
+                format!("TOPICLEN={MAX_TOPIC_LEN}"),
+                format!("KICKLEN={MAX_KICK_LEN}"),
+                format!("TARGMAX=PRIVMSG:{MAX_TARGETS},NOTICE:{MAX_TARGETS}"),
+                "UTF8ONLY".into(),
+            ],
+        ] {
+            let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+            reply.numeric(RPL_ISUPPORT, &tokens, Some("are supported by this server"));
+        }
+        self.add_motd(&mut reply);
+        self.send(id, reply);
+    }
+
+    pub(super) fn add_motd(&self, reply: &mut Reply) {
+        let title = format!("- {} Message of the day -", self.config.server_name);
+        reply.numeric(RPL_MOTDSTART, &[], Some(&title));
+        for line in &self.config.motd {
+            reply.numeric(RPL_MOTD, &[], Some(&format!("- {line}")));
+        }
+        reply.numeric(RPL_ENDOFMOTD, &[], Some("End of /MOTD command."));
+    }
+}
+
+/// Compares without revealing, through timing, how much of a guess was right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let difference = a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y));
+    a.len() == b.len() && std::hint::black_box(difference) == 0
+}
+
+// The mask limit keeps a full MODE line within 512 bytes.
+const _: () = assert!(MAX_MODE_PARAMS * (MAX_MASK_LEN + 1) + MAX_CHANNEL_LEN + 100 < 512);

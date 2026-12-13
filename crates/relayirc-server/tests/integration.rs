@@ -1,0 +1,839 @@
+//! End-to-end tests: a real server on an ephemeral port, driven over sockets.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use relayirc_proto::Message;
+use relayirc_server::{Config, Server, tls};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf,
+    WriteHalf,
+};
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
+struct TestServer {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+/// Effectively unlimited rate, so only the rate-limit test is slowed by it.
+fn config() -> Config {
+    Config {
+        server_name: "test.server".into(),
+        rate: 1e9,
+        burst: 1e9,
+        ..Config::default()
+    }
+}
+
+async fn start_with(config: Config, tls: Option<Arc<rustls::ServerConfig>>) -> TestServer {
+    let mut server = Server::new(config);
+    let addr = server
+        .listen("127.0.0.1:0".parse().unwrap(), tls)
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(server.run(shutdown.clone()));
+    TestServer {
+        addr,
+        shutdown,
+        task,
+    }
+}
+
+async fn start(config: Config) -> TestServer {
+    start_with(config, None).await
+}
+
+struct Client<S = TcpStream> {
+    reader: BufReader<ReadHalf<S>>,
+    writer: WriteHalf<S>,
+}
+
+impl Client {
+    /// Connects without registering.
+    async fn connect(server: &TestServer) -> Self {
+        Self::over(TcpStream::connect(server.addr).await.unwrap())
+    }
+
+    async fn register(server: &TestServer, nick: &str) -> Self {
+        let mut client = Self::connect(server).await;
+        client.send(&format!("NICK {nick}")).await;
+        client.send(&format!("USER {nick} 0 * :Real {nick}")).await;
+        client.until("376").await;
+        client
+    }
+
+    /// Registers and joins `channel`.
+    async fn join(server: &TestServer, nick: &str, channel: &str) -> Self {
+        let mut client = Self::register(server, nick).await;
+        client.send(&format!("JOIN {channel}")).await;
+        client.until("366").await;
+        client
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite> Client<S> {
+    fn over(stream: S) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+        }
+    }
+
+    async fn send(&mut self, line: &str) {
+        let line = format!("{line}\r\n");
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// The next line, or `None` at end of stream.
+    async fn line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        let read = timeout(PATIENCE, self.reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for the server");
+        match read {
+            Ok(n) if n > 0 => Some(line.trim_end().to_owned()),
+            _ => None,
+        }
+    }
+
+    async fn recv(&mut self) -> Message {
+        let line = self.line().await.expect("connection closed");
+        assert!(line.len() <= 4096, "oversized line");
+        Message::parse(&line).unwrap()
+    }
+
+    /// Skips ahead to the next message with this command.
+    async fn until(&mut self, command: &str) -> Message {
+        loop {
+            let message = self.recv().await;
+            if message.command == command {
+                return message;
+            }
+        }
+    }
+
+    /// Everything received up to now, using PING as a fence. The hub handles
+    /// events in order, so this proves what was *not* sent, without sleeping.
+    async fn pending(&mut self) -> Vec<Message> {
+        self.send("PING :fence").await;
+        let mut seen = Vec::new();
+        loop {
+            let message = self.recv().await;
+            if message.command == "PONG" {
+                return seen;
+            }
+            seen.push(message);
+        }
+    }
+
+    async fn rest(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Some(line) = self.line().await {
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// Sends a line and returns the single message it causes.
+    async fn ask(&mut self, line: &str) -> Message {
+        self.send(line).await;
+        self.recv().await
+    }
+}
+
+fn nick_of(message: &Message) -> &str {
+    &message.prefix.as_ref().unwrap().name
+}
+
+// --- Registration ---------------------------------------------------------
+
+#[tokio::test]
+async fn registration_sends_the_full_welcome_sequence() {
+    let server = start(config()).await;
+    let mut alice = Client::connect(&server).await;
+    alice.send("NICK alice").await;
+    assert!(
+        alice.pending().await.is_empty(),
+        "NICK alone must not register"
+    );
+    alice.send("USER alice 0 * :Alice A").await;
+    let mut codes = Vec::new();
+    loop {
+        let message = alice.recv().await;
+        assert_eq!(message.params[0], "alice");
+        codes.push(message.command.clone());
+        if message.command == "376" {
+            break;
+        }
+    }
+    codes.dedup();
+    assert_eq!(
+        codes,
+        ["001", "002", "003", "004", "005", "375", "372", "376"]
+    );
+    assert_eq!(alice.ask("USER a 0 * :b").await.command, "462");
+}
+
+#[tokio::test]
+async fn duplicate_nick_is_rejected_case_insensitively() {
+    let server = start(config()).await;
+    let _alice = Client::register(&server, "Alice[1]").await;
+    let mut other = Client::connect(&server).await;
+    let reply = other.ask("NICK aLICE{1}").await;
+    assert_eq!(reply.command, "433");
+    assert_eq!(reply.params[..2], ["*", "aLICE{1}"]);
+    other.send("USER x 0 * :x").await;
+    assert!(other.pending().await.is_empty(), "no nick, no welcome");
+    assert_eq!(other.ask("NICK bob").await.command, "001");
+    other.until("376").await;
+    assert_eq!(other.ask("NICK alice[1]").await.command, "433");
+    assert_eq!(other.ask("NICK 9lives").await.command, "432");
+    assert_eq!(other.ask("NICK").await.command, "431");
+}
+
+#[tokio::test]
+async fn nick_is_released_on_disconnect() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    alice.send("QUIT").await;
+    assert_eq!(alice.rest().await, ["ERROR :Quit:"]);
+    Client::register(&server, "alice").await;
+}
+
+#[tokio::test]
+async fn commands_before_registration_are_refused() {
+    let server = start(config()).await;
+    let mut client = Client::connect(&server).await;
+    assert_eq!(client.ask("JOIN #a").await.command, "451");
+    client.send("NOTICE alice :hi").await;
+    assert!(client.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn cap_negotiation_holds_registration_open() {
+    let server = start(config()).await;
+    let mut client = Client::connect(&server).await;
+    let ls = client.ask("CAP LS 302").await;
+    assert_eq!(ls.params[..2], ["*", "LS"]);
+    assert!(ls.params[2].contains("message-tags"));
+    client.send("NICK alice").await;
+    client.send("USER alice 0 * :a").await;
+    assert!(client.pending().await.is_empty());
+    let nak = client.ask("CAP REQ :server-time bogus").await;
+    assert_eq!(nak.params[1..], ["NAK", "server-time bogus"]);
+    assert_eq!(client.ask("CAP LIST").await.params[2], "");
+    let ack = client.ask("CAP REQ :server-time multi-prefix").await;
+    assert_eq!(ack.params[1..], ["ACK", "server-time multi-prefix"]);
+    assert_eq!(client.ask("CAP BOGUS").await.command, "410");
+    assert_eq!(client.ask("CAP END").await.command, "001");
+}
+
+#[tokio::test]
+async fn server_password() {
+    let server = start(Config {
+        password: Some("hunter2".into()),
+        ..config()
+    })
+    .await;
+    for pass in ["", "PASS wrong\r\n"] {
+        let mut client = Client::connect(&server).await;
+        client.send(&format!("{pass}NICK a\r\nUSER a 0 * :a")).await;
+        assert_eq!(client.recv().await.command, "464");
+        assert_eq!(client.rest().await, ["ERROR :Bad password"]);
+    }
+    let mut client = Client::connect(&server).await;
+    client.send("PASS hunter2\r\nNICK a\r\nUSER a 0 * :a").await;
+    assert_eq!(client.recv().await.command, "001");
+}
+
+// --- Messaging ------------------------------------------------------------
+
+#[tokio::test]
+async fn channel_join_and_message_isolation() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    let join = alice.ask("JOIN #Rust").await;
+    assert_eq!((join.command.as_str(), nick_of(&join)), ("JOIN", "alice"));
+    let names = alice.recv().await;
+    assert_eq!(names.params, ["alice", "=", "#Rust", "@alice"]);
+    alice.until("366").await;
+
+    let mut bob = Client::join(&server, "bob", "#rust").await;
+    let mut carol = Client::join(&server, "carol", "#other").await;
+    assert_eq!(nick_of(&alice.until("JOIN").await), "bob");
+
+    alice.send("PRIVMSG #rust :hello world").await;
+    let message = bob.until("PRIVMSG").await;
+    assert_eq!(message.params, ["#Rust", "hello world"]);
+    assert_eq!(
+        message.prefix.unwrap().to_string(),
+        "alice!~alice@127.0.0.1"
+    );
+    assert!(alice.pending().await.is_empty(), "no echo to the sender");
+    assert!(
+        carol.pending().await.is_empty(),
+        "other channels hear nothing"
+    );
+
+    carol.send("PRIVMSG BOB :psst").await;
+    assert_eq!(bob.until("PRIVMSG").await.params, ["bob", "psst"]);
+    assert!(
+        alice.pending().await.is_empty(),
+        "direct messages are private"
+    );
+}
+
+#[tokio::test]
+async fn privmsg_errors_are_reported_but_notice_is_silent() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut alice = Client::register(&server, "alice").await;
+    for (args, code) in [
+        (" nobody :x", "401"),
+        (" #nope :x", "403"),
+        (" #c :x", "404"),
+        ("", "411"),
+        (" op", "412"),
+        (" op :", "412"),
+        (" a,b,c,d,e :x", "401"),
+    ] {
+        assert_eq!(alice.ask(&format!("PRIVMSG{args}")).await.command, code);
+        alice.pending().await;
+        alice.send(&format!("NOTICE{args}")).await;
+        assert!(alice.pending().await.is_empty(), "NOTICE{args}");
+    }
+    alice.send("PRIVMSG op,OP,op :once").await;
+    op.until("PRIVMSG").await;
+    assert!(op.pending().await.is_empty(), "duplicate targets collapse");
+}
+
+#[tokio::test]
+async fn nick_change_and_quit_reach_each_peer_once() {
+    let server = start(config()).await;
+    let mut alice = Client::join(&server, "alice", "#a,#b").await;
+    alice.until("366").await;
+    let mut bob = Client::join(&server, "bob", "#a,#b").await;
+    bob.until("366").await;
+    let mut carol = Client::join(&server, "carol", "#c").await;
+    alice.pending().await;
+
+    alice.send("NICK alicia").await;
+    let change = bob.recv().await;
+    assert_eq!(
+        (nick_of(&change), change.params[0].as_str()),
+        ("alice", "alicia")
+    );
+    assert_eq!(alice.recv().await.command, "NICK");
+    alice.send("QUIT :bye").await;
+    let quit = bob.recv().await;
+    assert_eq!((quit.command.as_str(), nick_of(&quit)), ("QUIT", "alicia"));
+    assert_eq!(quit.params, ["Quit: bye"]);
+    assert!(bob.pending().await.is_empty());
+    assert!(carol.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn message_tags_server_time_and_echo() {
+    let server = start(config()).await;
+    let mut alice = Client::join(&server, "alice", "#c").await;
+    alice
+        .ask("CAP REQ :message-tags server-time echo-message")
+        .await;
+    let mut tagged = Client::join(&server, "tagged", "#c").await;
+    tagged.ask("CAP REQ :message-tags").await;
+    let mut plain = Client::join(&server, "plain", "#c").await;
+    alice.pending().await;
+    tagged.pending().await;
+
+    alice.send("@+mood=a\\sb;secret=1 PRIVMSG #c :hi").await;
+    let echo = alice.recv().await;
+    assert_eq!(echo.tags[0].key, "time");
+    assert_eq!(
+        (echo.tags[1].key.as_str(), echo.tags[1].value.as_str()),
+        ("+mood", "a b")
+    );
+    let relayed = tagged.recv().await;
+    assert_eq!(
+        relayed.tags.len(),
+        1,
+        "server and unprefixed tags are not relayed"
+    );
+    assert!(plain.recv().await.tags.is_empty());
+
+    alice.send("@+typing=active TAGMSG #c").await;
+    assert_eq!(tagged.recv().await.command, "TAGMSG");
+    assert!(plain.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn line_limits() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    let long = format!("PING {}", "x".repeat(600));
+    assert_eq!(alice.ask(&long).await.command, "417");
+    let tagged = format!("@+a={} PING ok", "x".repeat(3000));
+    assert_eq!(alice.ask(&tagged).await.command, "417");
+    alice.ask("CAP REQ message-tags").await;
+    assert_eq!(alice.ask(&tagged).await.command, "PONG");
+    let over = format!("@+a={} PING ok", "x".repeat(4096));
+    assert_eq!(alice.ask(&over).await.command, "417");
+
+    alice
+        .writer
+        .write_all(b"PRIVMSG alice :\xff\xfe\r\n")
+        .await
+        .unwrap();
+    assert_eq!(alice.recv().await.command, "NOTICE");
+
+    // Relaying adds a prefix, so a maximum-size message must be truncated.
+    let full = format!("PRIVMSG alice :{}", "é".repeat(247));
+    alice.send(&full).await;
+    let line = alice.line().await.unwrap();
+    assert!((509..=510).contains(&line.len()), "{}", line.len());
+}
+
+// --- Channel management ---------------------------------------------------
+
+#[tokio::test]
+async fn kick_requires_operator() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    let mut outsider = Client::register(&server, "outsider").await;
+    op.until("JOIN").await;
+
+    assert_eq!(bob.ask("KICK #c op :coup").await.command, "482");
+    assert_eq!(outsider.ask("KICK #c op").await.command, "442");
+    assert_eq!(outsider.ask("KICK #zzz op").await.command, "403");
+    assert_eq!(op.ask("KICK #c ghost").await.command, "401");
+    assert_eq!(op.ask("KICK #c outsider").await.command, "441");
+
+    op.send("KICK #c bob :spam").await;
+    for client in [&mut op, &mut bob] {
+        let kick = client.recv().await;
+        assert_eq!(kick.command, "KICK");
+        assert_eq!(kick.params, ["#c", "bob", "spam"]);
+    }
+    assert_eq!(bob.ask("PRIVMSG #c :still here?").await.command, "404");
+    op.send("PRIVMSG #c :gone").await;
+    assert!(bob.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn invite_only_channels() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut member = Client::join(&server, "member", "#c").await;
+    let mut bob = Client::register(&server, "bob").await;
+    op.until("JOIN").await;
+
+    assert_eq!(member.ask("MODE #c +i").await.command, "482");
+    assert_eq!(op.ask("MODE #c +i").await.params, ["#c", "+i"]);
+    member.until("MODE").await;
+    assert_eq!(bob.ask("JOIN #c").await.command, "473");
+    assert_eq!(member.ask("INVITE bob #c").await.command, "482");
+    assert_eq!(op.ask("INVITE bob #c").await.command, "341");
+    let invite = bob.recv().await;
+    assert_eq!(
+        (invite.command.as_str(), nick_of(&invite)),
+        ("INVITE", "op")
+    );
+    assert_eq!(bob.ask("JOIN #c").await.command, "JOIN");
+    bob.until("366").await;
+
+    bob.send("PART #c :brb").await;
+    assert_eq!(bob.until("PART").await.params, ["#c", "brb"]);
+    assert_eq!(
+        bob.ask("JOIN #c").await.command,
+        "473",
+        "an invite works once"
+    );
+    op.send("MODE #c -i").await;
+    op.until("MODE").await;
+    assert_eq!(bob.ask("JOIN #c").await.command, "JOIN");
+}
+
+#[tokio::test]
+async fn an_invitation_does_not_outlive_its_channel() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::register(&server, "bob").await;
+    op.send("INVITE bob #c\r\nPART #c\r\nJOIN #c\r\nMODE #c +i")
+        .await;
+    op.until("MODE").await;
+    bob.until("INVITE").await;
+    assert_eq!(bob.ask("JOIN #c").await.command, "473");
+}
+
+#[tokio::test]
+async fn moderation_voice_and_topic_lock() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    op.until("JOIN").await;
+    assert_eq!(op.ask("MODE #c").await.params[1..], ["#c", "+nt"]);
+    op.until("329").await;
+
+    assert_eq!(bob.ask("TOPIC #c :mine").await.command, "482");
+    assert_eq!(op.ask("MODE #c +m-t").await.params, ["#c", "+m-t"]);
+    bob.until("MODE").await;
+    assert_eq!(bob.ask("TOPIC #c :mine").await.params, ["#c", "mine"]);
+    op.until("TOPIC").await;
+    assert_eq!(bob.ask("PRIVMSG #c :x").await.command, "404");
+    assert_eq!(
+        op.ask("MODE #c +vo BOB bob").await.params,
+        ["#c", "+vo", "bob", "bob"]
+    );
+    bob.until("MODE").await;
+    bob.send("PRIVMSG #c :heard").await;
+    assert_eq!(op.recv().await.params[1], "heard");
+    assert_eq!(op.ask("MODE #c +x").await.command, "472");
+
+    let mut carol = Client::register(&server, "carol").await;
+    carol.send("JOIN #c").await;
+    assert_eq!(carol.until("332").await.params[2], "mine");
+    assert_eq!(carol.until("353").await.params[3], "@op @bob carol");
+    op.until("JOIN").await;
+    assert_eq!(op.ask("TOPIC #c :").await.params, ["#c", ""]);
+    assert_eq!(op.ask("TOPIC #c").await.command, "331");
+}
+
+#[tokio::test]
+async fn bans() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    op.until("JOIN").await;
+    assert_eq!(
+        op.ask("MODE #c +b BOB").await.params,
+        ["#c", "+b", "BOB!*@*"]
+    );
+    assert_eq!(bob.until("MODE").await.params[1], "+b");
+    assert_eq!(bob.ask("PRIVMSG #c :x").await.command, "404");
+    assert_eq!(bob.ask("MODE #c b").await.params[2], "BOB!*@*");
+    bob.until("368").await;
+    bob.send("PART #c").await;
+    bob.until("PART").await;
+    assert_eq!(bob.ask("JOIN #c").await.command, "474");
+    op.send("MODE #c -b bob!*@*").await;
+    op.until("MODE").await;
+    assert_eq!(bob.ask("JOIN #c").await.command, "JOIN");
+}
+
+#[tokio::test]
+async fn queries() {
+    let server = start(config()).await;
+    let mut alice = Client::join(&server, "alice", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#d").await;
+    alice.send("LIST").await;
+    assert_eq!(alice.until("322").await.params[1..], ["#c", "1", ""]);
+    assert_eq!(alice.until("322").await.params[1], "#d");
+    alice.until("323").await;
+    alice.send("WHO #c").await;
+    let who = alice.until("352").await;
+    assert_eq!(who.params[5..], ["alice", "H@", "0 Real alice"]);
+    alice.until("315").await;
+    bob.send("WHOIS ALICE").await;
+    assert_eq!(bob.until("311").await.params[1..3], ["alice", "~alice"]);
+    assert_eq!(bob.until("319").await.params[2], "@#c");
+    bob.until("318").await;
+    bob.send("WHOIS ghost").await;
+    assert_eq!(bob.recv().await.command, "401");
+    assert_eq!(bob.recv().await.command, "318");
+
+    assert_eq!(alice.ask("MODE alice +i").await.params, ["alice", "+i"]);
+    bob.send("WHO *").await;
+    assert_eq!(bob.until("352").await.params[5], "bob");
+    assert_eq!(
+        bob.recv().await.command,
+        "315",
+        "invisible users are hidden"
+    );
+    assert_eq!(bob.ask("MODE alice -i").await.command, "502");
+    assert_eq!(bob.ask("FROBNICATE").await.command, "421");
+}
+
+/// A long answer must not count as hundreds of SendQ entries.
+#[tokio::test]
+async fn large_list_does_not_overflow_the_sendq() {
+    let server = start(Config {
+        sendq: 4,
+        ..config()
+    })
+    .await;
+    let mut clients = Vec::new();
+    for c in 0..8 {
+        let mut client = Client::register(&server, &format!("c{c}")).await;
+        for n in 0..50 {
+            client.send(&format!("JOIN #c{c}-{n}")).await;
+            client.until("366").await;
+        }
+        clients.push(client);
+    }
+    clients[0].send("LIST").await;
+    let mut rows = 0;
+    while clients[0].recv().await.command != "323" {
+        rows += 1;
+    }
+    assert_eq!(rows, 401);
+    assert_eq!(clients[0].ask("JOIN #one-more").await.command, "405");
+}
+
+// --- Resilience -----------------------------------------------------------
+
+#[tokio::test]
+async fn slow_consumer_is_disconnected_without_stalling_others() {
+    let server = start(config()).await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut slow = Client::over(socket.connect(server.addr).await.unwrap());
+    slow.send("NICK slow\r\nUSER slow 0 * :s\r\nJOIN #c").await;
+    slow.until("366").await;
+
+    let mut flooder = Client::join(&server, "flooder", "#c").await;
+    let mut witness = Client::join(&server, "witness", "#c").await;
+    // `slow` stops reading here; `witness` keeps up.
+    let witness = tokio::spawn(async move {
+        let mut received = 0;
+        loop {
+            let message = witness.recv().await;
+            match message.command.as_str() {
+                "PRIVMSG" => received += 1,
+                "QUIT" => return (message, received),
+                _ => {}
+            }
+        }
+    });
+    let line = format!("PRIVMSG #c :{}", "x".repeat(400));
+    let mut sent = 0;
+    while !witness.is_finished() {
+        flooder.send(&line).await;
+        sent += 1;
+        assert!(sent < 200_000, "the slow client was never dropped");
+        if sent % 64 == 0 {
+            // Pace the flood to what the healthy client can read.
+            flooder.pending().await;
+        }
+    }
+    let (quit, received) = witness.await.unwrap();
+    assert_eq!(nick_of(&quit), "slow");
+    assert_eq!(quit.params, ["Max SendQ exceeded"]);
+    assert!(received > 256, "only {received} messages before the cutoff");
+
+    let last = slow.rest().await.pop().unwrap();
+    assert_eq!(last, "ERROR :Max SendQ exceeded");
+    Client::register(&server, "slow").await;
+}
+
+#[tokio::test]
+async fn ping_timeout_removes_silent_clients_only() {
+    let server = start(Config {
+        ping_interval: Duration::from_millis(300),
+        pong_timeout: Duration::from_millis(300),
+        ..config()
+    })
+    .await;
+    let mut alive = Client::join(&server, "alive", "#c").await;
+    let mut silent = Client::join(&server, "silent", "#c").await;
+    let mut pings = 0;
+    let quit = loop {
+        let message = alive.recv().await;
+        match message.command.as_str() {
+            "PING" => {
+                assert_eq!(message.params, ["test.server"]);
+                alive.send("PONG :test.server").await;
+                pings += 1;
+            }
+            "QUIT" => break message,
+            _ => {}
+        }
+    };
+    assert!(pings > 0);
+    assert_eq!(nick_of(&quit), "silent");
+    assert_eq!(quit.params, ["Ping timeout"]);
+    assert_eq!(
+        silent.rest().await,
+        ["PING :test.server", "ERROR :Ping timeout"]
+    );
+    alive.send("NAMES #c").await;
+    assert_eq!(alive.until("353").await.params[3], "@alive");
+}
+
+#[tokio::test]
+async fn registration_timeout() {
+    let server = start(Config {
+        registration_timeout: Duration::from_millis(200),
+        ..config()
+    })
+    .await;
+    let mut idle = Client::connect(&server).await;
+    idle.send("NICK squatter").await;
+    assert_eq!(idle.rest().await, ["ERROR :Registration timeout"]);
+    Client::register(&server, "squatter").await;
+}
+
+#[tokio::test]
+async fn rate_limit_delays_but_does_not_drop() {
+    let server = start(Config {
+        rate: 20.0,
+        burst: 10.0,
+        ..config()
+    })
+    .await;
+    let mut client = Client::register(&server, "fast").await;
+    let started = Instant::now();
+    for n in 0..30 {
+        client.send(&format!("PING {n}")).await;
+    }
+    for n in 0..30 {
+        assert_eq!(client.recv().await.params[1], n.to_string());
+    }
+    // Two tokens went to NICK and USER: 30 messages, at most 10 free, 20/s.
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(950), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn graceful_shutdown_notifies_everyone() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    let mut unregistered = Client::connect(&server).await;
+    assert!(unregistered.pending().await.is_empty());
+    server.shutdown.cancel();
+    assert_eq!(
+        alice.rest().await,
+        [
+            ":test.server NOTICE alice :Server shutting down",
+            "ERROR :Server shutting down",
+        ]
+    );
+    assert_eq!(
+        unregistered.rest().await.last().unwrap(),
+        "ERROR :Server shutting down"
+    );
+    timeout(PATIENCE, server.task).await.unwrap().unwrap();
+    assert!(TcpStream::connect(server.addr).await.is_err());
+}
+
+#[tokio::test]
+async fn connection_limit() {
+    let server = start(Config {
+        max_clients: 1,
+        ..config()
+    })
+    .await;
+    let first = Client::register(&server, "first").await;
+    let mut second = Client::connect(&server).await;
+    assert_eq!(second.rest().await, ["ERROR :Server full"]);
+    drop(first);
+    for _ in 0..100 {
+        let mut third = Client::connect(&server).await;
+        let _ = third.writer.write_all(b"PING x\r\n").await;
+        if third.line().await.is_some_and(|l| l.contains("PONG")) {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the slot was never released");
+}
+
+#[tokio::test]
+async fn hostile_bytes_do_not_take_the_server_down() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    for garbage in [
+        &b"\0\0\0\r\n\r\n\n\n:\r\n@\r\n@;;=\r\n: :\r\n"[..],
+        b"JOIN :#a b\r\nKICK : : :\r\nMODE #\r\nWHOIS :\r\nNICK :a b\r\nINVITE : :\r\n",
+        b"JOIN ,,,\r\nMODE alice :\r\nWHO :a b\r\nNAMES :,\r\nTOPIC :\r\nLIST :,\r\nCAP\r\nCAP REQ\r\n",
+        b"JOIN #m\r\nMODE #m +bbbb-ov+++ a!b@c :x y ::z\r\nMODE #m :\r\nPRIVMSG #m\r\nUSERHOST :\r\n",
+    ] {
+        alice.writer.write_all(garbage).await.unwrap();
+        alice.pending().await;
+    }
+    let mut flood = Client::connect(&server).await;
+    // The server may hang up partway through, so write errors are expected.
+    let _ = flood.writer.write_all(&vec![b'x'; 1 << 20]).await;
+    let mut sink = Vec::new();
+    let _ = timeout(PATIENCE, flood.reader.read_to_end(&mut sink))
+        .await
+        .unwrap();
+    assert!(alice.pending().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_concurrent_clients_receive_every_message_in_order() {
+    const CLIENTS: usize = 30;
+    const MESSAGES: usize = 20;
+    let server = start(Config {
+        sendq: 2048,
+        ..config()
+    })
+    .await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(CLIENTS));
+    let mut tasks = Vec::new();
+    for c in 0..CLIENTS {
+        let mut client = Client::join(&server, &format!("c{c}"), "#busy").await;
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for m in 0..MESSAGES {
+                client.send(&format!("PRIVMSG #busy :{m}")).await;
+            }
+            let mut next = [0; CLIENTS];
+            for _ in 0..(CLIENTS - 1) * MESSAGES {
+                let message = client.until("PRIVMSG").await;
+                let from: usize = nick_of(&message)[1..].parse().unwrap();
+                assert_eq!(message.params[1], next[from].to_string());
+                next[from] += 1;
+            }
+            barrier.wait().await;
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tls_connections() {
+    let cert = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    let der = cert.cert.der().clone();
+    let tls = tls::server_config(vec![der.clone()], key).unwrap();
+    let server = start_with(config(), Some(tls)).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let stream = connector
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let mut client = Client::over(stream);
+    client.send("NICK sec\r\nUSER sec 0 * :s").await;
+    client.until("376").await;
+    client.send("WHOIS sec").await;
+    client.until("671").await;
+    client.send("QUIT :done").await;
+    client.until("318").await;
+    assert_eq!(client.rest().await, ["ERROR :Quit: done"]);
+}
