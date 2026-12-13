@@ -61,6 +61,7 @@ impl Hub {
         sender: ClientId,
         id: MessageId,
         command: &str,
+        tags: Vec<Tag>,
         key: &str,
         text: &str,
     ) {
@@ -74,6 +75,7 @@ impl Hub {
                 account: None,
                 source,
                 command: command.into(),
+                tags,
                 text: text.into(),
                 expires: id.saturating_add(micros(retention)),
                 until_seen: channel.modes.until_seen,
@@ -251,11 +253,18 @@ impl Hub {
         // Left over if the client has been here before.
         client.unfetched.remove(key);
         client.replayed.remove(key);
-        let mut missed = history.missed(key, &account, now);
+        let mut missed = history.missed(key, &account, client.caps.reactions(), now);
         // Both are the end of the same list.
         if missed.len() < at_least
             && !client.caps.chathistory
-            && let Some(page) = history.page(key, &account, Selection::Latest(None), at_least, now)
+            && let Some(page) = history.page(
+                key,
+                &account,
+                Selection::Latest(None),
+                at_least,
+                client.caps.reactions(),
+                now,
+            )
         {
             missed = page.entries;
         }
@@ -462,7 +471,14 @@ impl Hub {
         let view = self.view(id, &key)?;
         let client = self.clients.get_mut(&id)?;
         let history = self.history.as_ref()?;
-        let page = history.page(&key, &account, selection, limit, now)?;
+        let page = history.page(
+            &key,
+            &account,
+            selection,
+            limit,
+            client.caps.reactions(),
+            now,
+        )?;
         let server = &self.config.server_name;
         let missed: Vec<MessageId> = match client.unfetched.get(&key) {
             Some(unfetched) => {
@@ -513,7 +529,14 @@ impl Hub {
         if let Some(account) = user.account.as_deref().map(irc_lower) {
             for key in &keys {
                 let newest = history
-                    .page(key, &account, Selection::Latest(None), 1, now)
+                    .page(
+                        key,
+                        &account,
+                        Selection::Latest(None),
+                        1,
+                        client.caps.reactions(),
+                        now,
+                    )
                     .and_then(|page| page.entries.last().map(|entry| entry.id));
                 if let (Some(newest), Some(view)) = (newest, self.view(id, key))
                     && range.contains(newest)
@@ -583,10 +606,16 @@ fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> Message {
     }
     if caps.message_tags {
         message.tags.push(Tag::new("msgid", entry.id.to_string()));
+        message.tags.extend(entry.tags.iter().cloned());
     }
     if caps.server_time {
         let time = time.to_rfc3339_opts(SecondsFormat::Millis, true);
         message.tags.push(Tag::new("time", time));
+    }
+    if entry.command == "TAGMSG" {
+        return message;
+    }
+    if caps.server_time {
         return message.trailing(&entry.text);
     }
     // Without a tag for it, the time goes into the text. Otherwise an old

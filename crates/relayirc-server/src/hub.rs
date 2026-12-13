@@ -105,10 +105,11 @@ struct Caps {
     sasl: bool,
     account_registration: bool,
     chathistory: bool,
+    event_playback: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 12] = [
+    const NAMES: [&str; 13] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -121,13 +122,14 @@ impl Caps {
         "sasl",
         "draft/account-registration",
         "draft/chathistory",
+        "draft/event-playback",
     ];
 
     /// Capabilities that only exist where accounts can be used.
     fn needs_accounts(name: &str) -> bool {
         matches!(
             name,
-            "sasl" | "draft/account-registration" | "draft/chathistory"
+            "sasl" | "draft/account-registration" | "draft/chathistory" | "draft/event-playback"
         )
     }
 
@@ -145,8 +147,14 @@ impl Caps {
             "sasl" => Some(&mut self.sasl),
             "draft/account-registration" => Some(&mut self.account_registration),
             "draft/chathistory" => Some(&mut self.chathistory),
+            "draft/event-playback" => Some(&mut self.event_playback),
             _ => None,
         }
+    }
+
+    /// Whether stored reactions can be shown to the client.
+    fn reactions(self) -> bool {
+        self.event_playback && self.message_tags
     }
 
     fn enabled(mut self) -> Vec<&'static str> {

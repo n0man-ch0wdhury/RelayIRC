@@ -1797,6 +1797,76 @@ async fn private_messages_are_kept_only_if_both_agree() {
 }
 
 #[tokio::test]
+async fn replies_and_reactions_are_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::keeper(&server, "alice").await;
+    let mut bob = Client::keeper(&server, "bob").await;
+    for client in [&mut alice, &mut bob] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.until("JOIN").await;
+    bob.confirm().await;
+    bob.quit().await;
+    alice.pending().await;
+    let long = "x".repeat(65);
+    for target in ["#c", "bob"] {
+        for line in [
+            format!("@+draft/reply=1;+other=x PRIVMSG {target} :an answer"),
+            format!("@+draft/reply=1;+draft/react=a\\sb TAGMSG {target}"),
+            format!("@+draft/reply=1;+draft/unreact=👍 TAGMSG {target} :text"),
+            // Nothing to keep.
+            format!("@+typing=active TAGMSG {target}"),
+            format!("@+draft/react=👍 TAGMSG {target}"),
+            format!("@+draft/reply=1;+draft/react={long} TAGMSG {target}"),
+        ] {
+            alice.send(&line).await;
+        }
+        for message in alice.pending().await {
+            assert_eq!(message.command, "301");
+        }
+    }
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let caps = format!("{ASKS} draft/event-playback");
+    let (mut bob, _) = Client::back(&server, "bob", &caps).await;
+    let (mut old, _) = Client::back(&server, "bob", ASKS).await;
+    for client in [&mut bob, &mut old] {
+        client.send("JOIN #c").await;
+    }
+    bob.pending().await;
+    old.pending().await;
+    for target in ["#c", "alice"] {
+        let line = format!("CHATHISTORY LATEST {target} * 50");
+        bob.send(&line).await;
+        let seen = bob.pending().await;
+        let stored: Vec<_> = seen[1..seen.len() - 1]
+            .iter()
+            .map(|m| {
+                let tags = m.tags.iter().filter(|tag| tag.key.starts_with('+'));
+                let tags: Vec<_> = tags.map(|tag| (&*tag.key, &*tag.value)).collect();
+                (&*m.command, m.params.len(), tags)
+            })
+            .collect();
+        let reply = ("+draft/reply", "1");
+        assert_eq!(
+            stored,
+            [
+                ("PRIVMSG", 2, vec![reply]),
+                ("TAGMSG", 1, vec![reply, ("+draft/react", "a b")]),
+                ("TAGMSG", 1, vec![reply, ("+draft/unreact", "👍")]),
+            ]
+        );
+        old.send(&line).await;
+        let seen = old.pending().await;
+        assert_eq!(summary(&seen[1..seen.len() - 1]).len(), 1, "no reactions");
+    }
+}
+
+#[tokio::test]
 async fn clients_can_ask_for_private_conversations() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;
