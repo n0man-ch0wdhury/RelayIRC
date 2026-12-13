@@ -27,9 +27,14 @@ const WANTED_CAPS: [&str; 8] = [
     "extended-join",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 21] = [
+const COMMANDS: [(&str, &str, &str); 22] = [
     ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/help", "", "show this list"),
+    (
+        "/history",
+        "[on|off|time] [seen]",
+        "store private messages on the server, if the other person does too",
+    ),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
     ("/kick", "[#channel] <nick> [reason]", "remove someone"),
@@ -759,6 +764,10 @@ impl App {
                 if let (Some(login), Some(password)) = (&mut self.login, self.new_password.take()) {
                     login.password = password;
                 }
+            }
+            "NOTE" => {
+                let text = message.params.last().map_or("", String::as_str);
+                self.info(self.active, text);
             }
             "FAIL" => {
                 self.new_password = None;
@@ -1512,6 +1521,11 @@ impl App {
                 }
                 message.param(target).trailing(reason)
             }
+            "/history" => {
+                let mut message = Message::new("HISTORY");
+                message.params = args.split_whitespace().map(Into::into).collect();
+                message
+            }
             "/unkline" if !first.is_empty() => Message::new("UNKLINE").param(first),
             "/list" => Message::new("LIST"),
             known if COMMANDS.iter().any(|c| c.0 == known) => return self.usage(known),
@@ -2096,6 +2110,24 @@ mod tests {
         assert_eq!(app.login.as_ref().unwrap().password, "new password");
         feed(&mut app, "ERROR :Password changed");
         assert!(app.refused);
+    }
+
+    #[test]
+    fn private_history() {
+        let mut app = joined();
+        assert_eq!(enter(&mut app, "/history"), ["HISTORY"]);
+        assert_eq!(enter(&mut app, "/history 2h  seen"), ["HISTORY 2h seen"]);
+        feed(&mut app, ":s NOTE HISTORY ON me 2h :Stored for 2h");
+        assert_eq!(last(&app, 1).text, "Stored for 2h");
+        // Messages from while we were away, and what we said ourselves.
+        feed(&mut app, ":s BATCH +h chathistory bob");
+        feed(&mut app, "@batch=h;msgid=1 :bob!u@h PRIVMSG me :hello?");
+        feed(&mut app, "@batch=h;msgid=2 :me!u@h PRIVMSG bob :yes");
+        feed(&mut app, ":s BATCH -h");
+        let bob = app.find("bob").unwrap();
+        assert_eq!(app.buffers.len(), 3);
+        assert_eq!(app.buffers[bob].unread, 1);
+        assert_eq!(last(&app, bob).text, "End of earlier messages");
     }
 
     #[test]
