@@ -22,8 +22,11 @@ pub const MAX_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_ENTRIES: usize = 500;
 /// Channels remembered per account.
 const MAX_CHANNELS_PER_READER: usize = 100;
-/// Accounts not seen in a channel for this long are no longer its readers.
-const READER_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Channels whose settings are remembered.
+const MAX_SETTINGS: usize = 10_000;
+/// Accounts not seen in a channel for this long are no longer its readers, and
+/// the settings of a channel unused for this long are forgotten.
+const LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
 const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
@@ -89,8 +92,21 @@ struct Room {
     readers: HashMap<String, MessageId>,
 }
 
+/// What channel operators have chosen with `+H` and `+D`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub retention: Option<Duration>,
+    pub until_seen: bool,
+}
+
 #[derive(Debug)]
 enum Save {
+    Settings {
+        channel: String,
+        settings: Settings,
+        used: i64,
+    },
+    ForgetSettings(String),
     Message {
         channel: String,
         entry: Entry,
@@ -110,6 +126,8 @@ enum Save {
 pub struct History {
     /// By case-folded channel name.
     rooms: HashMap<String, Room>,
+    /// Settings and when they were last in use, also by channel.
+    settings: HashMap<String, (Settings, i64)>,
     saves: mpsc::Sender<Save>,
 }
 
@@ -158,15 +176,81 @@ impl History {
         drop(rows);
         drop(query);
 
+        let mut settings = HashMap::new();
+        let mut query =
+            db.prepare("SELECT channel, retention, until_seen, used FROM channel_settings")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let seconds: Option<u32> = row.get(1)?;
+            let chosen = Settings {
+                retention: seconds.map(|s| Duration::from_secs(s.into())),
+                until_seen: row.get(2)?,
+            };
+            settings.insert(row.get(0)?, (chosen, row.get(3)?));
+        }
+        drop(rows);
+        drop(query);
+
         let (saves, queue) = mpsc::channel(SAVE_QUEUE);
         let writer = tokio::task::spawn_blocking(move || write_saves(db, queue));
-        Ok((Self { rooms, saves }, writer, newest))
+        let history = Self {
+            rooms,
+            settings,
+            saves,
+        };
+        Ok((history, writer, newest))
     }
 
     fn save(&self, save: Save) {
         // Memory stays right either way; only a restart would notice.
         if self.saves.try_send(save).is_err() {
             warn!("the disk is too slow; some history will not survive a restart");
+        }
+    }
+
+    /// What was chosen for a channel, if anything was.
+    pub fn settings(&self, channel: &str) -> Option<Settings> {
+        self.settings.get(channel).map(|(settings, _)| *settings)
+    }
+
+    /// Remembers what was chosen for a channel. False if there is no room,
+    /// since dropping another channel's choice could undo its `-H`.
+    pub fn set_settings(&mut self, channel: &str, settings: Settings, now: i64) -> bool {
+        if self.settings.len() >= MAX_SETTINGS && !self.settings.contains_key(channel) {
+            return false;
+        }
+        self.settings.insert(channel.into(), (settings, now));
+        self.save(Save::Settings {
+            channel: channel.into(),
+            settings,
+            used: now,
+        });
+        true
+    }
+
+    /// Keeps the settings of channels in use, and forgets those long unused.
+    fn sweep_settings(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
+        let mut saves = Vec::new();
+        self.settings.retain(|channel, (settings, used)| {
+            if in_use(channel) {
+                if *used / MICROS_PER_DAY != now / MICROS_PER_DAY {
+                    *used = now;
+                    saves.push(Save::Settings {
+                        channel: channel.clone(),
+                        settings: *settings,
+                        used: now,
+                    });
+                }
+                return true;
+            }
+            let keep = *used > now.saturating_sub(micros(LIFETIME));
+            if !keep {
+                saves.push(Save::ForgetSettings(channel.clone()));
+            }
+            keep
+        });
+        for save in saves {
+            self.save(save);
         }
     }
 
@@ -282,13 +366,15 @@ impl History {
             .collect()
     }
 
-    /// Deletes messages that have expired or have been seen by everyone.
-    pub fn sweep(&mut self, now: i64) {
+    /// Deletes messages that have expired or have been seen by everyone, and
+    /// whatever else is out of date. `in_use` tells which channels exist.
+    pub fn sweep(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
+        self.sweep_settings(now, in_use);
         let mut deleted = Vec::new();
         let mut gone = Vec::new();
         let mut emptied = Vec::new();
         for (channel, room) in &mut self.rooms {
-            let forgotten = now.saturating_sub(micros(READER_LIFETIME));
+            let forgotten = now.saturating_sub(micros(LIFETIME));
             room.readers.retain(|account, seen| {
                 let keep = *seen > forgotten;
                 if !keep {
@@ -342,6 +428,22 @@ fn write_saves(mut db: Connection, mut queue: mpsc::Receiver<Save>) {
 
 fn write(tx: &Transaction, save: &Save) -> rusqlite::Result<()> {
     match save {
+        Save::Settings {
+            channel,
+            settings,
+            used,
+        } => {
+            let seconds = settings.retention.map(|time| time.as_secs() as i64);
+            tx.prepare_cached(
+                "REPLACE INTO channel_settings (channel, retention, until_seen, used)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![channel, seconds, settings.until_seen, used])?;
+        }
+        Save::ForgetSettings(channel) => {
+            tx.prepare_cached("DELETE FROM channel_settings WHERE channel = ?1")?
+                .execute([channel])?;
+        }
         Save::Message { channel, entry } => {
             tx.prepare_cached(
                 "INSERT INTO messages (id, channel, source, command, text, expires, until_seen)
@@ -454,12 +556,12 @@ mod tests {
         history.record("#c", entry(1, 100, true));
         history.record("#c", entry(2, 100, false));
         history.mark_seen("#c", "alice", 2);
-        history.sweep(10);
+        history.sweep(10, |_| true);
         assert_eq!(missed(&history, "bob", 10), [1, 2]);
         history.mark_seen("#c", "bob", 1);
-        history.sweep(10);
+        history.sweep(10, |_| true);
         assert_eq!(history.rooms["#c"].entries.len(), 1);
-        history.sweep(100);
+        history.sweep(100, |_| true);
         assert!(history.rooms["#c"].entries.is_empty());
     }
 
@@ -472,6 +574,40 @@ mod tests {
         }
         let ids = missed(&history, "alice", 0);
         assert_eq!((ids.len(), ids[0]), (MAX_ENTRIES, 6));
+    }
+
+    #[tokio::test]
+    async fn settings_last_while_the_channel_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || database::open(&dir.path().join("irc.db")).unwrap();
+        let (mut history, writer, _) = History::start(open(), 0).unwrap();
+        let nothing = Settings {
+            retention: None,
+            until_seen: true,
+        };
+        let hour = Settings {
+            retention: Some(Duration::from_secs(3600)),
+            until_seen: false,
+        };
+        assert!(history.set_settings("#used", nothing, 0));
+        assert!(history.set_settings("#unused", hour, 0));
+        history.sweep(micros(LIFETIME) - 1, |channel| channel == "#used");
+        assert_eq!(history.settings("#unused"), Some(hour));
+        drop(history);
+        writer.await.unwrap();
+
+        let (mut history, _, _) = History::start(open(), 0).unwrap();
+        assert_eq!(history.settings("#unused"), Some(hour));
+        history.sweep(micros(LIFETIME), |_| false);
+        assert_eq!(history.settings("#used"), Some(nothing));
+        assert_eq!(history.settings("#unused"), None);
+
+        while history.settings.len() < MAX_SETTINGS {
+            let name = format!("#{}", history.settings.len());
+            history.settings.insert(name, (hour, 0));
+        }
+        assert!(!history.set_settings("#new", hour, 0));
+        assert!(history.set_settings("#used", hour, 0));
     }
 
     #[tokio::test]

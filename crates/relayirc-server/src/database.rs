@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -30,6 +30,12 @@ const MIGRATIONS: [&str; 2] = [
         seen    INTEGER NOT NULL,       -- ID of the last message received
         PRIMARY KEY (channel, account)
     ) STRICT, WITHOUT ROWID;",
+    "CREATE TABLE channel_settings (
+        channel    TEXT PRIMARY KEY, -- case-folded name
+        retention  INTEGER,          -- seconds; NULL keeps nothing
+        until_seen INTEGER NOT NULL,
+        used       INTEGER NOT NULL  -- Unix microseconds, to within a day
+    ) STRICT;",
 ];
 
 /// Opens the database, creating or upgrading it if necessary.

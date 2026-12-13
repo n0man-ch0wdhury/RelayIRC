@@ -4,7 +4,7 @@ use relayirc_proto::PrefixRef;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::history::{Entry, micros};
+use crate::history::{Entry, Settings, micros};
 
 /// Clients are asked to confirm what they received at most this often.
 pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
@@ -26,6 +26,34 @@ impl Hub {
     pub(super) fn next_message_id(&mut self) -> MessageId {
         self.last_message = Utc::now().timestamp_micros().max(self.last_message + 1);
         self.last_message
+    }
+
+    /// Applies what was chosen for a channel earlier, or the server's defaults.
+    pub(super) fn apply_settings(&self, key: &str, channel: &mut Channel) {
+        if let Some(history) = &self.history {
+            let settings = history.settings(key).unwrap_or(Settings {
+                retention: self.config.history,
+                until_seen: self.config.history_until_seen,
+            });
+            channel.retention = settings.retention;
+            channel.modes.until_seen = settings.until_seen;
+        }
+    }
+
+    /// Remembers a channel's `H` and `D` modes after an operator changed them.
+    pub(super) fn save_settings(&mut self, id: ClientId, key: &str) {
+        let (Some(history), Some(channel)) = (&mut self.history, self.channels.get(key)) else {
+            return;
+        };
+        let settings = Settings {
+            retention: channel.retention,
+            until_seen: channel.modes.until_seen,
+        };
+        if !history.set_settings(key, settings, Utc::now().timestamp_micros()) {
+            let text = "Too many channels have settings of their own; \
+                        this one's will be lost when the channel empties";
+            self.server_notice(id, text);
+        }
     }
 
     /// Keeps a channel message for members who are away.
@@ -126,7 +154,8 @@ impl Hub {
             self.save_position(id);
         }
         if let Some(history) = &mut self.history {
-            history.sweep(Utc::now().timestamp_micros());
+            let now = Utc::now().timestamp_micros();
+            history.sweep(now, |key| self.channels.contains_key(key));
         }
     }
 

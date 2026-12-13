@@ -59,14 +59,14 @@ impl Hub {
 
         client.channels.insert(key.clone());
         client.invites.remove(&key);
-        let channel = self.channels.entry(key.clone()).or_insert_with(|| {
+        if !self.channels.contains_key(&key) {
             let mut channel = Channel::new(name, Utc::now().timestamp());
-            if self.history.is_some() {
-                channel.retention = self.config.history;
-                channel.modes.until_seen = self.config.history_until_seen;
-            }
-            channel
-        });
+            self.apply_settings(&key, &mut channel);
+            self.channels.insert(key.clone(), channel);
+        }
+        let Some(channel) = self.channels.get_mut(&key) else {
+            return;
+        };
         let first = channel.members.is_empty();
         let member = Member {
             op: first,
@@ -365,6 +365,9 @@ impl Hub {
             return;
         }
 
+        let keeps = applied
+            .iter()
+            .any(|(_, letter, _)| matches!(letter, 'H' | 'D'));
         let mut letters = String::new();
         let mut sign = None;
         for (adding, letter, _) in &applied {
@@ -382,6 +385,9 @@ impl Hub {
             change = change.param(param);
         }
         self.broadcast_channel(&key, &change);
+        if keeps {
+            self.save_settings(id, &key);
+        }
     }
 
     /// Sends 472. Always returns `None`, as nothing changed.

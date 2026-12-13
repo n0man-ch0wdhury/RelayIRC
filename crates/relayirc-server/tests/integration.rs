@@ -1315,3 +1315,24 @@ async fn disappearing_messages_are_deleted_once_everyone_has_them() {
         sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test]
+async fn history_settings_outlive_the_channel_and_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut op = Client::join(&server, "op", "#Quiet").await;
+    op.ask("MODE #quiet -H+D").await;
+    op.send("PART #quiet\r\nJOIN #quiet").await;
+    op.until("366").await;
+    assert_eq!(op.ask("MODE #quiet").await.params[2..], ["+Dnt"]);
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let mut op = Client::join(&server, "op", "#quiet").await;
+    assert_eq!(op.ask("MODE #quiet").await.params[2..], ["+Dnt"]);
+    op.recv().await;
+    op.send("JOIN #other").await;
+    op.until("366").await;
+    assert_eq!(op.ask("MODE #other").await.params[2..], ["+ntH", "1d"]);
+}
