@@ -6,6 +6,11 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::history::{Entry, micros};
 
+/// Clients are asked to confirm what they received at most this often.
+pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
+/// And at least this often, even if there was nothing to receive.
+const RECEIPT_REFRESH: Duration = Duration::from_secs(3600);
+
 impl Hub {
     /// Enables history. The returned task ends once the hub is gone and
     /// everything is written.
@@ -49,16 +54,51 @@ impl Hub {
         }
     }
 
-    /// Notes that the client has received everything sent so far. Called when
-    /// it sends something, which a dead connection cannot. Messages still on
-    /// their way at that moment are counted too early, but only those.
-    pub(super) fn confirm_received(&mut self, id: ClientId) {
-        // A fresh ID, not the last one: on a quiet server that could be old
-        // enough for the reader to count as long gone.
+    /// Asks logged-in clients to confirm the kept messages they were sent.
+    ///
+    /// The `PING` goes through the same queue as the messages, and clients
+    /// answer in order, so its `PONG` proves that everything before it arrived.
+    pub(super) fn request_receipts(&mut self) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let now = Utc::now().timestamp_micros();
+        let due: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| {
+                let newer = |key: &String| history.newest(key) > client.confirmed;
+                client.account.is_some()
+                    && client.confirmed >= client.asked
+                    // Occasionally without a reason, so that members of a quiet
+                    // channel do not look long gone.
+                    && (client.channels.iter().any(newer)
+                        || now - client.confirmed > micros(RECEIPT_REFRESH))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in due {
+            self.request_receipt(id);
+        }
+    }
+
+    fn request_receipt(&mut self, id: ClientId) {
         let now = self.next_message_id();
         if let Some(client) = self.clients.get_mut(&id) {
-            client.confirmed = now;
-            client.replayed.clear();
+            client.asked = now;
+            self.deliver(id, format!("PING :{now}\r\n").into());
+        }
+    }
+
+    /// Handles `PONG`. Answers to the watchdog's `PING` carry no ID.
+    pub(super) fn receipt(&mut self, id: ClientId, args: &[String]) {
+        let confirmed = args.last().and_then(|token| token.parse().ok());
+        if let (Some(confirmed), Some(client)) = (confirmed, self.clients.get_mut(&id))
+            && client.confirmed < confirmed
+            && confirmed <= client.asked
+        {
+            client.confirmed = confirmed;
+            client.replayed.retain(|_, sent| *sent > confirmed);
         }
     }
 
@@ -69,8 +109,10 @@ impl Hub {
         };
         if let Some(account) = &client.account {
             let account = irc_lower(account);
-            for key in client.channels.difference(&client.replayed) {
-                history.mark_seen(key, &account, client.confirmed);
+            for key in &client.channels {
+                if !client.replayed.contains_key(key) {
+                    history.mark_seen(key, &account, client.confirmed);
+                }
             }
         }
     }
@@ -136,8 +178,9 @@ impl Hub {
                     .param(format!("-{batch}")),
             );
         }
-        client.replayed.insert(key.into());
+        client.replayed.insert(key.into(), now);
         self.deliver(id, lines.into());
+        self.request_receipt(id);
     }
 
     /// Ends an account's interest in a channel, unless another of its sessions

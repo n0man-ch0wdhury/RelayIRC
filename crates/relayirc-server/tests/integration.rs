@@ -60,6 +60,8 @@ async fn start(config: Config) -> TestServer {
 struct Client<S = TcpStream> {
     reader: BufReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
+    /// Whether to confirm received messages, as real clients do.
+    receipts: bool,
 }
 
 impl Client {
@@ -91,6 +93,7 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
         Self {
             reader: BufReader::new(reader),
             writer,
+            receipts: true,
         }
     }
 
@@ -112,9 +115,37 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
     }
 
     async fn recv(&mut self) -> Message {
+        loop {
+            let message = self.recv_any().await;
+            if !is_receipt_request(&message) {
+                return message;
+            }
+            self.answer(&message).await;
+        }
+    }
+
+    /// Like `recv`, but also returns the server's requests for a receipt.
+    async fn recv_any(&mut self) -> Message {
         let line = self.line().await.expect("connection closed");
         assert!(line.len() <= 4096, "oversized line");
         Message::parse(&line).unwrap()
+    }
+
+    async fn answer(&mut self, request: &Message) {
+        if self.receipts {
+            self.send(&format!("PONG :{}", request.params[0])).await;
+        }
+    }
+
+    /// Waits for the server's next request for a receipt and answers it.
+    async fn confirm(&mut self) {
+        loop {
+            let message = self.recv_any().await;
+            if is_receipt_request(&message) {
+                self.answer(&message).await;
+                return;
+            }
+        }
     }
 
     /// Skips ahead to the next message with this command.
@@ -154,6 +185,10 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
         self.send(line).await;
         self.recv().await
     }
+}
+
+fn is_receipt_request(message: &Message) -> bool {
+    message.command == "PING" && message.params[0].parse::<i64>().is_ok()
 }
 
 fn nick_of(message: &Message) -> &str {
@@ -1121,6 +1156,7 @@ async fn missed_messages_are_replayed_once_even_after_a_restart() {
     );
     bob.send("PRIVMSG #c :live").await;
     alice.until("PRIVMSG").await;
+    alice.confirm().await;
     alice.send("QUIT").await;
     bob.until("QUIT").await;
     bob.send("PRIVMSG #c :one\r\nPRIVMSG #c :two").await;
@@ -1164,15 +1200,24 @@ async fn unconfirmed_messages_are_replayed_after_a_dead_connection() {
     let mut bob = Client::join(&server, "bob", "#c").await;
     bob.send("PRIVMSG #c :confirmed").await;
     alice.until("PRIVMSG").await;
-    alice.pending().await;
+    alice.confirm().await;
+    // Being alive is not proof of having received everything.
+    alice.receipts = false;
     bob.send("PRIVMSG #c :maybe lost").await;
     bob.pending().await;
+    alice.pending().await;
+    alice
+        .send("PONG :test.server\r\nPONG :9223372036854775807")
+        .await;
+    alice.pending().await;
     drop(alice);
     bob.until("QUIT").await;
     // Also when the replay itself is cut off.
     for _ in 0..2 {
         let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+        alice.receipts = false;
         assert_eq!(alice.until("PRIVMSG").await.params[1], "maybe lost");
+        alice.pending().await;
         drop(alice);
         bob.until("QUIT").await;
     }
@@ -1265,6 +1310,8 @@ async fn disappearing_messages_are_deleted_once_everyone_has_them() {
     let deadline = Instant::now() + PATIENCE;
     while stored() > 0 {
         assert!(Instant::now() < deadline, "never deleted");
+        alice.pending().await;
+        bob.pending().await;
         sleep(Duration::from_millis(50)).await;
     }
 }

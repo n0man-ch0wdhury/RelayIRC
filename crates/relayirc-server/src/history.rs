@@ -24,6 +24,7 @@ const MAX_ENTRIES: usize = 500;
 const MAX_CHANNELS_PER_READER: usize = 100;
 /// Accounts not seen in a channel for this long are no longer its readers.
 const READER_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+const MICROS_PER_DAY: i64 = 24 * 3600 * 1_000_000;
 /// Changes waiting to be written.
 const SAVE_QUEUE: usize = 8192;
 /// Changes written in one transaction.
@@ -248,15 +249,23 @@ impl History {
             return;
         }
         *seen = id;
-        // Without a message in between, the old position on disk is as good.
+        // Without a message in between, the old position on disk is as good,
+        // except that it must not grow so old that the reader is forgotten.
         let newest = room.entries.partition_point(|entry| entry.id <= id);
-        if newest > 0 && room.entries[newest - 1].id > before {
+        let new_day = id / MICROS_PER_DAY != before / MICROS_PER_DAY;
+        if new_day || newest > 0 && room.entries[newest - 1].id > before {
             self.save(Save::Reader {
                 channel: channel.into(),
                 account: account.into(),
                 seen: id,
             });
         }
+    }
+
+    /// The ID of the newest message kept for a channel, or 0.
+    pub fn newest(&self, channel: &str) -> MessageId {
+        let newest = self.rooms.get(channel).and_then(|r| r.entries.back());
+        newest.map_or(0, |entry| entry.id)
     }
 
     /// What an account has not received yet, oldest first.
