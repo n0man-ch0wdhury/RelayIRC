@@ -245,13 +245,18 @@ impl Hub {
         );
         text(RPL_CREATED, format!("This server was created {created}"));
         // User modes, then channel modes.
-        reply.numeric(RPL_MYINFO, &[server_name, version, "i", "bimnotv"], None);
+        let (modes, groups) = if self.history.is_some() {
+            ("DHbimnotv", "CHANMODES=b,,H,Dimnt")
+        } else {
+            ("bimnotv", "CHANMODES=b,,,imnt")
+        };
+        reply.numeric(RPL_MYINFO, &[server_name, version, "i", modes], None);
         for tokens in [
             vec![
                 "CASEMAPPING=rfc1459".to_owned(),
                 "CHANTYPES=#".into(),
                 "PREFIX=(ov)@+".into(),
-                "CHANMODES=b,,,imnt".into(),
+                groups.into(),
                 format!("CHANLIMIT=#:{MAX_CHANNELS_PER_CLIENT}"),
                 format!("MAXLIST=b:{MAX_BANS}"),
                 format!("MODES={MAX_MODE_PARAMS}"),

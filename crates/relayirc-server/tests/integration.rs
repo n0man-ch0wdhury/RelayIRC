@@ -363,14 +363,15 @@ async fn message_tags_server_time_and_echo() {
     alice.send("@+mood=a\\sb;secret=1 PRIVMSG #c :hi").await;
     let echo = alice.recv().await;
     assert_eq!(echo.tags[0].key, "time");
+    assert_eq!(echo.tags[1].key, "msgid");
     assert_eq!(
-        (echo.tags[1].key.as_str(), echo.tags[1].value.as_str()),
+        (echo.tags[2].key.as_str(), echo.tags[2].value.as_str()),
         ("+mood", "a b")
     );
     let relayed = tagged.recv().await;
     assert_eq!(
         relayed.tags.len(),
-        1,
+        2,
         "server and unprefixed tags are not relayed"
     );
     assert!(plain.recv().await.tags.is_empty());
@@ -404,6 +405,8 @@ async fn line_limits() {
     let full = format!("PRIVMSG alice :{}", "é".repeat(247));
     alice.send(&full).await;
     let line = alice.line().await.unwrap();
+    let (tags, line) = line.split_once(' ').unwrap();
+    assert!(tags.starts_with("@msgid="));
     assert!((509..=510).contains(&line.len()), "{}", line.len());
 }
 
@@ -1079,4 +1082,189 @@ async fn changing_a_password_ends_other_sessions() {
     let mut again = Client::register(&server, "again").await;
     assert_eq!(again.login("alice", "password").await, "904");
     assert_eq!(again.login("alice", "new password").await, "903");
+}
+
+// --- History ------------------------------------------------------------------
+
+impl Client {
+    /// Logs in during the handshake and joins `channel`.
+    async fn return_to(server: &TestServer, nick: &str, channel: &str, caps: &str) -> Self {
+        let mut client = Self::connect(server).await;
+        client.ask(&format!("CAP REQ :sasl {caps}")).await;
+        client.send(&format!("NICK {nick}\r\nUSER u 0 * :u")).await;
+        assert_eq!(client.login(nick, "password").await, "903");
+        client.send(&format!("CAP END\r\nJOIN {channel}")).await;
+        client.until("366").await;
+        client
+    }
+}
+
+const TAGS: &str = "batch server-time message-tags";
+
+fn texts(messages: &[Message]) -> Vec<&str> {
+    let messages = messages.iter().filter(|m| m.command == "PRIVMSG");
+    messages.map(|m| m.params[1].as_str()).collect()
+}
+
+#[tokio::test]
+async fn missed_messages_are_replayed_once_even_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    bob.send("PRIVMSG #c :before").await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    assert!(
+        alice.pending().await.is_empty(),
+        "nothing from before joining"
+    );
+    bob.send("PRIVMSG #c :live").await;
+    alice.until("PRIVMSG").await;
+    alice.send("QUIT").await;
+    bob.until("QUIT").await;
+    bob.send("PRIVMSG #c :one\r\nPRIVMSG #c :two").await;
+    bob.pending().await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen[0].params[1..], ["chathistory", "#c"]);
+    assert_eq!(texts(&seen), ["one", "two"]);
+    assert_eq!(nick_of(&seen[1]), "bob");
+    let keys: Vec<&str> = seen[1].tags.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(keys, ["batch", "msgid", "time"]);
+    alice.send("QUIT").await;
+    alice.rest().await;
+
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert!(alice.pending().await.is_empty(), "already delivered");
+    // Guests get nothing, and neither does someone who left on purpose.
+    alice.send("PART #c").await;
+    alice.until("PART").await;
+    let mut guest = Client::join(&server, "guest", "#c").await;
+    assert!(guest.pending().await.is_empty());
+    guest.send("PRIVMSG #c :behind your back").await;
+    guest.pending().await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    assert!(alice.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn unconfirmed_messages_are_replayed_after_a_dead_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    bob.send("PRIVMSG #c :confirmed").await;
+    alice.until("PRIVMSG").await;
+    alice.pending().await;
+    bob.send("PRIVMSG #c :maybe lost").await;
+    bob.pending().await;
+    drop(alice);
+    bob.until("QUIT").await;
+    // Also when the replay itself is cut off.
+    for _ in 0..2 {
+        let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+        assert_eq!(alice.until("PRIVMSG").await.params[1], "maybe lost");
+        drop(alice);
+        bob.until("QUIT").await;
+    }
+}
+
+#[tokio::test]
+async fn clients_without_tags_see_the_time_in_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    alice.send("QUIT").await;
+    bob.until("QUIT").await;
+    bob.send("PRIVMSG #c :hi\r\nPRIVMSG #c :\u{1}ACTION waves\u{1}")
+        .await;
+    bob.pending().await;
+    let mut alice = Client::return_to(&server, "alice", "#c", "").await;
+    let seen = alice.pending().await;
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].params[1].ends_with(" UTC] hi"), "{seen:?}");
+    assert!(seen[1].params[1].starts_with("\u{1}ACTION ["), "{seen:?}");
+}
+
+#[tokio::test]
+async fn operators_control_how_long_messages_are_kept() {
+    let plain = start(config()).await;
+    let mut op = Client::join(&plain, "op", "#c").await;
+    assert_eq!(op.ask("MODE #c +H 1h").await.command, "472");
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    assert_eq!(op.ask("MODE #c").await.params[1..], ["#c", "+ntH", "1d"]);
+    op.recv().await;
+    for bad in ["8d", "0m", "soon"] {
+        assert_eq!(op.ask(&format!("MODE #c +H {bad}")).await.command, "696");
+    }
+    assert_eq!(op.ask("MODE #c +H").await.command, "461");
+    assert_eq!(op.ask("MODE #c +DH 120m").await.params, ["#c", "+DH", "2h"]);
+    assert_eq!(op.ask("MODE #c").await.params[2..], ["+DntH", "2h"]);
+    op.recv().await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    op.until("JOIN").await;
+    assert_eq!(bob.ask("MODE #c -H").await.command, "482");
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nQUIT").await;
+    op.until("QUIT").await;
+    op.send("PRIVMSG #c :kept\r\nMODE #c -H\r\nPRIVMSG #c :not kept")
+        .await;
+    op.pending().await;
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert_eq!(texts(&alice.pending().await), ["kept"]);
+}
+
+#[tokio::test]
+async fn disappearing_messages_are_deleted_once_everyone_has_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("irc.db");
+    let mut server = Server::new(Config {
+        history_until_seen: true,
+        // Also sets how often history is swept.
+        registration_timeout: Duration::from_millis(400),
+        ..config()
+    });
+    server.use_database(&path).unwrap();
+    let server = launch(server, None).await;
+    let stored = || -> i64 {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    for client in [&mut alice, &mut bob] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.send("QUIT").await;
+    bob.until("QUIT").await;
+    bob.send("PRIVMSG #c :secret").await;
+    bob.pending().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(stored(), 1, "alice does not have it yet");
+
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert_eq!(texts(&alice.pending().await), ["secret"]);
+    let deadline = Instant::now() + PATIENCE;
+    while stored() > 0 {
+        assert!(Instant::now() < deadline, "never deleted");
+        sleep(Duration::from_millis(50)).await;
+    }
 }

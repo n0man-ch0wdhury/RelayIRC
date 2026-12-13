@@ -71,11 +71,15 @@ impl Hub {
                 recipients.retain(|r| self.clients.get(r).is_some_and(|c| c.caps.message_tags));
             }
 
+            let id_of_message = self.next_message_id();
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
             if let Some(text) = text.filter(|_| command != "TAGMSG") {
                 outgoing = outgoing.trailing(text);
+                if target.starts_with('#') {
+                    self.record(id, id_of_message, command, &irc_lower(target), text);
+                }
             }
-            if let Some(mut relay) = Relay::new(&outgoing, &client_tags) {
+            if let Some(mut relay) = Relay::new(&outgoing, &client_tags, Some(id_of_message)) {
                 self.relay(recipients, &mut relay);
             }
         }

@@ -4,10 +4,8 @@
 //! on a thread of its own. The hub hands it jobs and gets results as events.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier};
@@ -19,8 +17,6 @@ use tracing::error;
 
 use crate::hub::{ClientId, HubEvent};
 
-/// Bumped whenever the tables change.
-const SCHEMA_VERSION: i64 = 1;
 const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_LEN: usize = 300;
 
@@ -47,42 +43,8 @@ pub struct AccountStore {
 }
 
 impl AccountStore {
-    /// Opens the database, creating it if necessary.
-    pub fn open(path: &Path) -> Result<Self> {
-        // Created here rather than by SQLite, so that password hashes are never
-        // readable by other users. SQLite gives its side files the same mode.
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
-            .open(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| Self::initialize(Connection::open(path)?))
-            .with_context(|| format!("cannot open database {}", path.display()))
-    }
-
-    fn initialize(mut db: Connection) -> Result<Self> {
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        let tx = db.transaction()?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            version <= SCHEMA_VERSION,
-            "it was created by a newer version of RelayIRC"
-        );
-        if version < 1 {
-            tx.execute_batch(
-                "CREATE TABLE accounts (
-                    key           TEXT PRIMARY KEY, -- case-folded name
-                    name          TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,    -- PHC string
-                    created_at    INTEGER NOT NULL  -- Unix seconds
-                ) STRICT;",
-            )?;
-        }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
-        Ok(Self { db })
+    pub fn new(db: Connection) -> Self {
+        Self { db }
     }
 
     /// The case-folded names of all accounts.
@@ -238,7 +200,7 @@ mod tests {
     use super::*;
 
     fn store() -> AccountStore {
-        AccountStore::initialize(Connection::open_in_memory().unwrap()).unwrap()
+        AccountStore::new(crate::database::in_memory())
     }
 
     #[test]
@@ -278,30 +240,5 @@ mod tests {
         };
         assert!(hash("a").starts_with("$argon2id$"));
         assert_ne!(hash("a"), hash("b"));
-    }
-
-    #[test]
-    fn database_file_is_private_and_persistent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("irc.db");
-        AccountStore::open(&path)
-            .unwrap()
-            .register("a", "pw")
-            .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        let store = AccountStore::open(&path).unwrap();
-        assert!(store.verify("a", "pw").unwrap().is_some());
-
-        store.db.pragma_update(None, "user_version", 99).unwrap();
-        drop(store);
-        assert!(
-            AccountStore::open(&path).is_err(),
-            "newer schemas are refused"
-        );
     }
 }

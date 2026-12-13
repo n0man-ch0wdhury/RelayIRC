@@ -61,6 +61,7 @@ pub const ERR_CHANOPRIVSNEEDED: u16 = 482;
 pub const ERR_UMODEUNKNOWNFLAG: u16 = 501;
 pub const ERR_USERSDONTMATCH: u16 = 502;
 pub const RPL_WHOISSECURE: u16 = 671;
+pub const ERR_INVALIDMODEPARAM: u16 = 696;
 pub const RPL_LOGGEDIN: u16 = 900;
 pub const RPL_SASLSUCCESS: u16 = 903;
 pub const ERR_SASLFAIL: u16 = 904;

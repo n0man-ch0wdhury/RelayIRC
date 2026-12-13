@@ -33,14 +33,15 @@ of `[]\~`.
 
 | Capability | Effect |
 |---|---|
-| `message-tags` | Raises the line limit, relays client-only (`+`) tags, enables `TAGMSG` |
+| `message-tags` | Raises the line limit, relays client-only (`+`) tags, adds `msgid`, enables `TAGMSG` |
 | `server-time` | Adds a `time` tag to messages from users |
 | `echo-message` | Returns the client's own messages to it |
 | `multi-prefix` | Shows `@+` rather than only `@` in `NAMES` and `WHO` |
+| `batch` | Groups replayed messages |
 | `sasl` | Login with `AUTHENTICATE`; only `PLAIN`. Requires accounts |
 | `draft/account-registration` | The server accepts `REGISTER`. Requires accounts |
 
-The last two are offered only if the server has a database and the client uses TLS or a loopback address.
+`sasl` and `draft/account-registration` are offered only if the server has a database and the client uses TLS or a loopback address.
 
 ## Commands
 
@@ -97,9 +98,29 @@ with `NICK` even if it is in use; the other session is disconnected.
 Three failed logins end the connection. Each address, or /64 network for IPv6, has ten failed logins,
 registrations and password changes per ten minutes.
 
+## History
+
+Only on a server with a database. Channel messages (`PRIVMSG` and `NOTICE`) are kept for the accounts that
+have joined the channel, until they `PART` or are kicked, or have been away for 30 days. After a `JOIN`, or
+a login while in the channel, the server sends what the account has not received yet:
+
+```text
+S: :irc.relayirc.local BATCH +history1 chathistory #lobby
+S: @batch=history1;msgid=1;time=2026-01-01T12:00:00.000Z :bob!~bob@127.0.0.1 PRIVMSG #lobby :hi alice
+S: :irc.relayirc.local BATCH -history1
+```
+
+Each tag requires its capability. Without `server-time`, the text starts with the time instead, as in
+`[01-01 12:00 UTC] hi alice`.
+
+Messages count as received once the client sends anything after them, such as `PONG`. If a connection
+breaks before that, they are sent again with the same `msgid`, so clients can drop duplicates.
+
+There is no command to request older messages.
+
 ## Channel modes
 
-New channels start as `+nt`.
+New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 
 | Mode | Meaning |
 |---|---|
@@ -110,11 +131,16 @@ New channels start as `+nt`.
 | `+m` | Only operators and voiced members may speak |
 | `+n` | Only members may speak |
 | `+t` | Only operators may change the topic |
+| `+H <time>` | Keep messages for `1m` to `7d`, at most 500. `-H` keeps none |
+| `+D` | Delete kept messages once every account they are kept for has received them |
+
+`H` and `D` exist only on a server with history, and apply to messages sent after the change.
 
 Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
 `bob!*@*`.
 
-A channel ceases to exist when its last member leaves. Operator status is not passed on.
+A channel ceases to exist when its last member leaves, and its modes with it. Kept messages remain.
+Operator status is not passed on.
 
 ## Numeric replies
 
@@ -165,6 +191,7 @@ A channel ceases to exist when its last member leaves. Operator status is not pa
 | 482 | `ERR_CHANOPRIVSNEEDED` | |
 | 904 | `ERR_SASLFAIL` | Login refused or not available |
 | 905, 906, 907 | `ERR_SASLTOOLONG`, `ERR_SASLABORTED`, `ERR_SASLALREADY` | |
+| 696 | `ERR_INVALIDMODEPARAM` | Invalid time for `+H` |
 | 501, 502 | `ERR_UMODEUNKNOWNFLAG`, `ERR_USERSDONTMATCH` | |
 
 ## Disconnection
