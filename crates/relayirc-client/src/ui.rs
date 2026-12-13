@@ -175,6 +175,7 @@ fn render_line(line: &Line, width: usize) -> Vec<Row<'static>> {
         LineKind::Error => "!! ".into(),
     };
     let body = match line.kind {
+        _ if line.deleted => DIM,
         _ if line.highlight => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         LineKind::Message | LineKind::Info => Style::new(),
         LineKind::Action => Style::new().add_modifier(Modifier::ITALIC),
@@ -186,7 +187,8 @@ fn render_line(line: &Line, width: usize) -> Vec<Row<'static>> {
         LineKind::Message | LineKind::Action | LineKind::Notice => nick_style(&line.from),
         _ => body,
     };
-    let text = format!("{head}{}", line.text);
+    let mark = if line.is_edited() { " (edited)" } else { "" };
+    let text = format!("{head}{}{mark}", line.text);
     wrap(&text, width.saturating_sub(TIME_WIDTH))
         .into_iter()
         .enumerate()
