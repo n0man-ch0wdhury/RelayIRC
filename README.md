@@ -66,9 +66,14 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/kick [#channel] <nick> [reason]`, `/invite <nick> [#channel]` | Remove; invite |
 | `/mode [target] [modes] [params]` | Show or change modes, as in `/mode +o bob` |
 | `/list`, `/names [#channel]` | List channels; refresh members |
+| `/reconnect` | Connect again now, without waiting for the next attempt |
 | `/quit [reason]`, `/help` | Exit; show commands |
 
 Where the channel is optional, it defaults to the one on screen. `//text` sends a line starting with `/`.
+
+If the connection drops, the client reconnects by itself, waiting from 2 seconds up to 2 minutes between
+attempts. It returns to your channels and takes your nickname back when the server releases it. Messages
+sent while you were away are not recovered. It stops trying if the server rejects the password.
 
 | Key | |
 |---|---|
@@ -139,8 +144,7 @@ is forbidden.
 
 ## Not included
 
-Accounts and SASL, message history, server-to-server links, server operators, and automatic
-reconnection in the client.
+Accounts and SASL, message history, server-to-server links, and server operators.
 
 ## License
 
