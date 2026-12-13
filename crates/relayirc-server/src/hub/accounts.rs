@@ -4,13 +4,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use super::*;
-use crate::accounts::{Action, Job};
+use crate::accounts::{Action, Job, MAX_PASSWORD_LEN, password_problem};
 
 /// A full `AUTHENTICATE` line. A shorter one ends the response.
 const SASL_CHUNK: usize = 400;
 const MAX_SASL_RESPONSE: usize = 1024;
-const MIN_PASSWORD_LEN: usize = 8;
-const MAX_PASSWORD_LEN: usize = 300;
 /// Failed logins before the connection is closed.
 const MAX_FAILED_LOGINS: u8 = 3;
 /// Failed logins and registrations allowed per network in each window.
@@ -104,10 +102,8 @@ impl Hub {
             Some(("ACCOUNT_NAME_MUST_BE_NICK", text))
         } else if self.is_account(&nick) {
             Some(("ACCOUNT_EXISTS", "This account already exists"))
-        } else if password.len() < MIN_PASSWORD_LEN {
-            Some(("WEAK_PASSWORD", "Use at least 8 characters"))
-        } else if password.len() > MAX_PASSWORD_LEN {
-            Some(("UNACCEPTABLE_PASSWORD", "Use at most 300 bytes"))
+        } else if let Some(problem) = password_problem(password) {
+            Some(problem)
         } else if client.account_busy || !self.allow_attempt(id) {
             let text = "Too many attempts, try again later";
             Some(("TEMPORARILY_UNAVAILABLE", text))
