@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Buffer, BufferKind, Line, LineKind, wrap};
+use crate::format::{self, VEIL};
 
 const SIDEBAR_WIDTH: u16 = 20;
 const MEMBERS_WIDTH: u16 = 18;
@@ -26,6 +27,26 @@ const NICK_COLORS: [Color; 6] = [
     Color::Magenta,
     Color::LightBlue,
     Color::LightRed,
+];
+
+/// By the number that IRC gives them.
+const COLORS: [Color; 16] = [
+    Color::White,
+    Color::Black,
+    Color::Blue,
+    Color::Green,
+    Color::LightRed,
+    Color::Red,
+    Color::Magenta,
+    Color::Indexed(208),
+    Color::LightYellow,
+    Color::LightGreen,
+    Color::Cyan,
+    Color::LightCyan,
+    Color::LightBlue,
+    Color::LightMagenta,
+    Color::DarkGray,
+    Color::Gray,
 ];
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -148,11 +169,19 @@ fn draw_messages(frame: &mut Frame, buffer: &Buffer, area: Rect) {
     // Fill from the bottom up, so the cost depends on the screen and not on
     // the length of the scrollback.
     let mut rows: Vec<Row> = Vec::with_capacity(height);
-    for line in buffer.lines.iter().rev().skip(buffer.scroll) {
+    let width = usize::from(area.width);
+    let lines = buffer.lines.iter().rev().enumerate();
+    for (index, line) in lines.skip(buffer.scroll) {
         if rows.len() >= height {
             break;
         }
-        rows.extend(render_line(line, usize::from(area.width)).into_iter().rev());
+        rows.extend(render_line(line, width, buffer.reveal).into_iter().rev());
+        if index + 1 == buffer.new_lines {
+            let title = " new messages ";
+            let side = "─".repeat(width.saturating_sub(title.len()) / 2);
+            let alert = Style::new().fg(Color::LightRed);
+            rows.push(Row::styled(format!("{side}{title}{side}"), alert));
+        }
     }
     rows.truncate(height);
     rows.reverse();
@@ -165,7 +194,35 @@ fn draw_messages(frame: &mut Frame, buffer: &Buffer, area: Rect) {
     frame.render_widget(Paragraph::new(rows), area);
 }
 
-fn render_line(line: &Line, width: usize) -> Vec<Row<'static>> {
+/// The formatting of a part of a message, on top of that of the line.
+fn part_style(base: Style, part: format::Style, revealed: bool) -> Style {
+    let mut style = base;
+    for (on, modifier) in [
+        (part.bold, Modifier::BOLD),
+        (part.italic, Modifier::ITALIC),
+        (part.underline, Modifier::UNDERLINED),
+        (part.struck, Modifier::CROSSED_OUT),
+        (part.reversed, Modifier::REVERSED),
+    ] {
+        if on {
+            style = style.add_modifier(modifier);
+        }
+    }
+    if part.is_spoiler() {
+        return if revealed { style } else { DIM };
+    }
+    let color = |number: Option<u8>| COLORS.get(usize::from(number?)).copied();
+    match (color(part.front), color(part.back)) {
+        (Some(front), Some(back)) => style.fg(front).bg(back),
+        // These could be the same as the terminal's own background.
+        (Some(Color::White | Color::Black), None) => style,
+        (Some(front), None) => style.fg(front),
+        _ if part.code => style.fg(Color::LightCyan),
+        _ => style,
+    }
+}
+
+fn render_line(line: &Line, width: usize, reveal: bool) -> Vec<Row<'static>> {
     let head = match line.kind {
         LineKind::Message => format!("<{}> ", line.from),
         LineKind::Action => format!("* {} ", line.from),
@@ -188,7 +245,16 @@ fn render_line(line: &Line, width: usize) -> Vec<Row<'static>> {
         _ => body,
     };
     let mark = if line.is_edited() { " (edited)" } else { "" };
-    let text = format!("{head}{}{mark}", line.text);
+    // The whole text, and where each style ends.
+    let mut text = head;
+    let mut styles = vec![(text.len(), head_style)];
+    for (piece, style) in format::pieces(&line.text, &line.spans) {
+        let hidden = style.is_spoiler() && !reveal;
+        text.push_str(if hidden { VEIL } else { piece });
+        styles.push((text.len(), part_style(body, style, reveal)));
+    }
+    text.push_str(mark);
+    styles.push((text.len(), body));
     wrap(&text, width.saturating_sub(TIME_WIDTH))
         .into_iter()
         .enumerate()
@@ -198,12 +264,16 @@ fn render_line(line: &Line, width: usize) -> Vec<Row<'static>> {
             } else {
                 " ".repeat(TIME_WIDTH)
             };
-            let split = head.len().clamp(range.start, range.end);
-            Row::from(vec![
-                Span::styled(margin, DIM),
-                Span::styled(text[range.start..split].to_owned(), head_style),
-                Span::styled(text[split..range.end].to_owned(), body),
-            ])
+            let mut spans = vec![Span::styled(margin, DIM)];
+            let mut start = range.start;
+            for &(end, style) in &styles {
+                let end = end.min(range.end);
+                if end > start {
+                    spans.push(Span::styled(text[start..end].to_owned(), style));
+                    start = end;
+                }
+            }
+            Row::from(spans)
         })
         .collect()
 }
@@ -347,6 +417,27 @@ mod tests {
         assert!(rows[8].contains("<ferris> a long line"), "{rows:#?}");
         assert!(rows[9].contains("│      it does not fit"), "{rows:#?}");
         assert!(rows[10].contains("new: ferris"), "{rows:#?}");
+    }
+
+    #[test]
+    fn formatting_spoilers_and_new_messages() {
+        let mut app = app();
+        app.focus(false);
+        let line =
+            ":ferris!u@h PRIVMSG #rust :\u{2}bold\u{2} \u{3}4red\u{3} \u{3}1,1secret\u{3} end";
+        app.on_message(&Message::parse(line).unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let rows = screen(&app, 50, 8);
+        assert!(rows[4].contains("── new messages ──"), "{rows:#?}");
+        let text = "12:34 <ferris> bold red ▒▒▒ end";
+        assert_eq!(rows[5][5..].trim_end(), &text[5..], "{rows:#?}");
+        let style = |x: u16| terminal.backend().buffer()[(x, 5)].style();
+        assert!(style(15).add_modifier.contains(Modifier::BOLD));
+        assert!(!style(19).add_modifier.contains(Modifier::BOLD));
+        assert_eq!(style(20).fg, Some(Color::LightRed));
+        app.buffers[1].reveal = true;
+        assert!(screen(&app, 50, 8)[5].contains("red secret end"));
     }
 
     #[test]
