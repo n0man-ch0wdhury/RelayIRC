@@ -84,6 +84,17 @@ a { color: var(--accent); }
 #earlier { display: block; margin: 0 auto .5rem; }
 #beginning { text-align: center; color: var(--quiet); font-size: .85rem; }
 #newer { position: absolute; bottom: 4.2rem; left: 50%; transform: translateX(-50%); background: var(--accent); border-color: var(--accent); color: var(--on-accent); border-radius: 2rem; }
+#tools { position: absolute; right: 1rem; display: flex; gap: .15rem; padding: .15rem; background: var(--ground); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 .2rem .6rem #0003; }
+#tools button { border: 0; padding: .1rem .4rem; }
+#tools button:hover { background: var(--line); }
+#replying { display: flex; align-items: center; gap: .5rem; padding: .35rem 1rem 0; color: var(--quiet); font-size: .9rem; }
+#replying span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#replying button { border: 0; padding: .1rem .4rem; }
+.row .quote { display: block; max-width: 100%; border: 0; border-left: 3px solid var(--line); border-radius: 0; padding: 0 .5rem; color: var(--quiet); font-size: .87rem; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reactions { grid-column: 2; display: flex; flex-wrap: wrap; gap: .3rem; padding-bottom: .2rem; }
+.reactions:empty { display: none; }
+.reactions button { border-radius: 1rem; padding: 0 .5rem; font-size: .87rem; }
+.reactions [aria-pressed="true"] { border-color: var(--accent); background: var(--mark); }
 #compose { display: flex; gap: .5rem; padding: .6rem 1rem; border-top: 1px solid var(--line); }
 
 .n0 { color: light-dark(#a3360f, #ee9a75); }
@@ -105,6 +116,6 @@ a { color: var(--accent); }
   #members { right: 0; }
   #chat.buffers-open #sidebar { display: flex; }
   #chat.members-open #members { display: block; }
-  #buffers button, #member-list button { padding-block: .5rem; }
-  #conversation header, #log, #compose { padding-inline: .6rem; }
+  #buffers button, #member-list button, #tools button { padding-block: .5rem; }
+  #conversation header, #log, #compose, #replying { padding-inline: .6rem; }
 }

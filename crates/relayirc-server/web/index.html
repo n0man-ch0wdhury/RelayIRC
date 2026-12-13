@@ -54,6 +54,10 @@
         <div id="rows"></div>
       </div>
       <button id="newer" type="button" hidden>New messages ↓</button>
+      <div id="tools" role="toolbar" aria-label="Answer this message" hidden>
+        <button id="reply" type="button">Reply</button>
+      </div>
+      <div id="replying" hidden><span id="replying-to"></span><button id="no-reply" type="button" aria-label="Do not reply">✕</button></div>
       <form id="compose">
         <input id="line" aria-label="Message" autocomplete="off" enterkeyhint="send">
         <button>Send</button>

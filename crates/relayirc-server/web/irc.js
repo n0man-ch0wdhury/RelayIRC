@@ -4,9 +4,11 @@
 
 const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
-  'away-notify', 'extended-join', 'draft/chathistory',
+  'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
 ];
 const MAX_LINES = 2000;
+/** Different reactions to one message. */
+const MAX_EMOJI = 20;
 /** Earlier messages to load on joining, and at a time after that. */
 const FIRST_PAGE = 50;
 const PAGE = 100;
@@ -32,7 +34,9 @@ export const COMMANDS = {
   part: ['[#channel] [reason]', 'leave a channel or close a conversation'],
   passwd: ['<password>', 'change your password: first enter the current one, then the new one'],
   quit: ['[reason]', 'disconnect'],
+  react: ['<emoji> [nick]', 'react to the latest message, or take it back'],
   register: ['<password>', 'create an account for your nickname'],
+  reply: ['<nick> <text>', 'answer the latest message of someone'],
   topic: ['[#channel] [text]', 'show or change the topic'],
   unignore: ['<nick>', 'show again what someone writes'],
   unkline: ['<address>', 'lift a server ban'],
@@ -95,6 +99,14 @@ export function build(command, ...params) {
     return needsColon ? `:${param}` : param;
   });
   return [command, ...parts].join(' ');
+}
+
+/** Puts client-only tags in front of a command. */
+function withTags(tags, line) {
+  const escapes = { ';': '\\:', ' ': '\\s', '\\': '\\\\' };
+  const parts = Object.entries(tags).filter(([, value]) => value)
+    .map(([key, value]) => `${key}=${value.replace(/[; \\]/g, (c) => escapes[c])}`);
+  return parts.length ? `@${parts.join(';')} ${line}` : line;
 }
 
 /** Colour codes are followed by digits, which would stay behind as text. */
@@ -190,6 +202,14 @@ class Buffer {
     this.complete = false;
     /** The line about joining. What is fetched on joining goes before it. */
     this.joinLine = null;
+    /** ID of the oldest message received, which may have been a reaction. */
+    this.oldest = '';
+    /** ID of a message -> emoji -> nick -> { nick, on, id }. */
+    this.reactions = new Map();
+    /** IDs of messages whose reactions have changed since they were drawn. */
+    this.reacted = new Set();
+    /** The line that the next message answers. */
+    this.replying = null;
   }
 }
 
@@ -325,14 +345,15 @@ export class Client {
       // It can be loaded again.
       buffer.ids.delete(buffer.lines.shift().msgid);
       buffer.complete = false;
+      buffer.oldest = '';
     }
     this.count(buffer, line);
     return line;
   }
 
-  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '', hidden = false } = {}) {
+  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '', hidden = false, replyTo = '' } = {}) {
     return {
-      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid, hidden,
+      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid, hidden, replyTo,
       own: same(from, this.nick),
     };
   }
@@ -385,8 +406,8 @@ export class Client {
 
   loadOlder(buffer) {
     if (!this.hasHistory(buffer) || buffer.loading || buffer.complete) return;
-    const oldest = buffer.lines.find((line) => line.msgid);
-    if (oldest) this.load(buffer, 'older', 'BEFORE', `msgid=${oldest.msgid}`, PAGE);
+    const oldest = buffer.oldest || buffer.lines.find((line) => line.msgid)?.msgid;
+    if (oldest) this.load(buffer, 'older', 'BEFORE', `msgid=${oldest}`, PAGE);
     else this.load(buffer, 'older', 'LATEST', '*', PAGE);
   }
 
@@ -429,8 +450,12 @@ export class Client {
   insert(buffer, messages, end) {
     const what = buffer.loading;
     buffer.loading = null;
+    for (const message of messages) {
+      if (message.command === 'TAGMSG') this.react(buffer, message);
+    }
+    if (what !== 'missed' && messages.length) buffer.oldest = messages[0].tags.get('msgid') ?? '';
     const lines = messages
-      .filter(({ tags }) => !buffer.ids.has(tags.get('msgid')))
+      .filter(({ command, tags }) => command !== 'TAGMSG' && !buffer.ids.has(tags.get('msgid')))
       .map((message) => this.messageLine(buffer, message));
     for (const line of lines) {
       buffer.ids.add(line.msgid);
@@ -449,6 +474,72 @@ export class Client {
     else if (!done) {
       this.load(buffer, 'missed', 'AFTER', `msgid=${messages.at(-1).tags.get('msgid')}`, PAGE);
     }
+  }
+
+  // --- Replies and reactions
+
+  /** Whether the message in a line can be answered. */
+  canAnswer(buffer, line) {
+    return Boolean(line?.msgid) && !line.hidden && this.registered && this.caps.has('message-tags')
+      && (buffer.joined || buffer.kind === 'query');
+  }
+
+  /** The latest message of someone, or else of anyone but us. */
+  latest(buffer, nick) {
+    return buffer.lines.findLast((line) => this.canAnswer(buffer, line)
+      && (nick ? same(line.from, nick) : !line.own));
+  }
+
+  /** The line that another one answers, if it is here. */
+  answered(buffer, line) {
+    return line.replyTo ? buffer.lines.find(({ msgid }) => msgid === line.replyTo) : undefined;
+  }
+
+  react(buffer, { from, tags }) {
+    const target = tags.get('+draft/reply');
+    const on = tags.has('+draft/react');
+    const emoji = [...clean(tags.get(on ? '+draft/react' : '+draft/unreact') ?? '')].slice(0, 16).join('');
+    if (!target || !emoji) return;
+    const { reactions } = buffer;
+    if (!reactions.has(target)) {
+      if (reactions.size >= MAX_LINES) reactions.delete(reactions.keys().next().value);
+      reactions.set(target, new Map());
+    }
+    const all = reactions.get(target);
+    if (!all.has(emoji)) {
+      if (all.size >= MAX_EMOJI) return;
+      all.set(emoji, new Map());
+    }
+    // Stored ones may arrive after newer ones.
+    const id = Number(tags.get('msgid'));
+    const known = all.get(emoji).get(lower(from));
+    if (known && known.id > id) return;
+    all.get(emoji).set(lower(from), { nick: clean(from), on, id });
+    buffer.reacted.add(target);
+  }
+
+  /** What is shown below a line: each emoji, who chose it, and whether we did. */
+  reactionsTo(buffer, line) {
+    return [...buffer.reactions.get(line.msgid) ?? []].map(([emoji, people]) => {
+      const shown = [...people.values()].filter(({ nick, on }) => on && !this.ignores(nick));
+      return { emoji, nicks: shown.map(({ nick }) => nick), own: shown.some(({ nick }) => same(nick, this.nick)) };
+    }).filter(({ nicks }) => nicks.length);
+  }
+
+  toggleReaction(buffer, line, emoji) {
+    if (!this.canAnswer(buffer, line)) return;
+    const own = this.reactionsTo(buffer, line).some((r) => r.own && r.emoji === emoji);
+    const tags = { '+draft/reply': line.msgid, [own ? '+draft/unreact' : '+draft/react']: emoji };
+    this.transmit(withTags(tags, build('TAGMSG', buffer.name)));
+  }
+
+  /** A message without text. Never opens a conversation. */
+  tagged(message) {
+    const { tags, from, params: [target] } = message;
+    const batch = this.batches.get(tags.get('batch'));
+    if (batch) return batch.messages.push(message);
+    const buffer = this.find(isChannel(target) || same(from, this.nick) ? target : from);
+    if (buffer) this.react(buffer, message);
   }
 
   event(buffer, text) { return this.add(buffer, 'event', text); }
@@ -503,7 +594,8 @@ export class Client {
     const channel = this.find(arg(0));
     switch (command) {
       case 'PING': return this.send('PONG', arg(0));
-      case 'PONG': case 'TAGMSG': case 'ACCOUNT': return;
+      case 'PONG': case 'ACCOUNT': return;
+      case 'TAGMSG': return this.tagged(message);
       case 'CAP': return this.capability(params);
       case 'AUTHENTICATE': return this.authenticate();
       case 'PRIVMSG': case 'NOTICE': return this.text(message);
@@ -684,12 +776,15 @@ export class Client {
     const stamp = new Date(tags.get('time') ?? Number.NaN);
     const kind = notice ? 'notice' : 'message';
     const own = same(from, this.nick);
+    const replyTo = tags.get('+draft/reply') ?? '';
+    const toUs = this.answered(buffer, { replyTo })?.own;
     const line = this.line(action ? 'action' : kind, shown, {
       from: from || 'server',
       time: Number.isNaN(stamp.getTime()) ? new Date() : stamp,
-      highlight: !own && !notice && (buffer.kind === 'query' || mentions(shown, this.nick)),
+      highlight: !own && !notice && (buffer.kind === 'query' || toUs || mentions(shown, this.nick)),
       msgid: tags.get('msgid') ?? '',
       hidden: isUser && this.ignores(from),
+      replyTo,
     });
     line.missed = tags.has('relayirc/missed');
     return line;
@@ -716,6 +811,15 @@ export class Client {
         buffer.members.set(lower(to), { ...member, nick: clean(to) });
       }
       if (conversation) buffer.name = clean(to);
+      for (const [id, all] of buffer.reactions) {
+        for (const people of all.values()) {
+          const reaction = people.get(lower(from));
+          if (!reaction) continue;
+          people.delete(lower(from));
+          people.set(lower(to), { ...reaction, nick: clean(to) });
+          buffer.reacted.add(id);
+        }
+      }
       if (member || conversation) this.event(buffer, text);
     }
   }
@@ -890,15 +994,18 @@ export class Client {
     }
   }
 
-  say(buffer, text, action = false) {
+  say(buffer, text, action = false, answering = buffer.replying) {
     if (buffer === this.server) throw new Error('This is not a conversation. /join a channel first');
     if (!this.registered) throw new Error('Not connected');
     if (!text.trim()) return;
     // What others receive must fit 512 bytes, with our name and address.
     const overhead = `:${this.nick}!~web@ PRIVMSG ${buffer.name} :\r\n`.length + 63 + (action ? 9 : 0);
+    let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
+    buffer.replying = null;
     for (const piece of split(text, 512 - overhead)) {
       const body = action ? `${ACTION}${piece}\x01` : piece;
-      this.transmit(`PRIVMSG ${buffer.name} :${body}`);
+      this.transmit(withTags({ '+draft/reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
+      replyTo = '';
       if (!this.caps.has('echo-message')) {
         this.add(buffer, action ? 'action' : 'message', piece, { from: this.nick });
       }
@@ -1000,6 +1107,18 @@ export class Client {
         if (rest) this.say(this.open(first), rest);
         return;
       case 'nick': need(first); return this.send('NICK', first);
+      case 'react': {
+        need(first);
+        const line = this.latest(this.active, rest);
+        if (!line) throw new Error('There is no message to react to');
+        return this.toggleReaction(this.active, line, first);
+      }
+      case 'reply': {
+        need(first && rest);
+        const line = this.latest(this.active, first);
+        if (!line) throw new Error(`There is no message of ${first} to answer`);
+        return this.say(this.active, rest, false, line);
+      }
       case 'register': case 'passwd':
         need(args);
         if (!this.options.secure) throw new Error('Open this page over https first, or your password could be overheard');

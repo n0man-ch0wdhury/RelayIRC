@@ -92,6 +92,36 @@ test('an account on two devices', async ({ visitor }) => {
   await expect(bob.log).not.toContainText('alice quit');
 });
 
+test('replies and reactions', async ({ visitor }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  await bob.join('bob');
+  await alice.say('lunch?');
+  await bob.sees('lunch?');
+  const lunch = (user) => user.log.locator('.row', { has: user.page.getByText('lunch?', { exact: true }) });
+
+  await lunch(bob).locator('.text').click();
+  await bob.page.getByRole('button', { name: 'React with 👍' }).click();
+  const chip = (user) => lunch(user).getByRole('button', { name: '👍 from bob' });
+  await expect(chip(alice)).toHaveText('👍 1');
+  await expect(chip(bob)).toHaveAttribute('aria-pressed', 'true');
+
+  await lunch(bob).locator('.text').click();
+  await bob.page.getByRole('button', { name: 'Reply', exact: true }).click();
+  await expect(bob.page.getByText('Replying to alice: lunch?')).toBeVisible();
+  await bob.say('in ten minutes');
+  await expect(bob.page.getByText('Replying to')).toBeHidden();
+  await expect(alice.log.getByRole('button', { name: '↩ alice: lunch?' })).toBeVisible();
+
+  await alice.join('alice', { password: 'password' });
+  await expect(chip(alice)).toHaveText('👍 1');
+  await expect(alice.log.getByRole('button', { name: '↩ alice: lunch?' })).toBeVisible();
+  await chip(bob).click();
+  await expect(chip(alice)).toHaveCount(0);
+});
+
 test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
   const alice = await visitor();
   await alice.join('alice');

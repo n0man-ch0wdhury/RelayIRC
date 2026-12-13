@@ -5,6 +5,7 @@ import { Client, links, lower } from './irc.js';
 const $ = (id) => document.getElementById(id);
 const STORE = 'relayirc';
 const MAX_ROWS = 2000;
+const EMOJI = ['👍', '❤️', '😂', '🎉', '👀', '🙏'];
 /** Passwords may only be typed where nobody can listen in. */
 const SECURE = location.protocol === 'https:'
   || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
@@ -187,6 +188,7 @@ function draw() {
   drawBuffers();
   drawMembers();
   drawLink();
+  drawReplying();
   drawLog();
 }
 
@@ -261,6 +263,7 @@ function drawLog() {
   const follow = switched || atEnd();
   const keep = follow ? null : topRow();
   if (switched || buffer.revision !== drawnRevision) {
+    hideTools();
     rows.replaceChildren();
     drawnBuffer = buffer;
     drawnRevision = buffer.revision;
@@ -282,6 +285,12 @@ function drawLog() {
   rows.append(...visible.flatMap(row));
   // Earlier messages were added later, so the last line may not be the newest.
   for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
+  for (const id of buffer.reacted) {
+    const old = rows.querySelector(`[data-msgid="${CSS.escape(id)}"] .reactions`);
+    const line = old && buffer.lines.find(({ msgid }) => msgid === id);
+    if (line) old.replaceWith(reactions(buffer, line));
+  }
+  buffer.reacted.clear();
   if (follow) {
     while (rows.childElementCount > MAX_ROWS) rows.firstChild.remove();
     log.scrollTop = log.scrollHeight;
@@ -322,12 +331,101 @@ function row(line) {
   if (line.from) {
     content.append(element('span', `from ${colour(line.from)}`, line.kind === 'action' ? `* ${line.from}` : line.from), ' ');
   }
+  if (line.replyTo) content.prepend(quote(client.active, line));
   content.append(element('span', 'text', ...linked(line.text)));
   const node = element('div', `row ${line.kind}${line.highlight ? ' highlight' : ''}`, time, content);
   node.dataset.id = line.id;
+  if (line.msgid) {
+    node.dataset.msgid = line.msgid;
+    node.append(reactions(client.active, line));
+  }
   nodes.push(node);
   return nodes;
 }
+
+function quote(buffer, line) {
+  const original = client.answered(buffer, line);
+  let text = 'an earlier message';
+  if (original) text = original.hidden ? 'someone you ignore' : `${original.from}: ${original.text}`;
+  const button = element('button', 'quote', `↩ ${text}`);
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    if (original) rows.querySelector(`[data-id="${original.id}"]`)?.scrollIntoView({ block: 'center' });
+  });
+  return button;
+}
+
+function reactions(buffer, line) {
+  return element('div', 'reactions', ...client.reactionsTo(buffer, line).map(({ emoji, nicks, own }) => {
+    const button = element('button', '', `${emoji} ${nicks.length}`);
+    button.type = 'button';
+    button.title = nicks.join(', ');
+    button.setAttribute('aria-label', `${emoji} from ${nicks.join(', ')}`);
+    button.setAttribute('aria-pressed', String(own));
+    button.addEventListener('click', () => client.toggleReaction(buffer, line, emoji));
+    return button;
+  }));
+}
+
+// --- Answering a message
+
+const tools = $('tools');
+/** The line that the buttons are about. */
+let chosen = null;
+
+/** One set of buttons, beside the message that is pointed at or tapped. */
+function showTools(event) {
+  const node = event.target.closest('.row');
+  const line = node && client.active.lines.find(({ id }) => String(id) === node.dataset.id);
+  if (!client.canAnswer(client.active, line)) return hideTools();
+  chosen = line;
+  tools.hidden = false;
+  const top = node.getBoundingClientRect().top - $('conversation').getBoundingClientRect().top;
+  tools.style.top = `${Math.max(log.offsetTop, top - tools.offsetHeight * 0.6)}px`;
+}
+
+function hideTools() {
+  chosen = null;
+  tools.hidden = true;
+}
+
+function answer(action) {
+  const line = chosen;
+  hideTools();
+  if (line) action(client.active, line);
+  changed();
+}
+
+tools.append(...EMOJI.map((emoji) => {
+  const button = element('button', '', emoji);
+  button.type = 'button';
+  button.setAttribute('aria-label', `React with ${emoji}`);
+  button.addEventListener('click', () => answer((buffer, line) => client.toggleReaction(buffer, line, emoji)));
+  return button;
+}));
+$('reply').addEventListener('click', () => {
+  answer((buffer, line) => { buffer.replying = line; });
+  $('line').focus();
+});
+rows.addEventListener('pointerover', (event) => { if (event.pointerType === 'mouse') showTools(event); });
+rows.addEventListener('click', (event) => {
+  // Selecting text ends with a click as well.
+  if (!event.target.closest('a, button') && getSelection().isCollapsed) showTools(event);
+});
+$('conversation').addEventListener('pointerleave', (event) => { if (event.pointerType === 'mouse') hideTools(); });
+
+function drawReplying() {
+  const { replying } = client.active;
+  $('replying').hidden = !replying;
+  if (replying) $('replying-to').textContent = `Replying to ${replying.from}: ${replying.text}`;
+}
+
+function cancelReply() {
+  client.active.replying = null;
+  changed();
+  $('line').focus();
+}
+$('no-reply').addEventListener('click', cancelReply);
 
 /** Text is only ever added as text, never as HTML. */
 function linked(text) {
@@ -407,6 +505,7 @@ line.addEventListener('keydown', (event) => {
     return;
   }
   completion = null;
+  if (event.key === 'Escape') return cancelReply();
   if (event.key === 'PageUp' || event.key === 'PageDown') {
     event.preventDefault();
     log.scrollBy(0, log.clientHeight * (event.key === 'PageUp' ? -0.9 : 0.9));
@@ -431,6 +530,7 @@ $('show-buffers').addEventListener('click', () => { toggle('members-open', false
 $('show-members').addEventListener('click', () => { toggle('buffers-open', false); toggle('members-open'); });
 log.addEventListener('click', () => { toggle('buffers-open', false); toggle('members-open', false); });
 log.addEventListener('scroll', () => {
+  hideTools();
   if (atEnd() && !$('newer').hidden) { $('newer').hidden = true; changed(); }
   if (log.scrollTop < 150) loadOlder();
 });
