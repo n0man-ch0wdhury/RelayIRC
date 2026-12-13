@@ -62,7 +62,14 @@ impl Hub {
                     fail(self, ERR_NOSUCHNICK, &[target], "No such nick/channel");
                     continue;
                 };
-                (self.clients[&user].nick().to_owned(), vec![user])
+                let (nick, away) = {
+                    let user = &self.clients[&user];
+                    (user.nick().to_owned(), user.away.clone())
+                };
+                if let Some(reason) = away.filter(|_| loud) {
+                    self.error(id, RPL_AWAY, &[&nick], &reason);
+                }
+                (nick, vec![user])
             };
             if self.clients.get(&id).is_some_and(|c| c.caps.echo_message) {
                 recipients.push(id);

@@ -1633,3 +1633,52 @@ async fn server_operators_can_release_channels() {
     root.until("366").await;
     assert_eq!(root.ask("MODE #c -r").await.params, ["#c", "-r"]);
 }
+
+// --- Presence -----------------------------------------------------------------
+
+#[tokio::test]
+async fn away_status() {
+    let server = start(config()).await;
+    let mut alice = Client::join(&server, "alice", "#c").await;
+    let mut plain = Client::join(&server, "plain", "#c").await;
+    let mut bob = Client::register(&server, "bob").await;
+    bob.ask("CAP REQ away-notify").await;
+    bob.send("JOIN #c").await;
+    bob.until("366").await;
+    plain.until("JOIN").await;
+    alice.pending().await;
+
+    assert_eq!(alice.ask("AWAY :lunch").await.command, "306");
+    let notice = bob.recv().await;
+    assert_eq!(
+        (notice.command.as_str(), nick_of(&notice)),
+        ("AWAY", "alice")
+    );
+    assert_eq!(notice.params, ["lunch"]);
+    alice.ask("AWAY :lunch").await;
+    assert!(bob.pending().await.is_empty(), "nothing changed");
+    assert!(plain.pending().await.is_empty(), "did not ask to know");
+
+    let reply = bob.ask("PRIVMSG alice :hi").await;
+    assert_eq!(reply.command, "301");
+    assert_eq!(reply.params[1..], ["alice", "lunch"]);
+    assert_eq!(alice.recv().await.command, "PRIVMSG", "still delivered");
+    bob.send("NOTICE alice :hi\r\nPRIVMSG #c :hi").await;
+    assert!(bob.pending().await.is_empty());
+    bob.send("WHOIS alice").await;
+    assert_eq!(bob.until("301").await.params[2], "lunch");
+    bob.until("318").await;
+    assert_eq!(bob.ask("WHO alice").await.params[6], "G");
+    bob.recv().await;
+    assert!(bob.ask("USERHOST alice").await.params[1].starts_with("alice=-"));
+
+    // Joining while away tells the others at once.
+    alice.pending().await;
+    alice.send("PART #c\r\nJOIN #c").await;
+    bob.until("JOIN").await;
+    assert_eq!(bob.recv().await.params, ["lunch"]);
+    alice.until("366").await;
+    assert_eq!(alice.ask("AWAY").await.command, "305");
+    let back = bob.recv().await;
+    assert_eq!((back.command.as_str(), back.params.len()), ("AWAY", 0));
+}

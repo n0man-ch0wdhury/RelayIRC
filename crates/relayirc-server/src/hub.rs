@@ -13,6 +13,7 @@ mod history;
 mod messaging;
 mod operators;
 mod ownership;
+mod presence;
 mod queries;
 mod registration;
 
@@ -88,17 +89,19 @@ struct Caps {
     echo_message: bool,
     multi_prefix: bool,
     batch: bool,
+    away_notify: bool,
     sasl: bool,
     account_registration: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 7] = [
+    const NAMES: [&str; 8] = [
         "message-tags",
         "server-time",
         "echo-message",
         "multi-prefix",
         "batch",
+        "away-notify",
         "sasl",
         "draft/account-registration",
     ];
@@ -115,6 +118,7 @@ impl Caps {
             "echo-message" => Some(&mut self.echo_message),
             "multi-prefix" => Some(&mut self.multi_prefix),
             "batch" => Some(&mut self.batch),
+            "away-notify" => Some(&mut self.away_notify),
             "sasl" => Some(&mut self.sasl),
             "draft/account-registration" => Some(&mut self.account_registration),
             _ => None,
@@ -142,6 +146,8 @@ struct Client {
     operator: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
+    /// Why the user is away, if they are.
+    away: Option<String>,
     /// The account this client has logged in to.
     account: Option<String>,
     /// An unfinished SASL exchange, holding the base64 received so far.
@@ -184,6 +190,7 @@ impl Client {
             registered: false,
             operator: false,
             invisible: false,
+            away: None,
             account: None,
             sasl: None,
             account_busy: false,
@@ -446,6 +453,7 @@ impl Hub {
             "UNKLINE" => self.unban_network(id, args),
             "STATS" => self.stats(id, args),
             "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
+            "AWAY" => self.away(id, args),
             "LIST" => self.list(id, args),
             "NAMES" => self.names(id, args),
             "WHO" => self.who(id, args),

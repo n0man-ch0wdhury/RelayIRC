@@ -75,7 +75,8 @@ impl Hub {
         let mut reply = self.reply(id);
         let mut row = |channel: &str, client: &Client, prefix: &str| {
             let star = if client.operator { "*" } else { "" };
-            let flags = format!("H{star}{prefix}");
+            let here = if client.away.is_some() { "G" } else { "H" };
+            let flags = format!("{here}{star}{prefix}");
             let detail = format!("0 {}", client.realname);
             let server = &self.config.server_name;
             reply.numeric(
@@ -161,6 +162,9 @@ impl Hub {
                 &[nick, &self.config.server_name],
                 Some(&self.config.network),
             );
+            if let Some(reason) = &client.away {
+                reply.numeric(RPL_AWAY, &[nick], Some(reason));
+            }
             if client.operator {
                 reply.numeric(RPL_WHOISOPERATOR, &[nick], Some("is a server operator"));
             }
@@ -199,7 +203,8 @@ impl Hub {
             .filter_map(|nick| self.clients.get(&self.find_user(nick)?))
             .map(|c| {
                 let star = if c.operator { "*" } else { "" };
-                format!("{}{star}=+{}@{}", c.nick(), c.user(), c.peer.host)
+                let here = if c.away.is_some() { '-' } else { '+' };
+                format!("{}{star}={here}{}@{}", c.nick(), c.user(), c.peer.host)
             })
             .collect();
         self.numeric(id, RPL_USERHOST, &[], Some(&found.join(" ")));
