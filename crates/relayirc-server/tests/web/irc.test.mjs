@@ -495,3 +495,42 @@ test('hearing about people', () => {
   client.input('/setname A B');
   assert.deepEqual(take(), ['MONITOR + Bob', 'MONITOR - bob', 'SETNAME :A B']);
 });
+
+test('searching', () => {
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  const found = () => client.results.map(({ name, line }) => `${name} ${line.from} ${line.text}`);
+  const at = (minute) => `time=2026-01-01T00:0${minute}:00.000Z`;
+  feed(`@msgid=1;${at(1)} :alice!u@h PRIVMSG #c :Lunch here`, `@msgid=2;${at(2)} :vic!u@h PRIVMSG #c :lunch, or not`,
+    `@msgid=3;${at(3)} :alice!u@h PRIVMSG me :private lunch`);
+  client.startSearch('LUNCH');
+  assert.deepEqual(found(), ['alice alice private lunch', '#c vic lunch, or not', '#c alice Lunch here']);
+  client.input('/search from:alice he lu');
+  assert.deepEqual(found(), ['#c alice Lunch here']);
+  assert.deepEqual([take(), client.search.waiting], [[], false], 'only what is here');
+  client.input('/search');
+  assert.equal(last(channel).kind, 'error');
+
+  client.account = 'me';
+  client.caps.add('soju.im/search');
+  client.ignore('vic', true);
+  client.input('/search from:bob a;b c');
+  client.input('/search lunch');
+  assert.deepEqual(take(), ['SEARCH in=#c;from=bob;text=a\\:b\\sc;limit=100', 'SEARCH in=#c;text=lunch;limit=100']);
+  const first = client.search;
+  feed('BATCH +s soju.im/search', `@batch=s;msgid=9;${at(1)} :bob!u@h PRIVMSG #c :a;b c`, 'BATCH -s');
+  assert.equal(client.search.waiting, true, 'that was the answer to the one before');
+  feed('BATCH +t soju.im/search', `@batch=t;msgid=1;${at(1)} :alice!u@h PRIVMSG #c :Lunch here`,
+    `@batch=t;msgid=2;${at(2)} :vic!u@h PRIVMSG #c :lunch, or not`,
+    `@batch=t;msgid=0;${at(0)} :me!u@h PRIVMSG #c :early lunch`, 'BATCH -t');
+  assert.equal(client.search, first);
+  assert.deepEqual(found(), ['#c alice Lunch here', '#c me early lunch']);
+  assert.equal(channel.lines.filter((l) => l.msgid).length, 2, 'nothing was added to the conversation');
+
+  client.startSearch('lunch');
+  feed(':s FAIL SEARCH INTERNAL_ERROR * :Wait a moment');
+  assert.deepEqual([client.search.waiting, client.search.problem], [false, 'Wait a moment']);
+  client.startSearch('lunch');
+  client.closed();
+  assert.equal(client.search.problem, 'Disconnected');
+});

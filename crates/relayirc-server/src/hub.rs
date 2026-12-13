@@ -21,6 +21,7 @@ mod presence;
 mod private;
 mod queries;
 mod registration;
+mod search;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -119,10 +120,11 @@ struct Caps {
     labeled_response: bool,
     redaction: bool,
     edits: bool,
+    search: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -146,13 +148,18 @@ impl Caps {
         "labeled-response",
         "draft/message-redaction",
         "relayirc/edit",
+        "soju.im/search",
     ];
 
     /// Capabilities that only exist where accounts can be used.
     fn needs_accounts(name: &str) -> bool {
         matches!(
             name,
-            "sasl" | "draft/account-registration" | "draft/chathistory" | "draft/event-playback"
+            "sasl"
+                | "draft/account-registration"
+                | "draft/chathistory"
+                | "draft/event-playback"
+                | "soju.im/search"
         )
     }
 
@@ -181,6 +188,7 @@ impl Caps {
             "labeled-response" => Some(&mut self.labeled_response),
             "draft/message-redaction" => Some(&mut self.redaction),
             "relayirc/edit" => Some(&mut self.edits),
+            "soju.im/search" => Some(&mut self.search),
             _ => None,
         }
     }
@@ -224,6 +232,8 @@ struct User {
     invites: HashSet<String>,
     signed_on: i64,
     last_spoke: Instant,
+    /// When the user last used `SEARCH`.
+    searched: Option<Instant>,
     /// At least one.
     devices: Vec<ClientId>,
 }
@@ -244,6 +254,7 @@ impl User {
             invites: HashSet::new(),
             signed_on: 0,
             last_spoke: Instant::now(),
+            searched: None,
             devices: vec![first],
         }
     }
@@ -614,6 +625,7 @@ impl Hub {
             "WHO" => self.who(id, args),
             "WHOIS" => self.whois(id, args),
             "CHATHISTORY" => self.chathistory(id, args),
+            "SEARCH" => self.search(id, args),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {
                 self.send_motd(id);

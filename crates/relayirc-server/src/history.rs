@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use relayirc_proto::{Message, Tag};
+use relayirc_proto::{Message, PrefixRef, Tag, irc_lower};
 use rusqlite::{Connection, Transaction, params};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -235,6 +235,41 @@ impl Selection {
 pub struct Page<'a> {
     pub entries: Vec<&'a Entry>,
     pub end: bool,
+}
+
+/// What to look for in messages. All of it must fit.
+#[derive(Debug, Default)]
+pub struct Query {
+    /// In lower case. Each may be part of a word in the message.
+    pub words: Vec<String>,
+    /// Names and accounts of the sender, case-folded. Any will do.
+    pub from: Vec<String>,
+    /// Both inclusive. With `after`, the oldest messages are found first.
+    pub after: Option<Position>,
+    pub before: Option<Position>,
+    pub limit: usize,
+}
+
+impl Query {
+    fn matches(&self, entry: &Entry) -> bool {
+        let is_sender = |name: &String| {
+            entry.account.as_ref() == Some(name)
+                || irc_lower(PrefixRef::parse(&entry.source).name) == *name
+        };
+        if !entry.is_message()
+            || self.after.is_some_and(|at| entry.id < at.first)
+            || self.before.is_some_and(|at| entry.id > at.last)
+            || !self.from.is_empty() && !self.from.iter().any(is_sender)
+        {
+            return false;
+        }
+        if self.words.is_empty() {
+            return true;
+        }
+        let text = entry.text.strip_prefix("\u{1}ACTION ");
+        let text = text.unwrap_or(&entry.text).to_lowercase();
+        self.words.iter().all(|word| text.contains(word))
+    }
 }
 
 /// What channel operators have chosen with `+H` and `+D`, or an account for its
@@ -775,6 +810,23 @@ impl History {
         })
     }
 
+    /// Messages that an account may see and that fit, oldest first.
+    pub fn search(&self, channel: &str, account: &str, query: &Query, now: i64) -> Vec<&Entry> {
+        let room = self.rooms.get(channel);
+        let Some((room, reader)) = room.and_then(|r| Some((r, r.readers.get(account)?))) else {
+            return Vec::new();
+        };
+        let visible = |entry: &&Entry| entry.id > reader.since && entry.expires > now;
+        let entries = room.entries.iter().filter(visible);
+        let matches = |entry: &&Entry| query.matches(entry);
+        if query.after.is_some() {
+            return entries.filter(matches).take(query.limit).collect();
+        }
+        let mut found: Vec<&Entry> = entries.rev().filter(matches).take(query.limit).collect();
+        found.reverse();
+        found
+    }
+
     /// Deletes messages that have expired or have been seen by everyone, and
     /// whatever else is out of date. `in_use` tells which channels exist.
     pub fn sweep(&mut self, now: i64, in_use: impl Fn(&str) -> bool) {
@@ -875,7 +927,7 @@ fn encrypt_old(db: &mut Connection, vault: &Vault) -> Result<()> {
     Ok(())
 }
 
-fn parse_tags(tags: &str) -> Vec<Tag> {
+pub fn parse_tags(tags: &str) -> Vec<Tag> {
     Message::parse(&format!("@{tags} X")).map_or_else(|_| Vec::new(), |message| message.tags)
 }
 
@@ -996,6 +1048,37 @@ mod tests {
     fn missed(history: &History, account: &str, now: i64) -> Vec<MessageId> {
         let entries = history.missed("#c", account, ALL, now);
         entries.iter().map(|entry| entry.id).collect()
+    }
+
+    /// Run with: cargo test --release -p relayirc-server -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_search_takes() {
+        let mut room = Room::default();
+        let reader = Reader { since: 0, seen: 0 };
+        room.readers.insert("bob".into(), reader);
+        for id in 1..=500 {
+            let mut entry = entry(id, i64::MAX, false);
+            entry.text = "Ein längerer Satz, wie ihn niemand schreibt. ".repeat(9);
+            room.entries.push_back(entry);
+        }
+        let (saves, _queue) = mpsc::channel(1);
+        let history = History {
+            rooms: HashMap::from([("#c".to_owned(), room)]),
+            conversations: HashMap::new(),
+            settings: HashMap::new(),
+            saves,
+        };
+        let query = Query {
+            words: vec!["absent".into()],
+            limit: 100,
+            ..Query::default()
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(history.search("#c", "bob", &query, 1).is_empty());
+        }
+        println!("200 full rooms: {:?}", start.elapsed());
     }
 
     #[test]
