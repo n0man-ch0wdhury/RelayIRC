@@ -7,6 +7,7 @@
 //! Command handlers live in the submodules; this file holds the state, message
 //! delivery, client removal, and the operator check they all share.
 
+mod accounts;
 mod channels;
 mod messaging;
 mod queries;
@@ -27,9 +28,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
-use crate::session::Close;
+use crate::session::{Close, Peer};
 
 pub type ClientId = u64;
 
@@ -37,9 +39,23 @@ pub type ClientId = u64;
 #[derive(Debug)]
 pub enum HubEvent {
     Connect(NewClient),
-    Command { id: ClientId, message: Message },
-    Reject { id: ClientId, reason: RejectReason },
-    Disconnect { id: ClientId, reason: String },
+    Command {
+        id: ClientId,
+        message: Message,
+    },
+    Reject {
+        id: ClientId,
+        reason: RejectReason,
+    },
+    Disconnect {
+        id: ClientId,
+        reason: String,
+    },
+    /// The account worker finished a job for this client.
+    Account {
+        id: ClientId,
+        outcome: Outcome,
+    },
 }
 
 /// Input that could not be parsed but deserves an answer.
@@ -52,8 +68,7 @@ pub enum RejectReason {
 #[derive(Debug)]
 pub struct NewClient {
     pub id: ClientId,
-    pub host: String,
-    pub secure: bool,
+    pub peer: Peer,
     pub out: mpsc::Sender<Bytes>,
     pub close: watch::Sender<Option<Close>>,
     /// Set by the hub to raise the session's line limit.
@@ -66,15 +81,24 @@ struct Caps {
     server_time: bool,
     echo_message: bool,
     multi_prefix: bool,
+    sasl: bool,
+    account_registration: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 4] = [
+    const NAMES: [&str; 6] = [
         "message-tags",
         "server-time",
         "echo-message",
         "multi-prefix",
+        "sasl",
+        "draft/account-registration",
     ];
+
+    /// Capabilities that only exist where accounts can be used.
+    fn needs_accounts(name: &str) -> bool {
+        matches!(name, "sasl" | "draft/account-registration")
+    }
 
     fn get_mut(&mut self, name: &str) -> Option<&mut bool> {
         match name {
@@ -82,6 +106,8 @@ impl Caps {
             "server-time" => Some(&mut self.server_time),
             "echo-message" => Some(&mut self.echo_message),
             "multi-prefix" => Some(&mut self.multi_prefix),
+            "sasl" => Some(&mut self.sasl),
+            "draft/account-registration" => Some(&mut self.account_registration),
             _ => None,
         }
     }
@@ -98,14 +124,20 @@ struct Client {
     nick: Option<String>,
     user: Option<String>,
     realname: String,
-    host: String,
-    secure: bool,
+    peer: Peer,
     password: Option<String>,
     /// `CAP` negotiation is open, which holds back registration.
     negotiating: bool,
     registered: bool,
     /// User mode `+i`: hidden from `WHO` unless a channel is shared.
     invisible: bool,
+    /// The account this client has logged in to.
+    account: Option<String>,
+    /// An unfinished SASL exchange, holding the base64 received so far.
+    sasl: Option<String>,
+    /// The account worker has a job from this client. Holds back registration.
+    account_busy: bool,
+    failed_logins: u8,
     caps: Caps,
     tags_enabled: Arc<AtomicBool>,
     /// Keys of joined channels.
@@ -128,12 +160,15 @@ impl Client {
             nick: None,
             user: None,
             realname: String::new(),
-            host: new.host,
-            secure: new.secure,
+            peer: new.peer,
             password: None,
             negotiating: false,
             registered: false,
             invisible: false,
+            account: None,
+            sasl: None,
+            account_busy: false,
+            failed_logins: 0,
             caps: Caps::default(),
             tags_enabled: new.tags_enabled,
             channels: HashSet::new(),
@@ -156,7 +191,7 @@ impl Client {
     }
 
     fn prefix(&self) -> Prefix {
-        Prefix::user(self.nick(), self.user(), &self.host)
+        Prefix::user(self.nick(), self.user(), &self.peer.host)
     }
 }
 
@@ -262,18 +297,24 @@ pub struct Hub {
     nicks: HashMap<String, ClientId>,
     /// Case-folded name to channel. Every channel has at least one member.
     channels: HashMap<String, Channel>,
+    /// `None` if the server runs without a database.
+    accounts: Option<Accounts>,
+    /// Recent login and registration attempts by network.
+    attempts: HashMap<String, accounts::Attempts>,
     /// Clients whose SendQ overflowed during the current event.
     overflowed: Vec<ClientId>,
 }
 
 impl Hub {
-    pub fn new(config: Arc<Config>) -> Self {
+    pub fn new(config: Arc<Config>, accounts: Option<Accounts>) -> Self {
         Self {
             config,
             started: Utc::now(),
             clients: HashMap::new(),
             nicks: HashMap::new(),
             channels: HashMap::new(),
+            accounts,
+            attempts: HashMap::new(),
             overflowed: Vec::new(),
         }
     }
@@ -288,7 +329,10 @@ impl Hub {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return self.shut_down(),
-                _ = sweep.tick() => self.drop_unregistered(),
+                _ = sweep.tick() => {
+                    self.drop_unregistered();
+                    self.forget_attempts();
+                }
                 event = events.recv() => match event {
                     Some(event) => self.handle(event),
                     None => return,
@@ -312,6 +356,7 @@ impl Hub {
                     self.server_notice(id, "Message ignored: this server accepts only UTF-8");
                 }
             },
+            HubEvent::Account { id, outcome } => self.account_result(id, outcome),
             HubEvent::Disconnect { id, reason } => self.remove(id, &reason, true),
         }
     }
@@ -329,6 +374,8 @@ impl Hub {
             "PASS" => self.pass(id, args),
             "NICK" => self.nick(id, args),
             "USER" => self.user(id, args),
+            "AUTHENTICATE" => self.authenticate(id, args),
+            "REGISTER" => self.register(id, args),
             "PING" => self.ping(id, args),
             "PONG" => {}
             "QUIT" => {

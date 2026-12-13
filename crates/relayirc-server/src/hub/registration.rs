@@ -16,6 +16,8 @@ impl Hub {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
+        let accounts = self.accounts.is_some() && client.peer.private;
+        let offered = |name: &str| accounts || !Caps::needs_accounts(name);
         let subcommand = args.first().map(|s| s.to_ascii_uppercase());
         let answer = |nick: &str, kind: &str, list: String| {
             Message::new("CAP")
@@ -27,7 +29,17 @@ impl Hub {
         let message = match subcommand.as_deref() {
             Some("LS") => {
                 client.negotiating |= !client.registered;
-                answer(client.nick(), "LS", Caps::NAMES.join(" "))
+                // Values such as the SASL mechanisms came with version 302.
+                let version = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let list: Vec<&str> = Caps::NAMES
+                    .into_iter()
+                    .filter(|name| offered(name))
+                    .map(|name| match name {
+                        "sasl" if version >= 302 => "sasl=PLAIN",
+                        name => name,
+                    })
+                    .collect();
+                answer(client.nick(), "LS", list.join(" "))
             }
             Some("LIST") => answer(client.nick(), "LIST", client.caps.enabled().join(" ")),
             Some("REQ") => {
@@ -40,7 +52,7 @@ impl Hub {
                         Some(name) => (name, false),
                         None => (item, true),
                     };
-                    caps.get_mut(name).map(|cap| *cap = on).is_some()
+                    offered(name) && caps.get_mut(name).map(|cap| *cap = on).is_some()
                 });
                 if known {
                     client.caps = caps;
@@ -155,13 +167,17 @@ impl Hub {
         self.send(id, reply);
     }
 
-    /// Completes registration once `NICK`, `USER` and any `CAP` negotiation
-    /// are all done.
-    fn try_register(&mut self, id: ClientId) {
+    /// Completes registration once `NICK`, `USER`, any `CAP` negotiation and any
+    /// login are all done.
+    pub(super) fn try_register(&mut self, id: ClientId) {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
-        if client.registered || client.negotiating || client.nick.is_none() || client.user.is_none()
+        if client.registered
+            || client.negotiating
+            || client.account_busy
+            || client.nick.is_none()
+            || client.user.is_none()
         {
             return;
         }

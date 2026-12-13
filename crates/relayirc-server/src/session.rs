@@ -48,12 +48,25 @@ async fn closed(signal: &mut CloseSignal) -> Close {
     })
 }
 
+/// Who is on the other end of a connection.
+#[derive(Debug, Clone)]
+pub struct Peer {
+    /// The address as shown in hostmasks.
+    pub host: String,
+    /// The address, or the /64 network for IPv6, where single addresses are
+    /// free to change. Used to count login attempts.
+    pub network: String,
+    /// Whether the connection uses TLS.
+    pub secure: bool,
+    /// Whether passwords are safe from eavesdroppers: TLS, or the same machine.
+    pub private: bool,
+}
+
 /// Serves one connection until it is fully closed.
 pub async fn run<S>(
     stream: S,
     id: ClientId,
-    host: String,
-    secure: bool,
+    peer: Peer,
     hub: mpsc::Sender<HubEvent>,
     config: Arc<Config>,
 ) where
@@ -66,8 +79,7 @@ pub async fn run<S>(
 
     let connect = HubEvent::Connect(NewClient {
         id,
-        host,
-        secure,
+        peer,
         out: out.clone(),
         close: close_tx,
         tags_enabled: tags_enabled.clone(),

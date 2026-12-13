@@ -36,7 +36,10 @@ fn config() -> Config {
 }
 
 async fn start_with(config: Config, tls: Option<Arc<rustls::ServerConfig>>) -> TestServer {
-    let mut server = Server::new(config);
+    launch(Server::new(config), tls).await
+}
+
+async fn launch(mut server: Server, tls: Option<Arc<rustls::ServerConfig>>) -> TestServer {
     let addr = server
         .listen("127.0.0.1:0".parse().unwrap(), tls)
         .await
@@ -836,4 +839,160 @@ async fn tls_connections() {
     client.send("QUIT :done").await;
     client.until("318").await;
     assert_eq!(client.rest().await, ["ERROR :Quit: done"]);
+}
+
+// --- Accounts ---------------------------------------------------------------
+
+/// A server with accounts. The directory must outlive it.
+async fn start_with_accounts(dir: &tempfile::TempDir) -> TestServer {
+    let mut server = Server::new(config());
+    server.use_database(&dir.path().join("irc.db")).unwrap();
+    launch(server, None).await
+}
+
+fn plain(name: &str, password: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(format!("\0{name}\0{password}"))
+}
+
+impl Client {
+    /// Registers the nickname as an account with the password `password`.
+    async fn create_account(server: &TestServer, nick: &str) -> Self {
+        let mut client = Self::register(server, nick).await;
+        let success = client.ask("REGISTER * * password").await;
+        assert_eq!(success.params[..2], ["SUCCESS", nick]);
+        assert_eq!(client.recv().await.command, "900");
+        client
+    }
+
+    /// Attempts a login and returns the final numeric.
+    async fn login(&mut self, name: &str, password: &str) -> String {
+        assert_eq!(self.ask("AUTHENTICATE PLAIN").await.params, ["+"]);
+        self.send(&format!("AUTHENTICATE {}", plain(name, password)))
+            .await;
+        match self.recv().await.command {
+            code if code == "900" => self.recv().await.command,
+            code => code,
+        }
+    }
+}
+
+#[tokio::test]
+async fn accounts_survive_a_restart_and_allow_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "Alice").await;
+    alice.send("WHOIS alice").await;
+    assert_eq!(
+        alice.until("330").await.params[..3],
+        ["Alice", "Alice", "Alice"]
+    );
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let mut client = Client::connect(&server).await;
+    let ls = client.ask("CAP LS 302").await;
+    assert!(ls.params[2].contains("sasl=PLAIN"), "{ls:?}");
+    assert!(ls.params[2].contains("draft/account-registration"));
+    client.send("NICK Alice\r\nUSER a 0 * :a").await;
+    assert_eq!(client.ask("CAP REQ sasl").await.params[1], "ACK");
+    assert_eq!(client.login("aLICE", "password").await, "903");
+    assert_eq!(client.ask("AUTHENTICATE PLAIN").await.command, "907");
+    assert_eq!(client.ask("CAP END").await.command, "001");
+}
+
+#[tokio::test]
+async fn ending_negotiation_early_still_waits_for_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let _alice = Client::create_account(&server, "alice").await;
+    let mut client = Client::connect(&server).await;
+    let response = plain("alice", "password");
+    for line in [
+        "CAP LS",
+        "NICK other",
+        "USER a 0 * :a",
+        "AUTHENTICATE PLAIN",
+        &format!("AUTHENTICATE {response}"),
+        "CAP END",
+    ] {
+        client.send(line).await;
+    }
+    let mut seen = Vec::new();
+    while seen.last().is_none_or(|last| last != "001") {
+        seen.push(client.recv().await.command);
+    }
+    assert_eq!(seen, ["CAP", "AUTHENTICATE", "900", "903", "001"]);
+}
+
+#[tokio::test]
+async fn login_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let _alice = Client::create_account(&server, "alice").await;
+    let mut client = Client::register(&server, "mallory").await;
+    let mechanisms = client.ask("AUTHENTICATE EXTERNAL").await;
+    assert_eq!(mechanisms.command, "908");
+    assert_eq!(mechanisms.params[1], "PLAIN");
+    assert_eq!(client.recv().await.command, "904");
+    client.ask("AUTHENTICATE PLAIN").await;
+    assert_eq!(client.ask("AUTHENTICATE *").await.command, "906");
+    client.ask("AUTHENTICATE PLAIN").await;
+    let chunk = format!("AUTHENTICATE {}", "A".repeat(400));
+    client.send(&format!("{chunk}\r\n{chunk}")).await;
+    assert_eq!(client.ask(&chunk).await.command, "905");
+
+    assert_eq!(client.login("alice", "wrong").await, "904");
+    assert_eq!(client.login("nobody", "password").await, "904");
+    assert_eq!(client.login("alice", "").await, "904");
+    assert_eq!(client.rest().await, ["ERROR :Too many failed logins"]);
+
+    // Reconnecting does not reset the count for the address: creating the
+    // account and three failures used up four of ten attempts.
+    for round in 0..3 {
+        let mut client = Client::register(&server, &format!("m{round}")).await;
+        for _ in 0..2 {
+            assert_eq!(client.login("alice", "wrong").await, "904");
+        }
+    }
+    let mut client = Client::register(&server, "late").await;
+    assert_eq!(client.login("alice", "password").await, "904", "locked out");
+}
+
+#[tokio::test]
+async fn account_registration_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut early = Client::connect(&server).await;
+    let refusal = early.ask("REGISTER * * password").await;
+    assert_eq!(refusal.params[1], "COMPLETE_CONNECTION_REQUIRED");
+
+    let mut alice = Client::register(&server, "alice").await;
+    assert_eq!(alice.ask("REGISTER *").await.command, "461");
+    for (line, code) in [
+        ("REGISTER bob * password", "ACCOUNT_NAME_MUST_BE_NICK"),
+        ("REGISTER * * short", "WEAK_PASSWORD"),
+    ] {
+        let fail = alice.ask(line).await;
+        assert_eq!(
+            (fail.command.as_str(), fail.params[1].as_str()),
+            ("FAIL", code)
+        );
+    }
+    let success = alice.ask("REGISTER ALICE * :pass phrase").await;
+    assert_eq!(success.params[0], "SUCCESS");
+    alice.recv().await;
+    let fail = alice.ask("REGISTER * * password").await;
+    assert_eq!(fail.params[1], "ALREADY_AUTHENTICATED");
+}
+
+#[tokio::test]
+async fn servers_without_a_database_offer_no_accounts() {
+    let server = start(config()).await;
+    let mut client = Client::register(&server, "alice").await;
+    assert!(!client.ask("CAP LS 302").await.params[2].contains("sasl"));
+    assert_eq!(client.ask("CAP REQ sasl").await.params[1], "NAK");
+    assert_eq!(client.ask("AUTHENTICATE PLAIN").await.command, "904");
+    assert_eq!(client.ask("REGISTER * * password").await.command, "FAIL");
 }

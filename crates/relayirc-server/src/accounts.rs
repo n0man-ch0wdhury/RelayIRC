@@ -1,8 +1,9 @@
 //! Accounts: storage in SQLite and password checks.
 //!
-//! Everything here blocks, on disk or on deliberately slow hashing, so it must
-//! not be called from async code.
+//! [`AccountStore`] blocks, on disk or on deliberately slow hashing, so it runs
+//! on a thread of its own. The hub hands it jobs and gets results as events.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::Path;
 
@@ -13,6 +14,10 @@ use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier
 use chrono::Utc;
 use relayirc_proto::irc_lower;
 use rusqlite::{Connection, OptionalExtension, params};
+use tokio::sync::mpsc;
+use tracing::error;
+
+use crate::hub::{ClientId, HubEvent};
 
 /// Bumped whenever the tables change.
 const SCHEMA_VERSION: i64 = 1;
@@ -61,7 +66,7 @@ impl AccountStore {
     }
 
     /// The case-folded names of all accounts.
-    pub fn keys(&self) -> Result<Vec<String>> {
+    pub fn keys(&self) -> Result<HashSet<String>> {
         let mut query = self.db.prepare("SELECT key FROM accounts")?;
         let keys = query.query_map([], |row| row.get(0))?;
         Ok(keys.collect::<Result<_, _>>()?)
@@ -107,6 +112,86 @@ impl AccountStore {
     }
 }
 
+pub struct Job {
+    pub id: ClientId,
+    pub action: Action,
+    pub name: String,
+    pub password: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Login,
+    Register,
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// Holds the account name as it was registered.
+    LoggedIn(String),
+    WrongPassword,
+    Registered(String),
+    NameTaken(String),
+    /// Something went wrong on our side.
+    LoginFailed,
+    RegisterFailed(String),
+}
+
+/// The hub's view of the accounts.
+pub struct Accounts {
+    pub jobs: mpsc::Sender<Job>,
+    /// Case-folded names of all accounts, so that the hub never has to wait for
+    /// the database.
+    pub keys: HashSet<String>,
+}
+
+/// Jobs that may wait for the worker. More than this are refused.
+const JOB_QUEUE: usize = 64;
+
+impl Accounts {
+    /// Starts the worker thread. It ends when `jobs` is dropped.
+    pub fn start(store: AccountStore, keys: HashSet<String>, hub: mpsc::Sender<HubEvent>) -> Self {
+        let (jobs, mut queue) = mpsc::channel::<Job>(JOB_QUEUE);
+        tokio::task::spawn_blocking(move || {
+            while let Some(job) = queue.blocking_recv() {
+                let id = job.id;
+                let outcome = store.run(job);
+                if hub
+                    .blocking_send(HubEvent::Account { id, outcome })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self { jobs, keys }
+    }
+}
+
+impl AccountStore {
+    fn run(&self, job: Job) -> Outcome {
+        let Job { name, password, .. } = job;
+        match job.action {
+            Action::Login => match self.verify(&name, &password) {
+                Ok(Some(name)) => Outcome::LoggedIn(name),
+                Ok(None) => Outcome::WrongPassword,
+                Err(error) => {
+                    error!(%error, "login failed");
+                    Outcome::LoginFailed
+                }
+            },
+            Action::Register => match self.register(&name, &password) {
+                Ok(true) => Outcome::Registered(name),
+                Ok(false) => Outcome::NameTaken(name),
+                Err(error) => {
+                    error!(%error, "account registration failed");
+                    Outcome::RegisterFailed(name)
+                }
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,7 +210,10 @@ mod tests {
         assert_eq!(check("alice[1]", "other"), None);
         assert_eq!(check("alice[1]", ""), None);
         assert_eq!(check("bob", "correct horse"), None);
-        assert_eq!(store.keys().unwrap(), ["alice{1}"]);
+        assert_eq!(
+            store.keys().unwrap(),
+            HashSet::from(["alice{1}".to_owned()])
+        );
     }
 
     #[test]
