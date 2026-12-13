@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::channel::{Ban, JoinDenied, MAX_BANS, MAX_MASK_LEN, Member, Topic, normalize_mask};
+use crate::history::{format_retention, parse_retention};
 use relayirc_proto::{is_valid_channel, truncate_utf8};
 
 pub const MAX_CHANNELS_PER_CLIENT: usize = 50;
@@ -286,8 +287,10 @@ impl Hub {
             if let Some(key) = self.require_channel(id, name) {
                 let channel = &self.channels[&key];
                 let mut reply = self.reply(id);
-                let modes = channel.modes.to_string();
-                reply.numeric(RPL_CHANNELMODEIS, &[&channel.name, &modes], None);
+                let modes = channel.mode_params();
+                let mut row = vec![channel.name.as_str()];
+                row.extend(modes.iter().map(String::as_str));
+                reply.numeric(RPL_CHANNELMODEIS, &row, None);
                 let created = channel.created_at.to_string();
                 reply.numeric(RPL_CREATIONTIME, &[&channel.name, &created], None);
                 self.send(id, reply);
@@ -321,6 +324,20 @@ impl Hub {
                         None
                     }
                 },
+                // Not modes at all on a server without history.
+                'H' | 'D' if self.history.is_none() => self.unknown_mode(id, letter),
+                'H' if !adding => self
+                    .channels
+                    .get_mut(&key)
+                    .and_then(|c| c.retention.take())
+                    .map(|_| None),
+                'H' => match params.next() {
+                    Some(time) => self.set_retention(id, &key, time),
+                    None => {
+                        self.need_more_params(id, "MODE");
+                        None
+                    }
+                },
                 'b' => match params.next() {
                     Some(mask) => self.set_ban(id, &key, adding, mask),
                     None => {
@@ -336,12 +353,7 @@ impl Hub {
                             Some(None)
                         }
                         Some(_) => None,
-                        None => {
-                            let letter = letter.to_string();
-                            let text = "is unknown mode char to me";
-                            self.error(id, ERR_UNKNOWNMODE, &[&letter], text);
-                            None
-                        }
+                        None => self.unknown_mode(id, letter),
                     }
                 }
             };
@@ -370,6 +382,32 @@ impl Hub {
             change = change.param(param);
         }
         self.broadcast_channel(&key, &change);
+    }
+
+    /// Sends 472. Always returns `None`, as nothing changed.
+    fn unknown_mode(&mut self, id: ClientId, letter: char) -> Option<Option<String>> {
+        let letter = letter.to_string();
+        let text = "is unknown mode char to me";
+        self.error(id, ERR_UNKNOWNMODE, &[&letter], text);
+        None
+    }
+
+    /// Applies `+H`, with the same return convention as `set_member_mode`.
+    fn set_retention(&mut self, id: ClientId, key: &str, time: &str) -> Option<Option<String>> {
+        let channel = self.channels.get_mut(key)?;
+        match parse_retention(time) {
+            Ok(time) if channel.retention == Some(time) => None,
+            Ok(time) => {
+                channel.retention = Some(time);
+                Some(Some(format_retention(time)))
+            }
+            Err(error) => {
+                let name = channel.name.clone();
+                let text = error.to_string();
+                self.error(id, ERR_INVALIDMODEPARAM, &[&name, "H", time], &text);
+                None
+            }
+        }
     }
 
     /// Applies `±o` or `±v`. Returns the parameter to announce, or `None` if

@@ -1197,3 +1197,74 @@ async fn clients_without_tags_see_the_time_in_the_text() {
     assert!(seen[0].params[1].ends_with(" UTC] hi"), "{seen:?}");
     assert!(seen[1].params[1].starts_with("\u{1}ACTION ["), "{seen:?}");
 }
+
+#[tokio::test]
+async fn operators_control_how_long_messages_are_kept() {
+    let plain = start(config()).await;
+    let mut op = Client::join(&plain, "op", "#c").await;
+    assert_eq!(op.ask("MODE #c +H 1h").await.command, "472");
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    assert_eq!(op.ask("MODE #c").await.params[1..], ["#c", "+ntH", "1d"]);
+    op.recv().await;
+    for bad in ["8d", "0m", "soon"] {
+        assert_eq!(op.ask(&format!("MODE #c +H {bad}")).await.command, "696");
+    }
+    assert_eq!(op.ask("MODE #c +H").await.command, "461");
+    assert_eq!(op.ask("MODE #c +DH 120m").await.params, ["#c", "+DH", "2h"]);
+    assert_eq!(op.ask("MODE #c").await.params[2..], ["+DntH", "2h"]);
+    op.recv().await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    op.until("JOIN").await;
+    assert_eq!(bob.ask("MODE #c -H").await.command, "482");
+
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.send("JOIN #c\r\nQUIT").await;
+    op.until("QUIT").await;
+    op.send("PRIVMSG #c :kept\r\nMODE #c -H\r\nPRIVMSG #c :not kept")
+        .await;
+    op.pending().await;
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert_eq!(texts(&alice.pending().await), ["kept"]);
+}
+
+#[tokio::test]
+async fn disappearing_messages_are_deleted_once_everyone_has_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("irc.db");
+    let mut server = Server::new(Config {
+        history_until_seen: true,
+        // Also sets how often history is swept.
+        registration_timeout: Duration::from_millis(400),
+        ..config()
+    });
+    server.use_database(&path).unwrap();
+    let server = launch(server, None).await;
+    let stored = || -> i64 {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    for client in [&mut alice, &mut bob] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.send("QUIT").await;
+    bob.until("QUIT").await;
+    bob.send("PRIVMSG #c :secret").await;
+    bob.pending().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(stored(), 1, "alice does not have it yet");
+
+    let mut alice = Client::return_to(&server, "alice", "#c", TAGS).await;
+    assert_eq!(texts(&alice.pending().await), ["secret"]);
+    let deadline = Instant::now() + PATIENCE;
+    while stored() > 0 {
+        assert!(Instant::now() < deadline, "never deleted");
+        sleep(Duration::from_millis(50)).await;
+    }
+}

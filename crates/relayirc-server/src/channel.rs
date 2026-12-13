@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use relayirc_proto::irc_lower;
 
+use crate::history::format_retention;
 use crate::hub::ClientId;
 
 pub const MAX_BANS: usize = 100;
@@ -64,6 +65,7 @@ impl Modes {
             'm' => Some(&mut self.moderated),
             'n' => Some(&mut self.no_external),
             't' => Some(&mut self.topic_lock),
+            'D' => Some(&mut self.until_seen),
             _ => None,
         }
     }
@@ -130,6 +132,14 @@ impl Channel {
 
     pub fn is_op(&self, id: ClientId) -> bool {
         self.members.get(&id).is_some_and(|m| m.op)
+    }
+
+    /// The channel's modes as reported by `MODE`: letters, then parameters.
+    pub fn mode_params(&self) -> Vec<String> {
+        match self.retention {
+            Some(time) => vec![format!("{}H", self.modes), format_retention(time)],
+            None => vec![self.modes.to_string()],
+        }
     }
 
     /// `hostmask` is the client's full `nick!user@host`.
