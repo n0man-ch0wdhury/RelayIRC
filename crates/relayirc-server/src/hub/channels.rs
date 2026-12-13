@@ -58,10 +58,14 @@ impl Hub {
 
         client.channels.insert(key.clone());
         client.invites.remove(&key);
-        let channel = self
-            .channels
-            .entry(key.clone())
-            .or_insert_with(|| Channel::new(name, Utc::now().timestamp()));
+        let channel = self.channels.entry(key.clone()).or_insert_with(|| {
+            let mut channel = Channel::new(name, Utc::now().timestamp());
+            if self.history.is_some() {
+                channel.retention = self.config.history;
+                channel.modes.until_seen = self.config.history_until_seen;
+            }
+            channel
+        });
         let first = channel.members.is_empty();
         let member = Member {
             op: first,
@@ -79,6 +83,7 @@ impl Hub {
         }
         self.add_names(&mut reply, id, &name);
         self.send(id, reply);
+        self.replay_missed(id, &key);
     }
 
     pub(super) fn part(&mut self, id: ClientId, args: &[String]) {
@@ -103,6 +108,7 @@ impl Hub {
             part = part.trailing(reason);
         }
         self.broadcast_channel(key, &part);
+        self.stop_reading(id, key);
         self.leave_channel(id, key);
     }
 
@@ -175,6 +181,7 @@ impl Hub {
                 .param(self.clients.get(&victim).map_or("*", Client::nick))
                 .trailing(truncate_utf8(reason, MAX_KICK_LEN));
             self.broadcast_channel(&key, &kick);
+            self.stop_reading(victim, &key);
             self.leave_channel(victim, &key);
         }
     }

@@ -220,6 +220,10 @@ impl Hub {
         self.error(id, RPL_LOGGEDIN, &[&hostmask, &name], &text);
         if let Some(client) = self.clients.get_mut(&id) {
             client.account = Some(name);
+            let channels: Vec<String> = client.channels.iter().cloned().collect();
+            for key in channels {
+                self.replay_missed(id, &key);
+            }
         }
     }
 

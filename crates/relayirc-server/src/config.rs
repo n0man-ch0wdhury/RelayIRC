@@ -10,6 +10,11 @@ pub struct Config {
     pub motd: Vec<String>,
     /// If set, clients must send a matching `PASS` before registering.
     pub password: Option<String>,
+    /// How long new channels keep messages for members who are away. `None`
+    /// turns history off. Needs a database.
+    pub history: Option<Duration>,
+    /// Whether new channels delete messages once every member has them.
+    pub history_until_seen: bool,
     /// Simultaneous connections, registered or not.
     pub max_clients: usize,
     /// Queue entries a client may fall behind by before it is dropped.
@@ -35,6 +40,8 @@ impl Default for Config {
             network: "RelayIRC".into(),
             motd: vec!["Welcome to RelayIRC.".into()],
             password: None,
+            history: Some(Duration::from_secs(24 * 3600)),
+            history_until_seen: false,
             max_clients: 1024,
             sendq: 256,
             rate: 5.0,

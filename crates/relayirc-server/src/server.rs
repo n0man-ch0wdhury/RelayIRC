@@ -14,7 +14,7 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{Instrument, debug, info, info_span, warn};
+use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::accounts::{AccountStore, Accounts};
 use crate::config::Config;
@@ -35,6 +35,7 @@ pub struct Server {
     config: Arc<Config>,
     listeners: Vec<Listener>,
     accounts: Option<(AccountStore, HashSet<String>)>,
+    history: Option<rusqlite::Connection>,
 }
 
 impl Server {
@@ -43,6 +44,7 @@ impl Server {
             config: Arc::new(config),
             listeners: Vec::new(),
             accounts: None,
+            history: None,
         }
     }
 
@@ -62,11 +64,16 @@ impl Server {
         Ok(local)
     }
 
-    /// Enables accounts, stored in the given SQLite file.
+    /// Enables accounts and, unless the configuration says otherwise, message
+    /// history, both stored in the given SQLite file.
     pub fn use_database(&mut self, path: &Path) -> anyhow::Result<()> {
         let store = AccountStore::new(database::open(path)?);
         let keys = store.keys()?;
         self.accounts = Some((store, keys));
+        if self.config.history.is_some() {
+            // A connection of its own, since it is used by another thread.
+            self.history = Some(database::open(path)?);
+        }
         Ok(())
     }
 
@@ -76,8 +83,15 @@ impl Server {
         let accounts = self
             .accounts
             .map(|(store, keys)| Accounts::start(store, keys, hub_tx.clone()));
-        let hub =
-            tokio::spawn(Hub::new(self.config.clone(), accounts).run(hub_rx, shutdown.clone()));
+        let mut hub = Hub::new(self.config.clone(), accounts);
+        let history_writer = self.history.and_then(|db| match hub.use_history(db) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                error!(%error, "cannot load history; continuing without it");
+                None
+            }
+        });
+        let hub = tokio::spawn(hub.run(hub_rx, shutdown.clone()));
         let slots = Arc::new(Semaphore::new(self.config.max_clients));
         let sessions = TaskTracker::new();
         let ids = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -129,6 +143,10 @@ impl Server {
 
         acceptors.wait().await;
         let _ = hub.await;
+        if let Some(writer) = history_writer {
+            // The hub is gone, so this only waits for the last writes.
+            let _ = writer.await;
+        }
         sessions.close();
         let grace = self.config.flush_timeout + Duration::from_secs(2);
         if timeout(grace, sessions.wait()).await.is_err() {

@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use relayirc_server::accounts::{AccountStore, password_problem};
+use relayirc_server::history::parse_retention;
 use relayirc_server::{Config, Server, database, tls};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -66,6 +67,17 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     db: Option<PathBuf>,
 
+    /// How long channels keep messages for logged-in members who are away: from
+    /// 1m to 7d, or off. Channel operators can change it with mode +H. Needs
+    /// --db
+    #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history)]
+    history: History,
+
+    /// Delete kept messages as soon as every member has received them. Channel
+    /// operators can change it with mode +D
+    #[arg(long)]
+    history_until_seen: bool,
+
     /// Maximum simultaneous connections
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
     max_clients: u32,
@@ -85,6 +97,16 @@ struct Args {
     /// Seconds a pinged client has to respond
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=86_400))]
     pong_timeout: u64,
+}
+
+/// `None` is off. An alias, because clap gives `Option` fields another meaning.
+type History = std::option::Option<Duration>;
+
+fn parse_history(text: &str) -> Result<History> {
+    match text {
+        "off" => Ok(None),
+        _ => parse_retention(text).map(Some),
+    }
 }
 
 #[derive(Subcommand)]
@@ -124,6 +146,8 @@ impl Args {
             network: self.network.clone(),
             motd: motd.lines().map(str::to_owned).collect(),
             password: self.password.clone().filter(|p| !p.is_empty()),
+            history: self.history,
+            history_until_seen: self.history_until_seen,
             max_clients: self.max_clients as usize,
             rate: self.rate.into(),
             burst: self.burst.into(),

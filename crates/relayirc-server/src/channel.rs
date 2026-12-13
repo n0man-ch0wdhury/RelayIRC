@@ -1,6 +1,7 @@
 //! Channel state and the rules that depend only on it.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use relayirc_proto::irc_lower;
 
@@ -51,6 +52,8 @@ pub struct Modes {
     pub no_external: bool,
     /// `+t`: only operators may change the topic.
     pub topic_lock: bool,
+    /// `+D`: kept messages are deleted once every member has them.
+    pub until_seen: bool,
 }
 
 impl Modes {
@@ -70,6 +73,7 @@ impl std::fmt::Display for Modes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("+")?;
         for (set, letter) in [
+            (self.until_seen, "D"),
             (self.invite_only, "i"),
             (self.moderated, "m"),
             (self.no_external, "n"),
@@ -96,6 +100,8 @@ pub struct Channel {
     pub created_at: i64,
     pub topic: Option<Topic>,
     pub modes: Modes,
+    /// `+H`: how long messages are kept for members who are away.
+    pub retention: Option<Duration>,
     pub bans: Vec<Ban>,
     pub members: BTreeMap<ClientId, Member>,
     /// Clients with an unused invitation.
@@ -113,7 +119,9 @@ impl Channel {
                 moderated: false,
                 no_external: true,
                 topic_lock: true,
+                until_seen: false,
             },
+            retention: None,
             bans: Vec::new(),
             members: BTreeMap::new(),
             invited: HashSet::new(),

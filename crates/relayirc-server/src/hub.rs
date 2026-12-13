@@ -9,6 +9,7 @@
 
 mod accounts;
 mod channels;
+mod history;
 mod messaging;
 mod queries;
 mod registration;
@@ -31,6 +32,7 @@ use tracing::{debug, info, warn};
 use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
+use crate::history::{History, MessageId};
 use crate::session::{Close, Peer};
 
 pub type ClientId = u64;
@@ -81,16 +83,18 @@ struct Caps {
     server_time: bool,
     echo_message: bool,
     multi_prefix: bool,
+    batch: bool,
     sasl: bool,
     account_registration: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "message-tags",
         "server-time",
         "echo-message",
         "multi-prefix",
+        "batch",
         "sasl",
         "draft/account-registration",
     ];
@@ -106,6 +110,7 @@ impl Caps {
             "server-time" => Some(&mut self.server_time),
             "echo-message" => Some(&mut self.echo_message),
             "multi-prefix" => Some(&mut self.multi_prefix),
+            "batch" => Some(&mut self.batch),
             "sasl" => Some(&mut self.sasl),
             "draft/account-registration" => Some(&mut self.account_registration),
             _ => None,
@@ -144,6 +149,11 @@ struct Client {
     channels: HashSet<String>,
     /// Keys of channels holding an unused invitation for this client.
     invites: HashSet<String>,
+    /// The newest message this client has certainly received, judging by what
+    /// it has sent since.
+    confirmed: MessageId,
+    /// Keys of channels whose missed messages were sent but not yet confirmed.
+    replayed: HashSet<String>,
     connected: Instant,
     signed_on: i64,
     last_spoke: Instant,
@@ -173,6 +183,8 @@ impl Client {
             tags_enabled: new.tags_enabled,
             channels: HashSet::new(),
             invites: HashSet::new(),
+            confirmed: 0,
+            replayed: HashSet::new(),
             connected: now,
             signed_on: 0,
             last_spoke: now,
@@ -204,15 +216,17 @@ impl Client {
 /// then shared; clients differ only in which tags they accept.
 struct Relay {
     body: String,
-    /// Client-only tags to pass on, already encoded.
-    client_tags: String,
+    /// Tags for clients with `message-tags`: the message ID, and client-only
+    /// tags to pass on. Already encoded.
+    tags: String,
     time: DateTime<Utc>,
     /// Indexed by `server_time + 2 * message_tags`.
     cache: [Option<Bytes>; 4],
 }
 
 impl Relay {
-    fn new(message: &Message, client_tags: &[Tag]) -> Option<Self> {
+    /// `id` is given for messages that clients may want to refer to.
+    fn new(message: &Message, client_tags: &[Tag], id: Option<MessageId>) -> Option<Self> {
         let body = match message.encode_body() {
             Ok(body) => body,
             Err(error) => {
@@ -220,7 +234,7 @@ impl Relay {
                 return None;
             }
         };
-        let mut encoded = String::new();
+        let mut encoded = id.map(|id| format!("msgid={id}")).unwrap_or_default();
         for tag in client_tags {
             let rollback = encoded.len();
             if !encoded.is_empty() {
@@ -232,14 +246,16 @@ impl Relay {
         }
         Some(Self {
             body,
-            client_tags: encoded,
-            time: Utc::now(),
+            tags: encoded,
+            time: id
+                .and_then(DateTime::from_timestamp_micros)
+                .unwrap_or_else(Utc::now),
             cache: [const { None }; 4],
         })
     }
 
     fn for_caps(&mut self, caps: Caps) -> Bytes {
-        let with_tags = caps.message_tags && !self.client_tags.is_empty();
+        let with_tags = caps.message_tags && !self.tags.is_empty();
         let slot = usize::from(caps.server_time) + 2 * usize::from(with_tags);
         self.cache[slot]
             .get_or_insert_with(|| {
@@ -249,7 +265,7 @@ impl Relay {
                     tags.push(format!("time={time}"));
                 }
                 if with_tags {
-                    tags.push(self.client_tags.clone());
+                    tags.push(self.tags.clone());
                 }
                 Bytes::from(if tags.is_empty() {
                     self.body.clone()
@@ -304,6 +320,9 @@ pub struct Hub {
     channels: HashMap<String, Channel>,
     /// `None` if the server runs without a database.
     accounts: Option<Accounts>,
+    history: Option<History>,
+    /// The last message ID given out.
+    last_message: MessageId,
     /// Recent login and registration attempts by network.
     attempts: HashMap<String, accounts::Attempts>,
     /// Clients whose SendQ overflowed during the current event.
@@ -319,6 +338,8 @@ impl Hub {
             nicks: HashMap::new(),
             channels: HashMap::new(),
             accounts,
+            history: None,
+            last_message: 0,
             attempts: HashMap::new(),
             overflowed: Vec::new(),
         }
@@ -337,6 +358,7 @@ impl Hub {
                 _ = sweep.tick() => {
                     self.drop_unregistered();
                     self.forget_attempts();
+                    self.sweep_history();
                 }
                 event = events.recv() => match event {
                     Some(event) => self.handle(event),
@@ -372,6 +394,7 @@ impl Hub {
             return;
         };
         let registered = client.registered;
+        self.confirm_received(id);
         let command = message.command.to_ascii_uppercase();
         let args = &message.params;
         match command.as_str() {
@@ -440,7 +463,7 @@ impl Hub {
 
     /// Sends one message to several clients.
     fn broadcast(&mut self, targets: impl IntoIterator<Item = ClientId>, message: &Message) {
-        if let Some(mut relay) = Relay::new(message, &[]) {
+        if let Some(mut relay) = Relay::new(message, &[], None) {
             self.relay(targets, &mut relay);
         }
     }
@@ -596,6 +619,7 @@ impl Hub {
     /// Removes a client entirely, tells its peers, and closes its connection.
     fn remove(&mut self, id: ClientId, reason: &str, drain: bool) {
         let peers = self.peers(id);
+        self.save_position(id);
         let Some(client) = self.clients.remove(&id) else {
             return;
         };
@@ -648,6 +672,11 @@ impl Hub {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
             self.server_notice(id, "Server shutting down");
+            // What is queued will still be delivered.
+            if self.clients.get(&id).is_some_and(|c| !c.overflowed) {
+                self.confirm_received(id);
+            }
+            self.save_position(id);
         }
         for client in self.clients.into_values() {
             client.close.send_replace(Some(Close {
