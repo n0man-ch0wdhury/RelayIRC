@@ -24,11 +24,21 @@ const WANTED_CAPS: [&str; 5] = [
     "batch",
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 20] = [
     ("/help", "", "show this list"),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel>", "join a channel"),
     ("/kick", "[#channel] <nick> [reason]", "remove someone"),
+    (
+        "/kill",
+        "<nick> [reason]",
+        "disconnect someone from the server",
+    ),
+    (
+        "/kline",
+        "[[time] <nick|address> [reason]]",
+        "ban from the server, or list such bans",
+    ),
     ("/list", "", "list channels"),
     ("/me", "<action>", "describe an action"),
     ("/mode", "[target] [modes] [params]", "show or change modes"),
@@ -53,6 +63,7 @@ const COMMANDS: [(&str, &str, &str); 17] = [
         "create an account for your nickname",
     ),
     ("/topic", "[#channel] [text]", "show or change the topic"),
+    ("/unkline", "<address>", "lift a server ban"),
     ("/whois", "<nick>", "look someone up"),
 ];
 
@@ -674,6 +685,10 @@ impl App {
                 self.refused |= arg(0).starts_with("Replaced by");
                 // The password we have is no longer right.
                 self.refused |= arg(0) == "Password changed";
+                // A moderator's decision is not to be undone by a timer.
+                self.refused |= ["Killed by", "Banned"]
+                    .iter()
+                    .any(|r| arg(0).starts_with(r));
                 self.note(0, LineKind::Error, arg(0));
             }
             _ => self.info(
@@ -967,8 +982,9 @@ impl App {
                 }
                 None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
             },
-            RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFWHOIS
-            | RPL_ENDOFWHO | RPL_ENDOFBANLIST | RPL_ENDOFMOTD => {}
+            RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_ENDOFSTATS | RPL_ENDOFAUTOOPLIST
+            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFWHOIS | RPL_ENDOFWHO | RPL_ENDOFBANLIST
+            | RPL_ENDOFMOTD => {}
             RPL_LIST => {
                 let text = format!("{} ({} users) {}", arg(1), arg(2), arg(3));
                 self.info(self.active, text);
@@ -1319,6 +1335,26 @@ impl App {
                 Message::new("PASSWD").trailing(args)
             }
             "/whois" if !first.is_empty() => Message::new("WHOIS").param(first),
+            "/kill" if !first.is_empty() => Message::new("KILL").param(first).trailing(after_first),
+            "/kline" if first.is_empty() => Message::new("STATS").param("k"),
+            "/kline" => {
+                // A nickname cannot start with a digit, and an address has
+                // more than digits and a unit.
+                let number = first.trim_end_matches(['m', 'h', 'd']);
+                let timed = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+                let mut message = Message::new("KLINE");
+                let mut rest = args;
+                if timed {
+                    message = message.param(first);
+                    rest = after_first;
+                }
+                let (target, reason) = split_word(rest);
+                if target.is_empty() {
+                    return self.usage("/kline");
+                }
+                message.param(target).trailing(reason)
+            }
+            "/unkline" if !first.is_empty() => Message::new("UNKLINE").param(first),
             "/list" => Message::new("LIST"),
             known if COMMANDS.iter().any(|c| c.0 == known) => return self.usage(known),
             unknown => {
@@ -1670,6 +1706,20 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_or_ban_stops_reconnecting() {
+        for (reason, refused) in [
+            ("Killed by root: spam", true),
+            ("Banned", true),
+            ("Quit: Banned", false),
+            ("Ping timeout", false),
+        ] {
+            let mut app = joined();
+            feed(&mut app, &format!("ERROR :{reason}"));
+            assert_eq!(app.refused, refused, "{reason}");
+        }
+    }
+
+    #[test]
     fn slash_commands() {
         let mut app = joined();
         for (input, expected) in [
@@ -1687,6 +1737,12 @@ mod tests {
             ("/mode +o bob", "MODE #c +o bob"),
             ("/mode #d +i", "MODE #d +i"),
             ("/invite bob", "INVITE bob #c"),
+            ("/kill bob bad manners", "KILL bob :bad manners"),
+            ("/kline", "STATS k"),
+            ("/kline bob", "KLINE bob :"),
+            ("/kline 2h bob go away", "KLINE 2h bob :go away"),
+            ("/kline 10.0.0.0/8 x", "KLINE 10.0.0.0/8 :x"),
+            ("/unkline 10.0.0.0/8", "UNKLINE 10.0.0.0/8"),
             ("/msg #d hi there", "PRIVMSG #d :hi there"),
             ("/me waves", "PRIVMSG #c :\u{1}ACTION waves\u{1}"),
             ("hello all", "PRIVMSG #c :hello all"),
@@ -1696,7 +1752,14 @@ mod tests {
             assert_eq!(enter(&mut app, input), [expected], "{input}");
         }
         assert!(app.should_quit);
-        for input in ["/bogus", "/join", "/kick", "/kick :x y"] {
+        for input in [
+            "/bogus",
+            "/join",
+            "/kick",
+            "/kick :x y",
+            "/kill",
+            "/kline 5",
+        ] {
             assert!(enter(&mut app, input).is_empty(), "{input}");
             assert_eq!(last(&app, 1).kind, LineKind::Error, "{input}");
         }
