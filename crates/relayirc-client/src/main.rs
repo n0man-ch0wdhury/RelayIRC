@@ -46,6 +46,10 @@ struct Args {
     #[arg(short, long = "channel", value_name = "CHANNEL")]
     channels: Vec<String>,
 
+    /// Hide what this person writes; may be repeated
+    #[arg(long = "ignore", value_name = "NICK")]
+    ignored: Vec<String>,
+
     /// Connect with TLS
     #[arg(long)]
     tls: bool,
@@ -134,6 +138,7 @@ async fn main() -> Result<()> {
         login,
         private,
         channels,
+        ignored: args.ignored,
     };
     let app = App::new(&target.address.host, &identity);
 
