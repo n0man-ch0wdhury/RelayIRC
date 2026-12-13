@@ -189,8 +189,14 @@ fn handle(app: &mut App, link: &mut Link, event: LinkEvent) {
         LinkEvent::Connected => return app.on_reconnected(),
         LinkEvent::Failed(reason) => app.on_link(reason),
     }
-    let delay = link.retry_later().as_secs_f64().ceil();
-    app.on_link(format!("Reconnecting in {delay} seconds"));
+    if app.refused {
+        // Trying again would only be refused again.
+        link.give_up();
+        app.on_link("Not reconnecting. /reconnect to try anyway");
+    } else {
+        let delay = link.retry_later().as_secs_f64().ceil();
+        app.on_link(format!("Reconnecting in {delay} seconds"));
+    }
 }
 
 /// Resolves on SIGTERM or SIGHUP, so that the terminal is restored on the way

@@ -241,6 +241,8 @@ pub struct App {
     pub input: Input,
     pub connected: bool,
     pub should_quit: bool,
+    /// The server turned us away for good, as with a wrong password.
+    pub refused: bool,
     registered: bool,
     user: String,
     password: Option<String>,
@@ -274,6 +276,7 @@ impl App {
             input: Input::default(),
             connected: true,
             should_quit: false,
+            refused: false,
             registered: false,
             user: identity.user.clone(),
             password: identity.password.clone(),
@@ -424,6 +427,7 @@ impl App {
     /// Starts a new session on a new connection, keeping buffers and history.
     pub fn on_reconnected(&mut self) {
         self.connected = true;
+        self.refused = false;
         self.echo = false;
         self.offered_caps.clear();
         self.support = Support::default();
@@ -797,6 +801,10 @@ impl App {
             RPL_LIST => {
                 let text = format!("{} ({} users) {}", arg(1), arg(2), arg(3));
                 self.info(self.active, text);
+            }
+            ERR_PASSWDMISMATCH => {
+                self.refused = true;
+                self.error(rest.join(" "));
             }
             ERR_NICKNAMEINUSE if !self.registered => {
                 let taken = arg(1).to_owned();
@@ -1542,6 +1550,17 @@ mod tests {
         sent(&mut app);
         feed(&mut app, ":s 001 me :Welcome");
         assert!(sent(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_wrong_password_is_final_until_the_next_attempt() {
+        let mut app = app();
+        app.on_closed("gone");
+        app.on_reconnected();
+        feed(&mut app, ":s 464 me :Password incorrect");
+        assert!(app.refused);
+        app.on_reconnected();
+        assert!(!app.refused);
     }
 
     #[test]
