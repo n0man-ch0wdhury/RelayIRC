@@ -11,6 +11,8 @@ pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 const RECEIPT_REFRESH: Duration = Duration::from_secs(3600);
 /// Messages or targets per `CHATHISTORY` command.
 pub(super) const MAX_PAGE: usize = 100;
+/// Messages per channel for a device that joins others.
+const RECENT: usize = 50;
 
 impl Hub {
     /// Enables history. `newest` is the highest message ID in use.
@@ -173,6 +175,17 @@ impl Hub {
     /// Makes a logged-in client's account a reader of a channel it is in. If it
     /// already was, sends what it has missed, unless it will ask for that.
     pub(super) fn replay_missed(&mut self, id: ClientId, key: &str) {
+        self.replay(id, key, 0);
+    }
+
+    /// Sends a new device the latest messages. Others of the account's devices
+    /// have received them, but nobody knows whether this one has.
+    pub(super) fn replay_recent(&mut self, id: ClientId, key: &str) {
+        self.replay(id, key, RECENT);
+    }
+
+    /// Sends at least the given number of messages, if there are as many.
+    fn replay(&mut self, id: ClientId, key: &str, at_least: usize) {
         let now = self.next_message_id();
         let Some(account) = self.account_of(id).map(irc_lower) else {
             return;
@@ -188,7 +201,14 @@ impl Hub {
         client.unfetched.remove(key);
         client.replayed.remove(key);
         history.add_reader(key, &account, now);
-        let missed = history.missed(key, &account, now);
+        let mut missed = history.missed(key, &account, now);
+        // Both are the end of the same list.
+        if missed.len() < at_least
+            && !client.caps.chathistory
+            && let Some(page) = history.page(key, &account, Selection::Latest(None), at_least, now)
+        {
+            missed = page.entries;
+        }
         if missed.is_empty() {
             return;
         }

@@ -1498,6 +1498,31 @@ async fn clients_can_ask_for_earlier_messages() {
 }
 
 #[tokio::test]
+async fn another_device_gets_what_the_first_has_received() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut laptop = Client::create_account(&server, "alice").await;
+    laptop.send("JOIN #c").await;
+    laptop.until("366").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    for n in 1..=60 {
+        bob.send(&format!("PRIVMSG #c :{n}")).await;
+    }
+    bob.pending().await;
+    laptop.pending().await;
+    laptop.confirm().await;
+    laptop.send("PRIVMSG #c :mine").await;
+    laptop.pending().await;
+
+    let mut phone = Client::device(&server, "alice", "alice").await;
+    phone.until("366").await;
+    let seen = phone.pending().await;
+    let seen = texts(&seen);
+    assert_eq!(seen.len(), 50);
+    assert!(seen[0].ends_with(" 12") && seen[49].ends_with(" mine"));
+}
+
+#[tokio::test]
 async fn messages_not_asked_for_still_count_as_missed() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;

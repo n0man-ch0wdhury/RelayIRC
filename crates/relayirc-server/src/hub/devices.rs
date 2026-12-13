@@ -111,7 +111,12 @@ impl Hub {
         }
         let mut keys: Vec<String> = user.channels.iter().cloned().collect();
         keys.sort_unstable();
+        let devices = user.devices.clone();
         self.send(id, reply);
+        // What these have received has not been missed.
+        for device in devices {
+            self.save_position(device);
+        }
         for key in keys {
             // One reply per channel, as there can be as many as 50.
             let mut reply = self.reply(id);
@@ -120,7 +125,7 @@ impl Hub {
             }
             self.add_channel_state(&mut reply, id, &key);
             self.send(id, reply);
-            self.replay_missed(id, &key);
+            self.replay_recent(id, &key);
         }
     }
 
