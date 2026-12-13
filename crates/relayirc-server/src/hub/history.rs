@@ -207,20 +207,14 @@ impl Hub {
         self.request_receipt(id);
     }
 
-    /// Ends an account's interest in a channel, unless it is also there under
-    /// another name.
+    /// Ends an account's interest in a channel.
     pub(super) fn stop_reading(&mut self, id: UserId, key: &str) {
         let user = self.users.get(&id);
         let Some(account) = user.and_then(|u| u.account.as_deref()) else {
             return;
         };
-        let account = irc_lower(account);
-        let elsewhere = self.channels.get(key).is_some_and(|channel| {
-            let mut others = channel.members.keys().filter(|&&member| member != id);
-            others.any(|member| self.users.get(member).is_some_and(|u| u.owns(&account)))
-        });
-        if !elsewhere && let Some(history) = &mut self.history {
-            history.remove_reader(key, &account);
+        if let Some(history) = &mut self.history {
+            history.remove_reader(key, &irc_lower(account));
         }
     }
 }

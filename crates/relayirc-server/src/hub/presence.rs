@@ -52,18 +52,26 @@ impl Hub {
 
     /// Announces a new member. With `extended-join`, that includes the account
     /// and the real name.
-    pub(super) fn announce_join(&mut self, id: UserId, key: &str, name: &str) {
-        let Some(user) = self.users.get(&id) else {
+    pub(super) fn announce_join(&mut self, id: UserId, key: &str) {
+        let Some((join, extended)) = self.join_messages(id, key) else {
             return;
         };
-        let join = Message::new("JOIN").from(user.prefix()).param(name);
-        let account = user.account.as_deref().unwrap_or("*");
-        let extended = join.clone().param(account).trailing(&user.realname);
         let members = self.audience(key);
         let audience = self.with_cap(members.iter().copied(), |caps| !caps.extended_join);
         self.broadcast(audience, &join);
         let audience = self.with_cap(members, |caps| caps.extended_join);
         self.broadcast(audience, &extended);
+    }
+
+    /// A user's `JOIN`, without and with `extended-join`.
+    pub(super) fn join_messages(&self, id: UserId, key: &str) -> Option<(Message, Message)> {
+        let (user, channel) = (self.users.get(&id)?, self.channels.get(key)?);
+        let join = Message::new("JOIN")
+            .from(user.prefix())
+            .param(&channel.name);
+        let account = user.account.as_deref().unwrap_or("*");
+        let extended = join.clone().param(account).trailing(&user.realname);
+        Some((join, extended))
     }
 
     /// Tells those who asked for it that a user has logged in.

@@ -188,14 +188,16 @@ impl Hub {
             Outcome::LoggedIn(name) => {
                 self.metrics.logins.add(1);
                 self.forgive_attempt(id);
-                self.log_in(id, name);
+                self.confirm_login(id, &name);
                 self.error(id, RPL_SASLSUCCESS, &[], "Login successful");
+                self.log_in(id, name);
             }
             Outcome::WrongPassword => self.login_failed(id, "Wrong account name or password"),
             Outcome::LoginFailed => self.login_failed(id, "Login is temporarily unavailable"),
             Outcome::Registered(name) => {
                 self.metrics.accounts_created.add(1);
                 self.account_command_done(id, "REGISTER", "SUCCESS", &name, "Account created");
+                self.confirm_login(id, &name);
                 self.log_in(id, name);
             }
             Outcome::PasswordConfirmed(name) => {
@@ -232,21 +234,36 @@ impl Hub {
         self.try_register(id);
     }
 
-    fn log_in(&mut self, id: ClientId, name: String) {
+    fn confirm_login(&mut self, id: ClientId, name: &str) {
         let hostmask = self.hostmask(id);
         info!(id, account = name, "logged in");
         let text = format!("You are now logged in as {name}");
-        self.error(id, RPL_LOGGEDIN, &[&hostmask, &name], &text);
-        if let Some(user) = self.identity_mut(id) {
-            user.account = Some(name);
-            let channels: Vec<String> = user.channels.iter().cloned().collect();
-            for key in channels {
-                self.restore_standing(id, &key);
-                self.replay_missed(id, &key);
-            }
+        self.error(id, RPL_LOGGEDIN, &[&hostmask, name], &text);
+    }
+
+    fn log_in(&mut self, id: ClientId, name: String) {
+        let online = self.online_as(&name);
+        let (Some(own), Some(user)) = (self.user_id(id), self.identity_mut(id)) else {
+            return;
+        };
+        if user.registered
+            && let Some(online) = online
+        {
+            return self.merge(id, online);
+        }
+        let key = irc_lower(&name);
+        user.account = Some(name);
+        if !user.registered {
+            // `try_register` does the rest.
+            return;
+        }
+        let channels: Vec<String> = user.channels.iter().cloned().collect();
+        self.online.insert(key, own);
+        for key in channels {
+            self.restore_standing(id, &key);
+            self.replay_missed(id, &key);
         }
         self.announce_login(id);
-        // During registration this waits until after the welcome.
         self.grant_operator(id);
     }
 

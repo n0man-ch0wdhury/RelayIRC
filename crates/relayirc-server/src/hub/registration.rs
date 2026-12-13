@@ -139,8 +139,18 @@ impl Hub {
             return;
         };
         let owns = user.owns(&key);
-        // Before registration a login may still follow, so `try_register` checks.
-        let reserved = user.registered && !owns && self.is_account(nick);
+        let is_account = self.is_account(nick);
+        if !user.registered && is_account {
+            // Perhaps another device of its owner, who may log in only after
+            // this. So the nickname is not taken yet, and `try_register` checks.
+            if let Some(user) = self.users.get_mut(&own)
+                && let Some(old) = user.nick.replace(nick.clone())
+            {
+                self.release_nick(own, &old);
+            }
+            return self.try_register(id);
+        }
+        let reserved = !owns && is_account;
         // Holding the key already means this is only a change of case.
         let holder = self.nicks.get(&key).copied().filter(|&h| h != own);
         match holder {
@@ -215,15 +225,25 @@ impl Hub {
             return self.remove(id, "Bad password", true);
         }
         let own = client.user;
-        if let Some(nick) = user.nick.clone()
-            && !user.owns(&irc_lower(&nick))
-            && self.is_account(&nick)
-        {
+        if let Some(online) = user.account.as_deref().and_then(|a| self.online_as(a)) {
+            return self.attach(id, online);
+        }
+        let nick = user.nick().to_owned();
+        let key = irc_lower(&nick);
+        let account = user.account.as_deref().map(irc_lower);
+        if account.as_ref() != Some(&key) && self.is_account(&nick) {
             self.release_nick(own, &nick);
             if let Some(user) = self.users.get_mut(&own) {
                 user.nick = None;
             }
             return self.nick_unavailable(id, &nick, true);
+        }
+        // An account's nickname is taken only now.
+        if let Some(holder) = self.nicks.insert(key, own).filter(|&h| h != own) {
+            self.disconnect_user(holder, "Replaced by the account owner");
+        }
+        if let Some(account) = account {
+            self.online.insert(account, own);
         }
         let Some(user) = self.users.get_mut(&own) else {
             return;
@@ -234,10 +254,11 @@ impl Hub {
         self.registered += 1;
         info!(id, client = user.prefix().to_string(), "registered");
         self.welcome(id);
+        self.send_motd(id);
         self.grant_operator(id);
     }
 
-    fn welcome(&mut self, id: ClientId) {
+    pub(super) fn welcome(&mut self, id: ClientId) {
         let hostmask = self.hostmask(id);
 
         let Config {
@@ -304,17 +325,18 @@ impl Hub {
             let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
             reply.numeric(RPL_ISUPPORT, &tokens, Some("are supported by this server"));
         }
-        self.add_motd(&mut reply);
         self.send(id, reply);
     }
 
-    pub(super) fn add_motd(&self, reply: &mut Reply) {
+    pub(super) fn send_motd(&mut self, id: ClientId) {
+        let mut reply = self.reply(id);
         let title = format!("- {} Message of the day -", self.config.server_name);
         reply.numeric(RPL_MOTDSTART, &[], Some(&title));
         for line in &self.config.motd {
             reply.numeric(RPL_MOTD, &[], Some(&format!("- {line}")));
         }
         reply.numeric(RPL_ENDOFMOTD, &[], Some("End of /MOTD command."));
+        self.send(id, reply);
     }
 }
 

@@ -9,6 +9,7 @@
 
 mod accounts;
 mod channels;
+mod devices;
 mod history;
 mod messaging;
 mod operators;
@@ -400,6 +401,8 @@ pub struct Hub {
     users: HashMap<UserId, User>,
     /// Case-folded nickname to holder. Includes users still registering.
     nicks: HashMap<String, UserId>,
+    /// Case-folded account name to the registered user logged in to it.
+    online: HashMap<String, UserId>,
     /// Case-folded name to channel. Every channel has at least one member.
     channels: HashMap<String, Channel>,
     /// `None` if the server runs without a database.
@@ -426,6 +429,7 @@ impl Hub {
             clients: HashMap::new(),
             users: HashMap::new(),
             nicks: HashMap::new(),
+            online: HashMap::new(),
             channels: HashMap::new(),
             accounts,
             history: None,
@@ -542,9 +546,7 @@ impl Hub {
             "CHATHISTORY" => self.chathistory(id, args),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {
-                let mut reply = self.reply(id);
-                self.add_motd(&mut reply);
-                self.send(id, reply);
+                self.send_motd(id);
             }
             _ => self.error(id, ERR_UNKNOWNCOMMAND, &[&command], "Unknown command"),
         }
@@ -814,6 +816,11 @@ impl Hub {
         };
         if let Some(nick) = &user.nick {
             self.release_nick(id, nick);
+        }
+        if let Some(account) = &user.account
+            && self.online_as(account) == Some(id)
+        {
+            self.online.remove(&irc_lower(account));
         }
         for key in &user.invites {
             if let Some(channel) = self.channels.get_mut(key) {

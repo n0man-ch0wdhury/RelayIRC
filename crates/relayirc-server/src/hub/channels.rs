@@ -85,17 +85,25 @@ impl Hub {
         };
         channel.members.insert(own, member);
         channel.invited.remove(&own);
-        let name = channel.name.clone();
 
-        self.announce_join(own, &key, &name);
+        self.announce_join(own, &key);
         self.announce_if_away(own, &key);
-        let mut reply = self.reply(id);
-        if self.channels[&key].topic.is_some() {
-            self.add_topic(&mut reply, &key);
+        for device in self.devices([&own]) {
+            let mut reply = self.reply(device);
+            self.add_channel_state(&mut reply, device, &key);
+            self.send(device, reply);
+            self.replay_missed(device, &key);
         }
-        self.add_names(&mut reply, id, &name);
-        self.send(id, reply);
-        self.replay_missed(id, &key);
+    }
+
+    /// Appends what comes after a `JOIN`: the topic, if any, and the members.
+    pub(super) fn add_channel_state(&self, reply: &mut Reply, id: ClientId, key: &str) {
+        if let Some(channel) = self.channels.get(key) {
+            if channel.topic.is_some() {
+                self.add_topic(reply, key);
+            }
+            self.add_names(reply, id, &channel.name);
+        }
     }
 
     pub(super) fn part(&mut self, id: ClientId, args: &[String]) {

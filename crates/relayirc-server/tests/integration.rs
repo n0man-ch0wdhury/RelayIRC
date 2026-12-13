@@ -1077,16 +1077,143 @@ async fn account_nicknames_are_reserved() {
     assert_eq!(alice.ask("NICK alice").await.command, "NICK");
 }
 
+// --- Several devices ----------------------------------------------------------
+
+impl Client {
+    /// Connects and logs in as a standard client does, sending `NICK` first.
+    async fn device(server: &TestServer, account: &str, nick: &str) -> Self {
+        let mut client = Self::connect(server).await;
+        client.ask("CAP REQ :sasl").await;
+        client.send(&format!("NICK {nick}\r\nUSER d 0 * :d")).await;
+        assert_eq!(client.login(account, "password").await, "903");
+        client.send("CAP END").await;
+        client
+    }
+}
+
+/// Everything a client has received, in short.
+fn summary(messages: &[Message]) -> Vec<String> {
+    let line = |m: &Message| format!("{} {}", m.command, m.params.join(" "));
+    messages.iter().map(line).collect()
+}
+
 #[tokio::test]
-async fn logging_in_takes_the_nickname_back_from_an_old_session() {
+async fn devices_of_an_account_are_one_user() {
     let dir = tempfile::tempdir().unwrap();
     let server = start_with_accounts(&dir).await;
-    let mut old = Client::create_account(&server, "alice").await;
-    let mut new = Client::register(&server, "alice_").await;
-    assert_eq!(new.ask("NICK alice").await.command, "433");
-    assert_eq!(new.login("alice", "password").await, "903");
-    assert_eq!(new.ask("NICK alice").await.params, ["alice"]);
-    assert_eq!(old.rest().await, ["ERROR :Replaced by the account owner"]);
+    let mut laptop = Client::create_account(&server, "alice").await;
+    laptop.send("JOIN #c\r\nTOPIC #c :hello").await;
+    laptop.until("TOPIC").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    laptop.until("JOIN").await;
+
+    // It gets the state of things, whatever nickname it asks for.
+    let mut phone = Client::device(&server, "alice", "phone").await;
+    assert_eq!(phone.recv().await.params[0], "alice");
+    let join = phone.until("JOIN").await;
+    assert_eq!((nick_of(&join), &*join.params[0]), ("alice", "#c"));
+    assert_eq!(phone.recv().await.params, ["alice", "#c", "hello"]);
+    assert_eq!(phone.until("353").await.params[3], "@alice bob");
+    phone.until("376").await;
+    assert!(bob.pending().await.is_empty(), "nothing has changed");
+
+    // What one device does happens on all of them.
+    bob.send("PRIVMSG #c :to all\r\nPRIVMSG alice :to you")
+        .await;
+    phone.send("JOIN #d\r\nNICK al").await;
+    for device in [&mut laptop, &mut phone] {
+        let mut seen = Vec::new();
+        while seen.last().is_none_or(|m: &Message| m.command != "NICK") || seen.len() < 6 {
+            seen.push(device.recv().await);
+        }
+        let mut seen = summary(&seen);
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "353 alice = #d @alice",
+                "366 alice #d End of /NAMES list",
+                "JOIN #d",
+                "NICK al",
+                "PRIVMSG #c to all",
+                "PRIVMSG alice to you",
+            ]
+        );
+    }
+    laptop.send("PART #d").await;
+    assert_eq!(phone.recv().await.command, "PART");
+    assert_eq!(laptop.recv().await.command, "PART");
+    assert_eq!(bob.recv().await.command, "NICK");
+
+    // Others notice only the last one leaving.
+    laptop.send("QUIT").await;
+    laptop.rest().await;
+    assert!(bob.pending().await.is_empty());
+    assert!(phone.pending().await.is_empty());
+    phone.send("QUIT :bye").await;
+    assert_eq!(bob.recv().await.params, ["Quit: bye"]);
+    let mut guest = Client::register(&server, "al").await;
+    assert_eq!(guest.ask("NICK alice").await.command, "433");
+}
+
+#[tokio::test]
+async fn a_guest_who_logs_in_becomes_another_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut laptop = Client::create_account(&server, "alice").await;
+    laptop.send("JOIN #a").await;
+    laptop.until("366").await;
+    let mut op = Client::join(&server, "op", "#open").await;
+    op.send("JOIN #closed\r\nMODE #closed +b alice!*@*").await;
+    op.until("MODE").await;
+    let mut phone = Client::join(&server, "alice_", "#open").await;
+    phone.send("JOIN #closed").await;
+    phone.until("366").await;
+    op.pending().await;
+
+    assert_eq!(phone.login("alice", "password").await, "903");
+    assert_eq!(
+        summary(&phone.pending().await),
+        [
+            "PART #closed",
+            "PART #open",
+            "NICK alice",
+            "JOIN #a",
+            "353 alice = #a @alice",
+            "366 alice #a End of /NAMES list",
+            "474 alice #closed Cannot join channel (+b)",
+            "JOIN #open",
+            "353 alice = #open alice @op",
+            "366 alice #open End of /NAMES list",
+        ]
+    );
+    assert_eq!(
+        summary(&op.pending().await),
+        ["QUIT Logged in", "JOIN #open"]
+    );
+    assert_eq!(laptop.until("JOIN").await.params, ["#open"]);
+}
+
+#[tokio::test]
+async fn an_account_has_a_limited_number_of_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut devices = vec![Client::create_account(&server, "alice").await];
+    for _ in 1..10 {
+        let mut device = Client::device(&server, "alice", "alice").await;
+        device.until("376").await;
+        devices.push(device);
+    }
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(guest.login("alice", "password").await, "903");
+    assert_eq!(guest.rest().await, ["ERROR :Too many devices"]);
+    let mut extra = Client::device(&server, "alice", "alice").await;
+    assert_eq!(extra.rest().await, ["ERROR :Too many devices"]);
+    devices.pop().unwrap().send("QUIT").await;
+    devices[0].pending().await;
+    sleep(Duration::from_millis(50)).await;
+    let mut device = Client::device(&server, "alice", "alice").await;
+    device.until("376").await;
 }
 
 #[tokio::test]
@@ -1138,6 +1265,7 @@ async fn changing_a_password_ends_other_sessions() {
     let success = alice.ask("PASSWD :new password").await;
     assert_eq!(success.command, "PASSWD");
     assert_eq!(success.params[..2], ["SUCCESS", "alice"]);
+    assert_eq!(other.recv().await.params, ["alice"], "now one user");
     assert_eq!(other.rest().await, ["ERROR :Password changed"]);
     assert!(alice.pending().await.is_empty(), "this session stays");
 
@@ -1733,15 +1861,17 @@ async fn registered_channels_belong_to_their_owner() {
     assert_eq!(other.ask("MODE #den -t").await.command, "482");
 
     // Logging in while already in the channel counts as well.
+    alice.send("QUIT").await;
+    alice.rest().await;
     let mut late = Client::connect(&server).await;
     late.ask("CAP REQ sasl").await;
     late.send("NICK late\r\nUSER u 0 * :u\r\nCAP END\r\nJOIN #den")
         .await;
     late.until("366").await;
     other.until("JOIN").await;
-    late.login("alice", "password").await;
-    late.until("903").await;
+    assert_eq!(late.login("alice", "password").await, "903");
     assert_eq!(other.recv().await.params, ["#den", "+o", "late"]);
+    assert_eq!(late.recv().await.params, ["#den", "+o", "late"]);
 
     assert_eq!(late.ask("MODE #den -r").await.params[1], "-r");
     late.send("PART #den").await;
