@@ -35,7 +35,9 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--server-name`, `--network` | `irc.relayirc.local`, `RelayIRC` | Names shown to clients |
 | `--motd` | a greeting | Message text, or `@FILE` to read a file |
 | `--password` | none | Required from every client; or set `RELAYIRC_PASSWORD` |
-| `--db` | none | SQLite file for accounts; without it, accounts are off |
+| `--db` | none | SQLite file for accounts and history; without it, both are off |
+| `--history` | `24h` | How long to keep messages: `1m` to `7d`, or `off` |
+| `--history-until-seen` | off | Delete kept messages once every member has them |
 | `--max-clients` | 1024 | Simultaneous connections |
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
 | `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
@@ -62,6 +64,27 @@ forgotten theirs, reset it on the server, which can keep running:
 ```
 
 A reset does not disconnect sessions that are already logged in.
+
+### Message history
+
+With `--db`, people who are logged in get the channel messages they missed when they come back, also after
+a server restart. Messages are kept for 24 hours unless `--history` says otherwise; 7 days is the maximum.
+With `--history-until-seen` they disappear sooner, as soon as everyone they are kept for has received them.
+
+Channel operators can choose for their own channel. This applies to new messages:
+
+| | |
+|---|---|
+| `/mode +H 12h` | Keep messages for 12 hours |
+| `/mode -H` | Keep nothing |
+| `/mode +D`, `/mode -D` | Delete messages once seen, or not |
+
+These settings return to the server's defaults when the channel empties or the server restarts.
+
+Messages are kept for accounts that joined the channel and did not leave it with `/part`. Guests get no
+history, and "everyone" does not include them. At most 500 messages per channel are kept. Private messages
+are never stored. Stored messages are not encrypted, and deleting them on the server does not remove them
+from the screens and logs of people who received them.
 
 ### TLS with a self-signed certificate
 
@@ -95,8 +118,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 Where the channel is optional, it defaults to the one on screen. `//text` sends a line starting with `/`.
 
 If the connection drops, the client reconnects by itself, waiting from 2 seconds up to 2 minutes between
-attempts. It returns to your channels and takes your nickname back when the server releases it. Messages
-sent while you were away are not recovered. It stops trying if the server rejects the server
+attempts. It returns to your channels and takes your nickname back when the server releases it. If you
+are logged in, you also get the channel messages you missed. It stops trying if the server rejects the server
 password, or if you log in to the same account elsewhere.
 
 | Key | |
@@ -168,7 +191,7 @@ is forbidden.
 
 ## Not included
 
-Message history, server-to-server links, and server operators.
+History for private messages, server-to-server links, and server operators.
 
 ## License
 

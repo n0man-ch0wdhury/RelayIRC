@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -23,7 +23,7 @@ one bounded queue, and it applies them one at a time. Consequences:
 - State is limited to one core. A message costs one serialization plus one queue push per recipient.
   Sharding by channel would be the next step, if that ever became the bottleneck.
 
-Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `messaging` and `queries`.
+Handlers are grouped under `hub/`: `registration`, `accounts`, `channels`, `history`, `messaging` and `queries`.
 
 ## Backpressure
 
@@ -103,6 +103,24 @@ downside is that people behind one address share the limit.
 
 When an owner's login replaces an older session, the RelayIRC client that lost out does not reconnect.
 Otherwise two clients with the same account would replace each other forever.
+
+## History
+
+The hub keeps history in memory and answers from there. A round trip to the database would let live
+messages overtake replayed ones. Every change also goes through a bounded queue to a thread that writes it
+to SQLite in batches. If the disk falls behind, the hub drops the write rather than wait, which only
+matters after a restart.
+
+For each channel there is a list of messages and, for each account, the ID of the last one received. IDs
+are the time in microseconds, adjusted to be unique, so they also order and date the messages.
+
+Being queued for a client does not mean a message arrived. A position therefore advances only when the
+client sends something later, as a dead connection cannot. Messages that were in flight at that moment are
+counted too early, so a few can be lost if the connection breaks just then. In the other direction,
+messages may be repeated, and the client drops those by ID.
+
+A sweep every few seconds deletes messages that have expired, and under `+D` those that every account has
+received. `secure_delete` makes SQLite overwrite them in the database file.
 
 ## Client reconnection
 
