@@ -18,7 +18,10 @@ impl Hub {
             return;
         };
         let accounts = self.accounts.is_some() && client.peer.private;
-        let offered = |name: &str| accounts || !Caps::needs_accounts(name);
+        let history = self.history.is_some();
+        let offered = |name: &str| {
+            (accounts || !Caps::needs_accounts(name)) && (history || name != "draft/chathistory")
+        };
         let subcommand = args.first().map(|s| s.to_ascii_uppercase());
         let answer = |nick: &str, kind: &str, list: String| {
             Message::new("CAP")
@@ -276,7 +279,18 @@ impl Hub {
                 "UTF8ONLY".into(),
                 "WHOX".into(),
             ],
+            if history {
+                vec![
+                    format!("CHATHISTORY={MAX_PAGE}"),
+                    "MSGREFTYPES=msgid,timestamp".into(),
+                ]
+            } else {
+                Vec::new()
+            },
         ] {
+            if tokens.is_empty() {
+                continue;
+            }
             let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
             reply.numeric(RPL_ISUPPORT, &tokens, Some("are supported by this server"));
         }

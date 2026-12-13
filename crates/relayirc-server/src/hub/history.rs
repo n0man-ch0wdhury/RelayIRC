@@ -3,12 +3,14 @@
 use relayirc_proto::PrefixRef;
 
 use super::*;
-use crate::history::{Entry, Settings, micros};
+use crate::history::{Entry, Position, Selection, Settings, micros};
 
 /// Clients are asked to confirm what they received at most this often.
 pub(super) const RECEIPT_INTERVAL: Duration = Duration::from_secs(1);
 /// And at least this often, even if there was nothing to receive.
 const RECEIPT_REFRESH: Duration = Duration::from_secs(3600);
+/// Messages or targets per `CHATHISTORY` command.
+pub(super) const MAX_PAGE: usize = 100;
 
 impl Hub {
     /// Enables history. `newest` is the highest message ID in use.
@@ -162,7 +164,7 @@ impl Hub {
     }
 
     /// Makes a logged-in client's account a reader of a channel it is in. If it
-    /// already was, sends what it has missed.
+    /// already was, sends what it has missed, unless it will ask for that.
     pub(super) fn replay_missed(&mut self, id: ClientId, key: &str) {
         let now = self.next_message_id();
         let (Some(history), Some(channel), Some(client)) = (
@@ -175,40 +177,24 @@ impl Hub {
         let Some(account) = client.account.as_deref().map(irc_lower) else {
             return;
         };
+        // Left over if the client has been here before.
+        client.unfetched.remove(key);
+        client.replayed.remove(key);
         history.add_reader(key, &account, now);
         let missed = history.missed(key, &account, now);
         if missed.is_empty() {
             return;
         }
 
-        let caps = client.caps;
-        // Unique, as nobody is sent the same message twice at once.
-        let batch = format!("history{}", missed[0].id);
-        let server = Prefix::server(&self.config.server_name);
-        let mut lines = String::new();
-        let mut push = |message: Message| match message.encode() {
-            Ok(line) => lines.push_str(&line),
-            Err(error) => warn!(%error, "dropped unencodable history"),
-        };
-        if caps.batch {
-            push(
-                Message::new("BATCH")
-                    .from(server.clone())
-                    .param(format!("+{batch}"))
-                    .param("chathistory")
-                    .param(&channel.name),
-            );
+        if client.caps.chathistory {
+            // It asks by itself. Until it has, these are not received.
+            let missed = missed.iter().map(|entry| entry.id).collect();
+            client.unfetched.insert(key.into(), missed);
+            client.replayed.insert(key.into(), MessageId::MAX);
+            return;
         }
-        for entry in missed {
-            push(replayed(entry, &channel.name, caps, &batch));
-        }
-        if caps.batch {
-            push(
-                Message::new("BATCH")
-                    .from(server)
-                    .param(format!("-{batch}")),
-            );
-        }
+        let server = &self.config.server_name;
+        let lines = batch(&missed, false, &channel.name, server, client.caps, now);
         client.replayed.insert(key.into(), now);
         self.deliver(id, lines.into());
         self.request_receipt(id);
@@ -227,6 +213,248 @@ impl Hub {
         if !elsewhere && let Some(history) = &mut self.history {
             history.remove_reader(key, &account);
         }
+    }
+}
+
+/// Lines that hand over stored messages. `id` is a new message ID, which makes
+/// the name of the batch unique.
+fn batch(
+    entries: &[&Entry],
+    end: bool,
+    channel: &str,
+    server: &str,
+    caps: Caps,
+    id: MessageId,
+) -> String {
+    let name = format!("history{id}");
+    let mut messages = Vec::new();
+    let marker = |sign: char| {
+        Message::new("BATCH")
+            .from(Prefix::server(server))
+            .param(format!("{sign}{name}"))
+    };
+    if caps.batch {
+        let mut start = marker('+').param("chathistory").param(channel);
+        if end && caps.message_tags {
+            start.tags.push(Tag::new("draft/chathistory-end", ""));
+        }
+        messages.push(start);
+    }
+    messages.extend(entries.iter().map(|e| replayed(e, channel, caps, &name)));
+    if caps.batch {
+        messages.push(marker('-'));
+    }
+    encode(&messages)
+}
+
+fn encode(messages: &[Message]) -> String {
+    let mut lines = String::new();
+    for message in messages {
+        match message.encode() {
+            Ok(line) => lines.push_str(&line),
+            Err(error) => warn!(%error, "dropped unencodable history"),
+        }
+    }
+    lines
+}
+
+/// Parses `msgid=...` or `timestamp=...`. The error is a code and a text.
+fn position(text: &str) -> Result<Position, (&'static str, &'static str)> {
+    match text.split_once('=') {
+        Some(("msgid", id)) => id
+            .parse()
+            .map(Position::message)
+            .map_err(|_| ("INVALID_PARAMS", "Invalid message ID")),
+        Some(("timestamp", time)) => DateTime::parse_from_rfc3339(time)
+            .map(|time| Position::time(time.timestamp_millis()))
+            .map_err(|_| ("INVALID_PARAMS", "Invalid timestamp")),
+        _ => Err(("INVALID_MSGREFTYPE", "Use msgid= or timestamp=")),
+    }
+}
+
+impl Hub {
+    /// Handles `CHATHISTORY`, following the draft IRCv3 specification.
+    pub(super) fn chathistory(&mut self, id: ClientId, args: &[String]) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        if !client.caps.chathistory {
+            let text = "Request the draft/chathistory capability first";
+            return self.error(id, ERR_UNKNOWNCOMMAND, &["CHATHISTORY"], text);
+        }
+        let subcommand = args.first().map_or("", String::as_str);
+        if let Err((code, context, text)) = self.answer_chathistory(id, args) {
+            // Both may be anything, and must not break the grammar.
+            let middle = |text: &str| {
+                let valid = !text.is_empty() && !text.starts_with(':') && !text.contains(' ');
+                if valid { text } else { "*" }.to_owned()
+            };
+            let mut fail = Message::new("FAIL")
+                .from(Prefix::server(&self.config.server_name))
+                .param("CHATHISTORY")
+                .param(code)
+                .param(middle(subcommand));
+            if let Some(context) = context {
+                fail = fail.param(middle(&context));
+            }
+            let mut reply = self.reply(id);
+            reply.message(&fail.trailing(text));
+            self.send(id, reply);
+        }
+    }
+
+    /// The error is a code, what it is about, and a text.
+    fn answer_chathistory(
+        &mut self,
+        id: ClientId,
+        args: &[String],
+    ) -> Result<(), (&'static str, Option<String>, &'static str)> {
+        let invalid = |text| ("INVALID_PARAMS", None, text);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (&subcommand, args) = args
+            .split_first()
+            .ok_or(invalid("Insufficient parameters"))?;
+        let subcommand = subcommand.to_ascii_uppercase();
+        let expected = match subcommand.as_str() {
+            "BEFORE" | "AFTER" | "LATEST" | "AROUND" | "TARGETS" => 3,
+            "BETWEEN" => 4,
+            _ => return Err(invalid("Unknown command")),
+        };
+        if args.len() < expected {
+            return Err(invalid("Insufficient parameters"));
+        }
+        if args.len() > expected {
+            return Err(invalid("Too many parameters"));
+        }
+        let limit = args[expected - 1].parse::<usize>().ok().filter(|&n| n > 0);
+        let limit = limit.ok_or(invalid("Invalid limit"))?.min(MAX_PAGE);
+        let at = |text: &str| {
+            position(text).map_err(|(code, reason)| (code, Some(text.to_owned()), reason))
+        };
+        if subcommand == "TARGETS" {
+            let range = Selection::Between(at(args[0])?, at(args[1])?);
+            self.send_targets(id, range, limit);
+            return Ok(());
+        }
+        let target = args[0];
+        let selection = match subcommand.as_str() {
+            "BEFORE" => Selection::Before(at(args[1])?),
+            "AFTER" => Selection::After(at(args[1])?),
+            "AROUND" => Selection::Around(at(args[1])?),
+            "BETWEEN" => Selection::Between(at(args[1])?, at(args[2])?),
+            _ if args[1] == "*" => Selection::Latest(None),
+            _ => Selection::Latest(Some(at(args[1])?)),
+        };
+        self.send_page(id, target, selection, limit).ok_or((
+            "INVALID_TARGET",
+            Some(target.to_owned()),
+            "Messages could not be retrieved",
+        ))
+    }
+
+    /// `None` if the client may not see any messages of this channel. Only
+    /// members may, as someone banned in their absence must not.
+    fn send_page(
+        &mut self,
+        id: ClientId,
+        target: &str,
+        selection: Selection,
+        limit: usize,
+    ) -> Option<()> {
+        let now = self.next_message_id();
+        let key = irc_lower(target);
+        let channel = self.channels.get(&key)?;
+        let client = self.clients.get_mut(&id)?;
+        if !client.channels.contains(&key) {
+            return None;
+        }
+        let account = irc_lower(client.account.as_deref()?);
+        let history = self.history.as_ref()?;
+        let page = history.page(&key, &account, selection, limit, now)?;
+        let server = &self.config.server_name;
+        let lines = batch(
+            &page.entries,
+            page.end,
+            &channel.name,
+            server,
+            client.caps,
+            now,
+        );
+
+        let mut complete = false;
+        if let Some(unfetched) = client.unfetched.get_mut(&key) {
+            for entry in &page.entries {
+                unfetched.remove(&entry.id);
+            }
+            complete = unfetched.is_empty();
+        }
+        if complete {
+            client.unfetched.remove(&key);
+            client.replayed.insert(key, now);
+        }
+        self.deliver(id, lines.into());
+        if complete {
+            self.request_receipt(id);
+        }
+        Some(())
+    }
+
+    /// Lists the client's channels whose newest message is within a range.
+    fn send_targets(&mut self, id: ClientId, range: Selection, limit: usize) {
+        let now = self.next_message_id();
+        let (Some(client), Some(history)) = (self.clients.get(&id), &self.history) else {
+            return;
+        };
+        let mut targets: Vec<(MessageId, &str)> = Vec::new();
+        if let Some(account) = client.account.as_deref().map(irc_lower) {
+            for key in &client.channels {
+                let newest = history
+                    .page(key, &account, Selection::Latest(None), 1, now)
+                    .and_then(|page| page.entries.last().map(|entry| entry.id));
+                if let (Some(newest), Some(channel)) = (newest, self.channels.get(key))
+                    && range.contains(newest)
+                {
+                    targets.push((newest, &channel.name));
+                }
+            }
+        }
+        targets.sort_unstable();
+        let end = targets.len() <= limit;
+        if range.is_backwards() {
+            targets.drain(..targets.len().saturating_sub(limit));
+        } else {
+            targets.truncate(limit);
+        }
+
+        let caps = client.caps;
+        let name = format!("targets{now}");
+        let from_server =
+            |command: &str| Message::new(command).from(Prefix::server(&self.config.server_name));
+        let mut messages = Vec::new();
+        if caps.batch {
+            let mut start = from_server("BATCH")
+                .param(format!("+{name}"))
+                .param("draft/chathistory-targets");
+            if end && caps.message_tags {
+                start.tags.push(Tag::new("draft/chathistory-end", ""));
+            }
+            messages.push(start);
+        }
+        for (newest, channel) in targets {
+            let time = DateTime::from_timestamp_micros(newest).unwrap_or_default();
+            let mut target = from_server("CHATHISTORY")
+                .param("TARGETS")
+                .param(channel)
+                .param(time.to_rfc3339_opts(SecondsFormat::Millis, true));
+            if caps.batch {
+                target.tags.push(Tag::new("batch", &name));
+            }
+            messages.push(target);
+        }
+        if caps.batch {
+            messages.push(from_server("BATCH").param(format!("-{name}")));
+        }
+        self.deliver(id, encode(&messages).into());
     }
 }
 
