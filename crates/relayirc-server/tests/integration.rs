@@ -1880,6 +1880,40 @@ async fn server_bans_disconnect_and_keep_out() {
     assert_eq!(back.ask("PING x").await.command, "PONG");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn operators_act_on_all_devices_of_a_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_operator(&dir).await;
+    let mut root = log_in(&server, "root").await;
+    root.until("381").await;
+    let mut account = Client::create_account(&server, "bad").await;
+    account.send("QUIT").await;
+    account.rest().await;
+
+    for (command, reason) in [
+        ("KILL bad :stop", "Killed by root: stop"),
+        ("KLINE bad :stop", "Banned: stop"),
+    ] {
+        let mut devices = Vec::new();
+        for address in ["127.7.0.1", "127.7.0.2"] {
+            let mut device = connect_from(&server, address).await;
+            device.ask("CAP REQ sasl").await;
+            device.send("NICK bad\r\nUSER b 0 * :b").await;
+            assert_eq!(device.login("bad", "password").await, "903");
+            device.send("CAP END").await;
+            device.until("376").await;
+            devices.push(device);
+        }
+        root.send(command).await;
+        for device in &mut devices {
+            assert_eq!(device.rest().await, [format!("ERROR :{reason}")]);
+        }
+    }
+    let text = "Banned 127.7.0.1, 127.7.0.2 permanently; disconnected 2";
+    assert_eq!(root.recv().await.params[1], text);
+}
+
 #[tokio::test]
 async fn registered_channels_belong_to_their_owner() {
     let dir = tempfile::tempdir().unwrap();

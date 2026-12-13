@@ -117,29 +117,34 @@ impl Hub {
         let Some(target) = args.first() else {
             return self.need_more_params(id, "KLINE");
         };
-        let user = self.find_user(target).and_then(|user| {
-            let device = self.users.get(&user)?.devices.first()?;
-            self.clients.get(device)
-        });
-        let network = match user {
-            Some(user) => Network::of(user.peer.address),
-            None => match Network::parse(target) {
-                Ok(network) => network,
+        // For a user, the network of each device.
+        let mut networks: Vec<Network> = Vec::new();
+        if let Some(user) = self.find_user(target) {
+            for device in self.devices([&user]) {
+                let network = self.clients.get(&device).map(|c| c.peer.address);
+                let network = network.map(Network::of);
+                networks.extend(network.filter(|n| !networks.contains(n)));
+            }
+        } else {
+            match Network::parse(target) {
+                Ok(network) => networks.push(network),
                 Err(error) => {
                     let text = format!("Cannot ban {target}: {error}");
                     return self.server_notice(id, &text);
                 }
-            },
-        };
+            }
+        }
+        let names: Vec<String> = networks.iter().map(Network::to_string).collect();
+        let names = names.join(", ");
         let covered: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, client)| network.contains(client.peer.address))
+            .filter(|(_, client)| networks.iter().any(|n| n.contains(client.peer.address)))
             .map(|(&id, _)| id)
             .collect();
         // Above all, this keeps operators from locking themselves out.
         if covered.iter().any(|&id| self.is_server_operator(id)) {
-            let text = format!("Cannot ban {network}: a server operator is connected from there");
+            let text = format!("Cannot ban {names}: a server operator is connected from there");
             return self.server_notice(id, &text);
         }
         let set_by = self.account_of(id).unwrap_or_default().to_owned();
@@ -155,16 +160,16 @@ impl Hub {
             expires: duration.map(|seconds| now + seconds),
         };
         let until = until(&ban);
-        if !registry.ban(network, ban) {
+        if !networks.iter().all(|&n| registry.ban(n, ban.clone())) {
             return self.server_notice(id, "Cannot ban: there are too many bans");
         }
         let by = self.hostmask(id);
-        info!(by, %network, until, reason, "server ban");
+        info!(by, networks = names, until, reason, "server ban");
         for &client in &covered {
             self.remove(client, &banned_text(reason), true);
         }
         let count = covered.len();
-        let text = format!("Banned {network} {until}; disconnected {count}");
+        let text = format!("Banned {names} {until}; disconnected {count}");
         self.server_notice(id, &text);
     }
 
