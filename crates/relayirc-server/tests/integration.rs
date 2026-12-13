@@ -996,3 +996,64 @@ async fn servers_without_a_database_offer_no_accounts() {
     assert_eq!(client.ask("AUTHENTICATE PLAIN").await.command, "904");
     assert_eq!(client.ask("REGISTER * * password").await.command, "FAIL");
 }
+
+#[tokio::test]
+async fn account_nicknames_are_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    alice.ask("NICK away").await;
+
+    let mut bob = Client::register(&server, "bob").await;
+    assert_eq!(bob.ask("NICK ALICE").await.command, "433");
+    let mut guest = Client::connect(&server).await;
+    guest.send("NICK alice\r\nUSER g 0 * :g").await;
+    let refusal = guest.recv().await;
+    assert_eq!(
+        (refusal.command.as_str(), refusal.params[1].as_str()),
+        ("433", "alice")
+    );
+    assert_eq!(guest.ask("NICK guest").await.command, "001");
+    assert_eq!(alice.ask("NICK alice").await.command, "NICK");
+}
+
+#[tokio::test]
+async fn logging_in_takes_the_nickname_back_from_an_old_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut old = Client::create_account(&server, "alice").await;
+    let mut new = Client::register(&server, "alice_").await;
+    assert_eq!(new.ask("NICK alice").await.command, "433");
+    assert_eq!(new.login("alice", "password").await, "903");
+    assert_eq!(new.ask("NICK alice").await.params, ["alice"]);
+    assert_eq!(old.rest().await, ["ERROR :Replaced by the account owner"]);
+}
+
+#[tokio::test]
+async fn a_reserved_nickname_does_not_use_up_the_server_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::new(Config {
+        password: Some("hunter2".into()),
+        ..config()
+    });
+    server.use_database(&dir.path().join("irc.db")).unwrap();
+    let server = launch(server, None).await;
+    let mut alice = Client::connect(&server).await;
+    alice
+        .send("PASS hunter2\r\nNICK alice\r\nUSER a 0 * :a")
+        .await;
+    alice.until("376").await;
+    assert_eq!(
+        alice.ask("REGISTER * * password").await.params[0],
+        "SUCCESS"
+    );
+    alice.send("QUIT").await;
+    alice.rest().await;
+
+    let mut guest = Client::connect(&server).await;
+    guest
+        .send("PASS hunter2\r\nNICK alice\r\nUSER g 0 * :g")
+        .await;
+    assert_eq!(guest.recv().await.command, "433");
+    assert_eq!(guest.ask("NICK guest").await.command, "001");
+}

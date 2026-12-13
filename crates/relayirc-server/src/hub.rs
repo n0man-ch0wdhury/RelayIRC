@@ -190,6 +190,11 @@ impl Client {
         self.user.as_deref().unwrap_or("~unknown")
     }
 
+    /// Whether a case-folded nickname is this client's account name.
+    fn owns(&self, key: &str) -> bool {
+        self.account.as_deref().is_some_and(|a| irc_lower(a) == key)
+    }
+
     fn prefix(&self) -> Prefix {
         Prefix::user(self.nick(), self.user(), &self.peer.host)
     }

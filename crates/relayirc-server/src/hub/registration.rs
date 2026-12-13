@@ -128,9 +128,18 @@ impl Hub {
             return self.error(id, ERR_ERRONEUSNICKNAME, &[nick], "Erroneous nickname");
         }
         let key = irc_lower(nick);
-        // Owning the key already means this is only a change of case.
-        if self.nicks.get(&key).is_some_and(|&owner| owner != id) {
-            return self.error(id, ERR_NICKNAMEINUSE, &[nick], "Nickname is already in use");
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let owns = client.owns(&key);
+        // Before registration a login may still follow, so `try_register` checks.
+        let reserved = client.registered && !owns && self.is_account(nick);
+        // Holding the key already means this is only a change of case.
+        let holder = self.nicks.get(&key).copied().filter(|&h| h != id);
+        match holder {
+            Some(holder) if owns => self.remove(holder, "Replaced by the account owner", true),
+            None if !reserved => {}
+            _ => return self.nick_unavailable(id, nick, reserved),
         }
         let Some(client) = self.clients.get_mut(&id) else {
             return;
@@ -152,6 +161,15 @@ impl Hub {
         } else {
             self.try_register(id);
         }
+    }
+
+    fn nick_unavailable(&mut self, id: ClientId, nick: &str, reserved: bool) {
+        let text = if reserved {
+            "Nickname belongs to an account; log in to use it"
+        } else {
+            "Nickname is already in use"
+        };
+        self.error(id, ERR_NICKNAMEINUSE, &[nick], text);
     }
 
     pub(super) fn ping(&mut self, id: ClientId, args: &[String]) {
@@ -181,13 +199,27 @@ impl Hub {
         {
             return;
         }
-        let given = client.password.take().unwrap_or_default();
+        // Kept, because a refused nickname leads to another attempt.
+        let given = client.password.clone().unwrap_or_default();
         if let Some(expected) = &self.config.password
             && !constant_time_eq(expected.as_bytes(), given.as_bytes())
         {
             self.error(id, ERR_PASSWDMISMATCH, &[], "Password incorrect");
             return self.remove(id, "Bad password", true);
         }
+        if let Some(nick) = client.nick.clone()
+            && !client.owns(&irc_lower(&nick))
+            && self.is_account(&nick)
+        {
+            self.nicks.remove(&irc_lower(&nick));
+            if let Some(client) = self.clients.get_mut(&id) {
+                client.nick = None;
+            }
+            return self.nick_unavailable(id, &nick, true);
+        }
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
         client.registered = true;
         client.signed_on = Utc::now().timestamp();
         client.last_spoke = Instant::now();
