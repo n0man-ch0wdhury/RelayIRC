@@ -1,0 +1,168 @@
+//! Accounts: storage in SQLite and password checks.
+//!
+//! Everything here blocks, on disk or on deliberately slow hashing, so it must
+//! not be called from async code.
+
+use std::fs::OpenOptions;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier};
+use chrono::Utc;
+use relayirc_proto::irc_lower;
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Bumped whenever the tables change.
+const SCHEMA_VERSION: i64 = 1;
+
+pub struct AccountStore {
+    db: Connection,
+}
+
+impl AccountStore {
+    /// Opens the database, creating it if necessary.
+    pub fn open(path: &Path) -> Result<Self> {
+        // Created here rather than by SQLite, so that password hashes are never
+        // readable by other users. SQLite gives its side files the same mode.
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| Self::initialize(Connection::open(path)?))
+            .with_context(|| format!("cannot open database {}", path.display()))
+    }
+
+    fn initialize(mut db: Connection) -> Result<Self> {
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        let tx = db.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            version <= SCHEMA_VERSION,
+            "it was created by a newer version of RelayIRC"
+        );
+        if version < 1 {
+            tx.execute_batch(
+                "CREATE TABLE accounts (
+                    key           TEXT PRIMARY KEY, -- case-folded name
+                    name          TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,    -- PHC string
+                    created_at    INTEGER NOT NULL  -- Unix seconds
+                ) STRICT;",
+            )?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(Self { db })
+    }
+
+    /// The case-folded names of all accounts.
+    pub fn keys(&self) -> Result<Vec<String>> {
+        let mut query = self.db.prepare("SELECT key FROM accounts")?;
+        let keys = query.query_map([], |row| row.get(0))?;
+        Ok(keys.collect::<Result<_, _>>()?)
+    }
+
+    /// Creates an account. Returns false if the name is taken.
+    pub fn register(&self, name: &str, password: &str) -> Result<bool> {
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes())
+            .map_err(|error| anyhow!("cannot hash password: {error}"))?
+            .to_string();
+        let inserted = self.db.execute(
+            "INSERT INTO accounts (key, name, password_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key) DO NOTHING",
+            params![irc_lower(name), name, hash, Utc::now().timestamp()],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// Checks a password, returning the account's name if it is right.
+    ///
+    /// An unknown account answers faster than a wrong password. That reveals
+    /// nothing new: anyone can see which names are taken by trying to use them.
+    pub fn verify(&self, name: &str, password: &str) -> Result<Option<String>> {
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT name, password_hash FROM accounts WHERE key = ?1",
+                [irc_lower(name)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((name, hash)) = row else {
+            return Ok(None);
+        };
+        let hash = PasswordHash::new(&hash)
+            .map_err(|error| anyhow!("stored hash for {name} is invalid: {error}"))?;
+        match Argon2::default().verify_password(password.as_bytes(), &hash) {
+            Ok(()) => Ok(Some(name)),
+            Err(HashError::PasswordInvalid) => Ok(None),
+            Err(error) => Err(anyhow!("cannot check password: {error}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> AccountStore {
+        AccountStore::initialize(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn register_and_verify() {
+        let store = store();
+        assert!(store.register("Alice[1]", "correct horse").unwrap());
+        assert!(!store.register("aLICE{1}", "other").unwrap());
+        let check = |name, password| store.verify(name, password).unwrap();
+        assert_eq!(check("ALICE[1]", "correct horse").unwrap(), "Alice[1]");
+        assert_eq!(check("alice[1]", "other"), None);
+        assert_eq!(check("alice[1]", ""), None);
+        assert_eq!(check("bob", "correct horse"), None);
+        assert_eq!(store.keys().unwrap(), ["alice{1}"]);
+    }
+
+    #[test]
+    fn passwords_are_stored_as_salted_argon2id() {
+        let store = store();
+        store.register("a", "same").unwrap();
+        store.register("b", "same").unwrap();
+        let hash = |key: &str| -> String {
+            let sql = "SELECT password_hash FROM accounts WHERE key = ?1";
+            store.db.query_row(sql, [key], |row| row.get(0)).unwrap()
+        };
+        assert!(hash("a").starts_with("$argon2id$"));
+        assert_ne!(hash("a"), hash("b"));
+    }
+
+    #[test]
+    fn database_file_is_private_and_persistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("irc.db");
+        AccountStore::open(&path)
+            .unwrap()
+            .register("a", "pw")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let store = AccountStore::open(&path).unwrap();
+        assert!(store.verify("a", "pw").unwrap().is_some());
+
+        store.db.pragma_update(None, "user_version", 99).unwrap();
+        drop(store);
+        assert!(
+            AccountStore::open(&path).is_err(),
+            "newer schemas are refused"
+        );
+    }
+}
