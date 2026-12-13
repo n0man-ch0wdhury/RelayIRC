@@ -172,6 +172,25 @@ are never announced. Replies and reactions are stored like messages where the se
 count towards its 500 messages per channel. People with other clients see them if their client supports them;
 otherwise a reply looks like any message, and reactions do not appear.
 
+### Editing and deleting messages
+
+The web page has buttons for both beside a message. The commands work in either client, in the conversation
+you are looking at:
+
+| | |
+|---|---|
+| `/edit <text>` | Give your latest message a new text |
+| `/delete` | Delete your latest message |
+| `/delete <nick>` | Delete the latest message of someone else, as an operator of the channel |
+
+Everyone sees that a message was edited or deleted, and who deleted it if that was not its author. Both change
+the server's copy as well, and reach people who were away if the channel or conversation has history. Deleting
+is no guarantee: those who have read a message have read it, and other clients may go on showing it. Those that
+do not know about editing show the new text as another message.
+
+You can change a message for a day, or for as long as the server stores it if you are logged in. Without
+stored messages, a restart of the server ends that.
+
 ### Registered channels
 
 Normally a channel belongs to whoever joins it first, and is forgotten when it empties. To keep one, log

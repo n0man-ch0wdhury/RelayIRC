@@ -57,6 +57,8 @@ of `[]\~`.
 | `no-implicit-names` | Leaves out the member list after `JOIN` |
 | `extended-monitor` | Sends `AWAY`, `ACCOUNT` and `SETNAME`, if enabled, also for those on one's `MONITOR` list |
 | `labeled-response` | Answers a command with a `label` tag in one message or batch with the same label, or `ACK`. Requires `batch` |
+| `draft/message-redaction` | The server accepts `REDACT`, and sends it when a message is [deleted](#editing-and-deleting) |
+| `relayirc/edit` | None on live messages: tells that the server checks [`+draft/edit`](#editing-and-deleting). Stored changes are included in history. Requires `message-tags` |
 | `standard-replies` | None: the server uses `FAIL` and `NOTE` only for commands that define them |
 | `cap-notify` | None, as capabilities never change. On after `CAP LS 302` |
 | `sts` | Not to be requested. Shown after `CAP LS 302` if the server runs with `--sts` |
@@ -88,6 +90,7 @@ of `[]\~`.
 | `MODE <nick> [modes]` | Only for oneself; `i` hides from `WHO`, `-o` gives up server operator status |
 | `PRIVMSG <target[,target]> <text>` | |
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
+| `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
 | `SETNAME <realname>` | Up to 100 bytes |
@@ -239,6 +242,38 @@ C: @+typing=active TAGMSG #lobby
 clients with `draft/event-playback`, with its `msgid`; the newest one for each person and emoji counts. The
 server does not check that the message answered exists. `+draft/reply`, the older name of `+reply`, is treated
 the same, and the included clients understand both.
+
+### Editing and deleting
+
+```text
+C: @+draft/edit=1767268800000000 PRIVMSG #lobby :a better text
+S: @msgid=1767268860000000;+draft/edit=1767268800000000 :alice!~alice@127.0.0.1 PRIVMSG #lobby :a better text
+C: REDACT #lobby 1767268800000000 :off topic
+S: @msgid=1767268920000000 :alice!~alice@127.0.0.1 REDACT #lobby 1767268800000000 :off topic
+```
+
+`REDACT` follows the IRCv3 draft for message redaction. There is no such draft for editing; `+draft/edit` comes
+from an [earlier proposal](https://gist.github.com/DanielOaks/eb88a1a9652f7fd3bbdeebac630ad1c9), in which every
+client checks by itself who may edit. Here, the server does, and says so with `relayirc/edit`. Without that
+capability, clients should treat the tag with suspicion, since other servers pass it on from anyone.
+
+- Only its author can edit a message: the same session, or the same account. Operators of the channel and of
+  the server can delete any message in a channel. In private, only the author can.
+- Both work for a day, for the latest 50,000 messages on the server, and for as long as a message is in the
+  history if its author was logged in. The server remembers who sent a message to whom for that, in memory,
+  but not the text.
+- The `msgid` of an edit can be used like that of the original. `REDACT` always names the original; clients
+  without `relayirc/edit` get another one for each edit, as they have shown those as messages.
+- Reactions cannot be deleted in this way, only taken back.
+
+Problems are reported with `FAIL REDACT` and `INVALID_TARGET`, `UNKNOWN_MSGID` or `REDACT_FORBIDDEN`, or with
+`FAIL PRIVMSG` and `UNKNOWN_MSGID` or `EDIT_FORBIDDEN`, then the target and the message ID.
+
+A deleted message is removed from the history, with its reactions. An edited one is replaced, and tagged
+`relayirc/edited` with the `msgid` of the last edit. Each change is also stored as an entry of its own, which
+counts towards the limits of `CHATHISTORY`, so that clients can update what they already have. Only clients with
+the capability get these entries. Others are sent an edit they have missed only if they have the old text, and
+do not use `CHATHISTORY`.
 
 ## Server operators
 
