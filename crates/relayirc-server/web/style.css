@@ -104,6 +104,8 @@ button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .edited { color: var(--quiet); font-size: .8rem; }
 .highlight { background: var(--mark); }
 .day { text-align: center; color: var(--quiet); font-size: .85rem; padding: .6rem 0; }
+.new { display: flex; align-items: center; gap: .6rem; color: var(--alert); font-size: .85rem; }
+.new::before, .new::after { content: ''; flex: 1; border-top: 1px solid; }
 #earlier { display: block; margin: 0 auto .5rem; }
 #beginning { text-align: center; color: var(--quiet); font-size: .85rem; }
 #newer { position: absolute; bottom: 4.2rem; left: 50%; transform: translateX(-50%); background: var(--accent); border-color: var(--accent); color: var(--on-accent); border-radius: 2rem; }

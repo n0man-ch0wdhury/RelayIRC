@@ -576,3 +576,29 @@ test('formatting', () => {
   feed(':vic!u@h TOPIC #c :\x02loud');
   assert.deepEqual(last(channel).spans, []);
 });
+
+test('where new messages begin', () => {
+  const { client, feed } = joined();
+  const channel = client.active;
+  const say = (text, time = '2026-01-01T00:05:00.000Z') => feed(`@msgid=${text};time=${time} :vic!u@h PRIVMSG #c :${text}`);
+  client.watching = () => true;
+  say('1');
+  assert.equal(channel.firstNew, null, 'we are looking');
+  client.seen();
+  client.watching = () => false;
+  feed(':me!u@h PRIVMSG #c :own', ':vic!u@h JOIN #c');
+  say('2');
+  say('3');
+  assert.equal(channel.firstNew.text, '2');
+  client.seen();
+  assert.equal(channel.firstNew.text, '2', 'it stays while we read');
+  say('4');
+  assert.equal(channel.firstNew.text, '4');
+  client.seen();
+  client.show(client.server);
+  assert.equal(channel.firstNew, null);
+  say('6');
+  client.show(channel);
+  client.input('answer');
+  assert.equal(channel.firstNew, null);
+});

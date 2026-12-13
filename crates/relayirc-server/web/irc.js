@@ -206,6 +206,8 @@ class Buffer {
     this.unread = 0;
     this.highlight = false;
     this.awayShown = '';
+    /** The first line that came while nobody was looking. */
+    this.firstNew = null;
     /** IDs of the messages in `lines`, to recognize duplicates. */
     this.ids = new Set();
     /** Goes up when lines are added anywhere but at the end. */
@@ -255,6 +257,8 @@ export class Client {
     this.tellTyping = options.typing !== false;
     /** What was searched for last, until the user is done with it. See `startSearch`. */
     this.search = null;
+    /** Whether the user sees what arrives in the active buffer. */
+    this.watching = () => false;
     /** Called with what may be worth a notification: a buffer and a line. */
     this.onAlert = () => {};
     this.server = new Buffer('Server', 'server');
@@ -353,6 +357,8 @@ export class Client {
   }
 
   show(buffer) {
+    // Whoever leaves has seen what was new.
+    if (buffer !== this.active && !this.active.unread) this.active.firstNew = null;
     this.active = buffer;
     this.seen();
   }
@@ -399,8 +405,12 @@ export class Client {
     };
   }
 
-  count(buffer, { kind, own, highlight, hidden }) {
+  count(buffer, line) {
+    const { kind, own, highlight, hidden } = line;
     if (!TEXTS.includes(kind) || own || hidden) return;
+    const watched = buffer === this.active && this.watching();
+    // Those that were missed may arrive after newer ones.
+    if (!watched && (!buffer.unread || line.time < buffer.firstNew?.time)) buffer.firstNew = line;
     buffer.unread += 1;
     buffer.highlight ||= highlight;
   }
@@ -1254,6 +1264,7 @@ export class Client {
     if (!text.trim()) return;
     let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
     buffer.replying = null;
+    buffer.firstNew = null;
     // The message itself says that we are done.
     buffer.toldTyping = 0;
     // Formatting goes on in the next piece, which takes some room.

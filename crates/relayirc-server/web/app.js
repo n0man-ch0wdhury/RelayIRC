@@ -144,6 +144,7 @@ $('connect').addEventListener('submit', (event) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(line);
   });
   client.onAlert = alertUser;
+  client.watching = () => document.hasFocus() && atEnd();
   attempts = 0;
   connect();
 });
@@ -334,6 +335,8 @@ function drawLog() {
   const fresh = buffer.lines.slice(first);
   const visible = fresh.filter((line) => !line.hidden);
   const arrived = drawnLine > 0 && visible.length > 0;
+  const border = rows.querySelector('.new');
+  if (border && border.dataset.before !== String(buffer.firstNew?.id)) border.remove();
   rows.append(...visible.flatMap(row));
   // Earlier messages were added later, so the last line may not be the newest.
   for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
@@ -343,6 +346,13 @@ function drawLog() {
     if (line) old.replaceWith(reactions(buffer, line));
   }
   buffer.reacted.clear();
+  const unread = switched && rows.querySelector('.new');
+  if (unread && log.scrollHeight - unread.offsetTop > log.clientHeight) {
+    // Begin where the user has stopped reading.
+    log.scrollTop += unread.getBoundingClientRect().top - log.getBoundingClientRect().top;
+    $('newer').hidden = false;
+    return;
+  }
   if (follow) {
     while (rows.childElementCount > MAX_ROWS) rows.firstChild.remove();
     log.scrollTop = log.scrollHeight;
@@ -376,6 +386,11 @@ function row(line) {
   if (day !== drawnDay) {
     drawnDay = day;
     nodes.push(element('div', 'day', day));
+  }
+  if (line === client.active.firstNew) {
+    const border = element('div', 'new', 'New messages');
+    border.dataset.before = line.id;
+    nodes.push(border);
   }
   const time = element('time', '', line.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
   time.dateTime = line.time.toISOString();
