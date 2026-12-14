@@ -49,8 +49,8 @@ a { color: var(--accent); }
 #buffers button:hover { background: var(--line); }
 #buffers .current { background: var(--accent) !important; color: var(--on-accent); }
 #buffers .unread { font-weight: 700; }
-#buffers .gone { color: var(--quiet); }
-#buffers .current.gone { color: var(--on-accent); }
+#buffers .gone, #buffers .muted { color: var(--quiet); }
+#buffers .current:is(.gone, .muted) { color: var(--on-accent); }
 .badge { font-size: .75rem; font-weight: 700; border-radius: 1rem; padding: 0 .45rem; background: var(--line); }
 .badge.highlight { background: var(--alert); color: var(--ground); }
 #notify { margin-bottom: .6rem; font-size: .87rem; }
@@ -97,6 +97,11 @@ a { color: var(--accent); }
 button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .event, .info { color: var(--quiet); }
 .event { font-size: .9rem; }
+.fold button { border: 0; padding: 0; background: none; font: inherit; color: inherit; text-align: left; }
+.fold button::before { content: '▸ '; }
+.fold button[aria-expanded="true"]::before { content: '▾ '; }
+.fold button:hover { text-decoration: underline; }
+.all { padding-left: 1rem; }
 .error { color: var(--alert); }
 .action .text { font-style: italic; }
 .notice .text { color: var(--quiet); }

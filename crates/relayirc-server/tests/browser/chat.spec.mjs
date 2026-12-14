@@ -297,6 +297,48 @@ test('ignored people stay hidden, also after a reload', async ({ visitor, relay 
   await alice.sees('spam 2');
 });
 
+test('words to be alerted to, and muted conversations, also after a reload', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  await alice.join('alice', { channels: '#lobby #other' });
+  await alice.say('/alert release');
+  await alice.sees("You will be alerted to 'release'");
+  await alice.conversation('#lobby').click();
+  await alice.page.getByRole('button', { name: 'Mute #lobby' }).click();
+  await expect(alice.page.getByRole('button', { name: 'Mute #lobby' })).toHaveAttribute('aria-pressed', 'true');
+
+  await alice.enter('alice', { channels: '#lobby #other' });
+  await expect(alice.conversation('#other')).toBeVisible();
+  await alice.conversation('RelayIRC').click();
+  await expect(alice.page.getByRole('button', { name: /^Mute/ })).toHaveCount(0);
+  await relay.tell('bob', '#lobby', ['alice: the release']);
+  await expect(alice.conversation('#lobby')).toContainText('1');
+  await expect(alice.page).toHaveTitle('RelayIRC – RelayIRC');
+  await relay.tell('carol', '#other', ['a Release!']);
+  await expect(alice.conversation('#other')).toContainText('1');
+  await expect(alice.page).toHaveTitle('(1) RelayIRC – RelayIRC');
+});
+
+test('coming and going is summed up', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  await alice.join('alice');
+  await relay.tell('bob', '#lobby', ['hello']);
+  await alice.sees('bob quit');
+  // Too few to sum up: alice and bob joined, and bob quit.
+  await expect(alice.log.locator('.event')).toHaveCount(3);
+  await relay.tell('carol', '#lobby', []);
+  await relay.tell('dave', '#lobby', []);
+  const fold = alice.log.getByRole('button', { name: 'carol and dave joined and left; bob left' });
+  await expect(fold).toBeVisible();
+  await expect(alice.log.getByText('carol joined')).toHaveCount(0);
+  await fold.click();
+  await alice.sees('carol joined');
+  await relay.tell('erin', '#lobby', []);
+  await alice.sees('erin joined');
+  await alice.log.locator('.fold button').click();
+  await expect(alice.log.getByText('carol joined')).toHaveCount(0);
+  await expect(alice.log.locator('.fold button')).toContainText('carol, dave and erin');
+});
+
 test('private messages for someone who is offline', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   for (const [user, nick] of [[alice, 'alice'], [bob, 'bob']]) {
