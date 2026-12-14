@@ -366,9 +366,10 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 | `/kill`, `/kline`, `/unkline` | For [server operators](#server-operators) |
 | `/list`, `/names [#channel]` | List channels; refresh members |
 | `/register <password>`, `/passwd <password>` | Create an account for your nickname; change its password, entering the current one first |
+| `/connect <address> [password]`, `/disconnect [reason]` | Open [another server](#several-servers); leave this one |
 | `/reconnect` | Connect again now, without waiting for the next attempt |
 | `/bell on`, `/bell off` | Ring the terminal's bell for mentions, replies to you and private messages, or not. Start with `--bell` to turn it on |
-| `/quit [reason]`, `/help` | Exit; show commands |
+| `/quit [reason]`, `/help` | Leave all servers and exit; show commands |
 
 Where the channel is optional, it defaults to the one on screen. `//text` sends a line starting with `/`.
 
@@ -379,11 +380,35 @@ password, if you change your password on another device, or if a server operator
 
 Members who are away are dimmed in the member list.
 
+### Several servers
+
+Add servers with `--also`, or while the client runs with `/connect`:
+
+```sh
+./target/release/relayirc-client --server irc.example.org --tls --nick alice --channel lobby \
+  --also ircs://irc.example.net/rust,help \
+  --also 'ircs://alice2@chat.example.com:7000/den?login'
+```
+
+An address has the form `ircs://nick@host:port/channel,channel`, of which only the host is needed. `irc://`
+connects without TLS. Put `?ca=cert.pem` at the end to trust only the certificates in that file, as `--tls-ca`
+does for the first server.
+
+To log in to the account with that nickname, add `?login` after `--also`, and you are asked for the password. With
+`/connect`, enter the password after the address; it is hidden as you type. The passwords for the first server
+are never sent to another one.
+
+The sidebar lists the conversations of each server below it. Commands apply to the server on screen, except
+for `/alert`, `/bell`, `/typing` and `/quit`, which apply to all. What you are typing stays with its server. If a
+server cannot be reached, the client keeps trying, without disturbing the others.
+
+The [web client](#web-client) only connects to the server it comes from.
+
 | Key | |
 |---|---|
 | `Tab` | Complete nicknames, channels and commands; press again to cycle |
 | `Up`, `Down` | Input history |
-| `Ctrl+N`, `Ctrl+P` | Next and previous buffer |
+| `Ctrl+N`, `Ctrl+P` | Next and previous conversation, also across servers |
 | `PgUp`, `PgDn` | Scroll |
 | `Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U` | Start, end, delete word, delete to start |
 | `Ctrl+C` | Quit |

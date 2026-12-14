@@ -6,7 +6,7 @@
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
 | `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
-| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state, no I/O), `ui` (drawing, no state changes) |
+| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
 
@@ -203,7 +203,13 @@ alongside the keyboard. The interface therefore stays usable while offline.
   Rejoining it would bring it back for all devices.
 - After a network failure the server may still hold a guest's old session, and with it the nickname. The client
   registers under a fallback name and asks for the old one when it sees that session quit.
-- A failed *first* connection ends the program, since it usually means a mistyped address.
+- A failed *first* connection ends the program, since it usually means a mistyped address. Further servers
+  are retried instead, as the others can be used meanwhile.
+
+With several servers, there is an `App` and a `Link` for each. `App` knows nothing of the others: what concerns
+them, such as `/quit`, it leaves as a `Request` for `Servers`. The event loop waits on all links, and starts
+with a different one each time, so that a busy server does not hold up the rest. Only the first server gets the
+passwords from the command line; `Servers` does not even keep them.
 
 ## Untrusted input
 
