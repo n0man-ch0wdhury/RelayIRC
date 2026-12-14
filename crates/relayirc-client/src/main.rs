@@ -4,6 +4,7 @@ mod app;
 mod format;
 mod link;
 mod net;
+mod presence;
 mod ui;
 
 use std::io::{self, IsTerminal};

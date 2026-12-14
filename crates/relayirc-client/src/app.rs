@@ -14,7 +14,10 @@ use relayirc_proto::{Message, Tag, irc_eq, irc_lower, is_valid_nick, truncate_ut
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::format::{self, Span};
+use crate::presence::Presence;
 
+/// This many lines about who comes and goes become one.
+const FOLD: usize = 3;
 const MAX_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
 /// Message IDs remembered to recognize duplicates.
@@ -42,7 +45,7 @@ const WANTED_CAPS: [&str; 13] = [
     SEARCH,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 40] = [
+const COMMANDS: [(&str, &str, &str); 41] = [
     (
         "/bell",
         "<on|off>",
@@ -61,6 +64,11 @@ const COMMANDS: [(&str, &str, &str); 40] = [
         "delete your latest message, or as an operator that of someone else",
     ),
     ("/edit", "<text>", "change your latest message"),
+    (
+        "/fold",
+        "",
+        "show each time that someone comes or goes here, or sum it up again",
+    ),
     ("/help", "", "show this list"),
     (
         "/history",
@@ -177,6 +185,8 @@ pub struct Line {
     pub text: String,
     /// Formatting of parts of the text.
     pub spans: Vec<Span>,
+    /// Who came, went or changed names.
+    pub presence: Option<Presence>,
     /// The line mentions the user.
     pub highlight: bool,
     /// The message ID, if it has one.
@@ -276,6 +286,8 @@ pub struct Buffer {
     looked: bool,
     /// Show spoilers.
     pub reveal: bool,
+    /// Show each line about who comes and goes.
+    pub unfolded: bool,
     /// Unread lines include a mention or private message.
     pub highlight: bool,
     pub topic: String,
@@ -304,6 +316,7 @@ impl Buffer {
             new_lines: 0,
             looked: true,
             reveal: false,
+            unfolded: false,
             highlight: false,
             topic: String::new(),
             joined: false,
@@ -324,6 +337,36 @@ impl Buffer {
         // Keep a scrolled-back view where it is.
         if self.scroll > 0 {
             self.scroll = (self.scroll + 1).min(self.lines.len() - 1);
+        }
+    }
+
+    /// How many of the first `end` lines are shown as one, at their end.
+    pub fn folded(&self, end: usize) -> usize {
+        if self.unfolded {
+            return end.min(1);
+        }
+        let lines = self.lines.iter().rev().skip(self.lines.len() - end);
+        let run = lines.take_while(|line| line.presence.is_some()).count();
+        if run < FOLD { end.min(1) } else { run }
+    }
+
+    fn scroll_up(&mut self, rows: usize) {
+        for _ in 0..rows {
+            let end = self.lines.len() - self.scroll;
+            let next = self.scroll + self.folded(end);
+            if next >= self.lines.len() {
+                break;
+            }
+            self.scroll = next;
+        }
+    }
+
+    fn scroll_down(&mut self, rows: usize) {
+        for _ in 0..rows.min(self.scroll) {
+            let newer = self.lines.iter().skip(self.lines.len() - self.scroll);
+            let run = newer.take_while(|line| line.presence.is_some()).count();
+            let folds = run >= FOLD && !self.unfolded;
+            self.scroll = self.scroll.saturating_sub(if folds { run } else { 1 });
         }
     }
 
@@ -822,6 +865,7 @@ impl App {
             from: String::new(),
             text: sanitize(text.as_ref()),
             spans: Vec::new(),
+            presence: None,
             highlight: false,
             id: String::new(),
             own: false,
@@ -838,6 +882,14 @@ impl App {
 
     fn event(&mut self, index: usize, text: impl AsRef<str>) {
         self.note(index, LineKind::Event, text);
+    }
+
+    /// An event about someone else who comes or goes.
+    fn presence(&mut self, index: usize, text: &str, presence: Presence) {
+        self.event(index, text);
+        if let Some(line) = self.buffers[index].lines.back_mut() {
+            line.presence = Some(presence);
+        }
     }
 
     /// The terminal has got or lost the focus.
@@ -1204,7 +1256,12 @@ impl App {
                     account if irc_eq(account, from) => String::new(),
                     account => format!(" (logged in as {account})"),
                 };
-                self.event(index, format!("{from} joined{account}"));
+                let text = format!("{from} joined{account}");
+                if is_me {
+                    self.event(index, text);
+                } else {
+                    self.presence(index, &text, Presence::Joined(sanitize(from)));
+                }
                 if is_me && self.away_notify {
                     self.asked_who.insert(irc_lower(arg(0)));
                     self.send(Message::new("WHO").param(arg(0)));
@@ -1219,7 +1276,8 @@ impl App {
                 }
                 self.buffers[index].members.remove(&irc_lower(from));
                 self.forget_alias(from);
-                self.event(index, format!("{from} left{}", parenthesized(arg(1))));
+                let text = format!("{from} left{}", parenthesized(arg(1)));
+                self.presence(index, &text, Presence::Left(sanitize(from)));
             }
             "KICK" => {
                 let Some(index) = self.find(arg(0)) else {
@@ -1261,7 +1319,7 @@ impl App {
                         .remove(&irc_lower(from))
                         .is_some()
                     {
-                        self.event(index, &text);
+                        self.presence(index, &text, Presence::Left(sanitize(from)));
                     }
                 }
                 self.forget_alias(from);
@@ -1898,6 +1956,7 @@ impl App {
             quote: about.len(),
             spans: shifted(spans, about.len()),
             text: about + &text,
+            presence: None,
             highlight,
             id: id.into(),
             own: irc_eq(from, &self.nick),
@@ -1942,8 +2001,11 @@ impl App {
             if let Some(member) = &member {
                 self.add_member(index, to, &member.status);
             }
-            if member.is_some() || conversation {
+            if is_me && member.is_some() {
                 self.event(index, &text);
+            } else if member.is_some() || conversation {
+                let presence = Presence::Renamed(sanitize(from), sanitize(to));
+                self.presence(index, &text, presence);
             }
         }
     }
@@ -2219,13 +2281,10 @@ impl App {
             KeyCode::Up => self.browse_history(true),
             KeyCode::Down => self.browse_history(false),
             KeyCode::PageUp => {
-                let buffer = &mut self.buffers[self.active];
-                let oldest = buffer.lines.len().saturating_sub(1);
-                buffer.scroll = (buffer.scroll + page).min(oldest);
+                self.buffers[self.active].scroll_up(page);
             }
             KeyCode::PageDown => {
-                let buffer = &mut self.buffers[self.active];
-                buffer.scroll = buffer.scroll.saturating_sub(page);
+                self.buffers[self.active].scroll_down(page);
             }
             KeyCode::Tab => self.complete(),
             KeyCode::Enter => self.submit(),
@@ -2383,6 +2442,16 @@ impl App {
                 return self.info(self.active, text);
             }
             "/unignore" if !first.is_empty() => return self.unignore(first),
+            "/fold" => {
+                let buffer = &mut self.buffers[self.active];
+                buffer.unfolded = !buffer.unfolded;
+                let text = if buffer.unfolded {
+                    "You see each time that someone comes or goes here. /fold to sum it up again"
+                } else {
+                    "Coming and going is summed up"
+                };
+                return self.info(self.active, text);
+            }
             "/reveal" => {
                 let buffer = &mut self.buffers[self.active];
                 buffer.reveal = !buffer.reveal;
@@ -3849,6 +3918,31 @@ mod tests {
         app.on_paste("x\r\n/quit\n");
         assert_eq!(app.input.text, "x /quit ");
         assert!(sent(&mut app).is_empty(), "pasting never submits");
+    }
+
+    #[test]
+    fn scrolling_past_folded_lines() {
+        let mut app = joined();
+        for n in 0..30 {
+            feed(&mut app, &format!(":op!u@h PRIVMSG #c :{n}"));
+        }
+        for n in 0..50 {
+            feed(&mut app, &format!(":a{n}!u@h JOIN #c"));
+        }
+        feed(&mut app, ":op!u@h PRIVMSG #c :end");
+        let buffer = &mut app.buffers[1];
+        let len = buffer.lines.len();
+        assert_eq!((buffer.folded(len), buffer.folded(len - 1)), (1, 50));
+        buffer.scroll_up(3);
+        assert_eq!(buffer.scroll, 52);
+        buffer.scroll_down(2);
+        assert_eq!(buffer.scroll, 1);
+        buffer.scroll_up(1000);
+        assert!(buffer.scroll < len);
+        buffer.unfolded = true;
+        assert_eq!(buffer.folded(len - 1), 1);
+        buffer.scroll_down(1000);
+        assert_eq!((buffer.scroll, buffer.folded(0)), (0, 0));
     }
 
     #[test]

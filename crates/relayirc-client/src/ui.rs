@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Buffer, BufferKind, Line, LineKind, wrap};
 use crate::format::{self, VEIL};
+use crate::presence::summary;
 
 const SIDEBAR_WIDTH: u16 = 20;
 const MEMBERS_WIDTH: u16 = 18;
@@ -172,13 +173,25 @@ fn draw_messages(frame: &mut Frame, buffer: &Buffer, area: Rect) {
     // the length of the scrollback.
     let mut rows: Vec<Row> = Vec::with_capacity(height);
     let width = usize::from(area.width);
-    let lines = buffer.lines.iter().rev().enumerate();
-    for (index, line) in lines.skip(buffer.scroll) {
-        if rows.len() >= height {
-            break;
-        }
+    let mut end = buffer.lines.len().saturating_sub(buffer.scroll);
+    while rows.len() < height
+        && let Some(line) = end.checked_sub(1).and_then(|last| buffer.lines.get(last))
+    {
+        let count = buffer.folded(end);
+        let start = end - count.max(1);
+        let folded = (count > 1).then(|| {
+            let run = buffer.lines.range(start..end);
+            let mut line = line.clone();
+            line.text = format!(
+                "{} (/fold)",
+                summary(run.filter_map(|l| l.presence.as_ref()))
+            );
+            line
+        });
+        let line = folded.as_ref().unwrap_or(line);
         rows.extend(render_line(line, width, buffer.reveal).into_iter().rev());
-        if index + 1 == buffer.new_lines {
+        end = start;
+        if buffer.lines.len() - start == buffer.new_lines {
             let title = " new messages ";
             let side = "─".repeat(width.saturating_sub(title.len()) / 2);
             let alert = Style::new().fg(Color::LightRed);
@@ -442,6 +455,27 @@ mod tests {
         assert_eq!(style(20).fg, Some(Color::LightRed));
         app.buffers[1].reveal = true;
         assert!(screen(&app, 50, 8)[5].contains("red secret end"));
+    }
+
+    #[test]
+    fn coming_and_going_is_summed_up() {
+        let mut app = app();
+        for line in [
+            ":ferris!u@h PRIVMSG #rust :hi",
+            ":a!u@h JOIN #rust",
+            ":b!u@h JOIN #rust",
+            ":a!u@h QUIT :bye",
+            ":ferris!u@h NICK crab",
+            ":me!u@h TOPIC #rust :t",
+        ] {
+            app.on_message(&Message::parse(line).unwrap());
+        }
+        let shown = |app: &App| screen(app, 130, 12).join("\n");
+        let sum = "-- b joined; a joined and left; ferris is now crab (/fold)";
+        assert!(shown(&app).contains(sum), "{}", shown(&app));
+        assert!(!shown(&app).contains("a quit"));
+        app.buffers[1].unfolded = true;
+        assert!(shown(&app).contains("-- a quit (bye)"));
     }
 
     #[test]
