@@ -79,6 +79,17 @@ export class User {
     });
   }
 
+  /** Has the page report what reaches it, for `join`. Never what is typed. */
+  async record() {
+    await this.page.addInitScript(() => {
+      for (const type of ['mousedown', 'mouseup', 'click', 'invalid', 'submit']) {
+        addEventListener(type, ({ target }) => {
+          if (target.closest?.('#connect')) console.log(`${type} on ${target.id || target.localName}`);
+        }, true);
+      }
+    });
+  }
+
   async enter(nick, { password = '', channels = '#lobby' } = {}) {
     this.events.length = 0;
     this.started = Date.now();
@@ -136,6 +147,7 @@ export const test = base.extend({
     await use(async () => {
       const context = await browser.newContext(contextOptions);
       const user = new User(await context.newPage(), relay);
+      await user.record();
       users.push(user);
       return user;
     });
