@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { coloured, marked, read, unfinished, veiled, write } from '../../web/format.js';
-import { Client, build, clean, links, lower, mentions, parse, split } from '../../web/irc.js';
+import { Client, build, clean, contains, links, lower, mentions, parse, split, summary } from '../../web/irc.js';
 
 function start(options = {}) {
   const sent = [];
@@ -601,4 +601,70 @@ test('where new messages begin', () => {
   client.show(channel);
   client.input('answer');
   assert.equal(channel.firstNew, null);
+});
+
+test('what alerts the user', () => {
+  assert.ok(contains('The Deploy-failed!', 'deploy') && contains('we use C++.', 'c++') && contains('É: a big  no', 'é'));
+  assert.ok(!contains('redeployed', 'deploy') && !contains('a big no', 'big n'));
+
+  const { client, feed } = joined();
+  const channel = client.active;
+  const alerts = [];
+  client.onAlert = (buffer, line) => alerts.push(`${buffer.name} ${line.text}`);
+  client.show(client.server);
+  client.input('/alert');
+  assert.equal(last(client.server).text, 'You are alerted to your name only');
+  client.input('/alert Big release');
+  client.input('/alert big RELEASE');
+  assert.equal(last(client.server).text, "'big RELEASE' is already on the list");
+  feed(':vic!u@h PRIVMSG #c :the \x02big\x02 release, finally', ':vic!u@h NOTICE #c :big release', ':me!u@h PRIVMSG #c :big release');
+  assert.deepEqual(alerts.splice(0), ['#c the big release, finally']);
+  assert.ok(channel.highlight);
+
+  client.input('/mute #C');
+  assert.equal(channel.highlight, false);
+  client.input('/mute #c');
+  assert.equal(last(client.server).text, '#c is already muted');
+  feed(':vic!u@h PRIVMSG #c :me: big release');
+  assert.deepEqual([alerts.length, channel.highlight, channel.unread], [0, false, 3]);
+  assert.ok(last(channel).highlight, 'still marked for those who look');
+  client.input('/mute');
+  assert.equal(last(client.server).text, 'Muted: #C');
+  client.show(channel);
+  client.input('/unmute');
+  client.input('/unalert BIG release');
+  feed(':vic!u@h PRIVMSG #c :big release', ':vic!u@h PRIVMSG #c :me?');
+  assert.deepEqual(alerts.splice(0), ['#c me?']);
+
+  feed(':vic!u@h PRIVMSG me :psst');
+  client.input('/mute vic');
+  feed(':vic!u@h NICK vicky', ':vicky!u@h PRIVMSG me :again');
+  assert.deepEqual([alerts.length, client.muted.has('vic'), client.muted.has('vicky')], [1, false, true]);
+});
+
+test('who came and went, in short', () => {
+  const { client, feed } = joined();
+  const channel = client.active;
+  // The same as in presence.rs.
+  for (const [changes, expected] of [
+    ['+a +b +c', 'a, b and c joined'],
+    ['+a -vic +b', 'a and b joined; vic left'],
+    ['+a -a +b -B', 'a and b joined and left'],
+    ['-vic +vic', 'vic left and came back'],
+    ['vic>x x>y -alice alice2>z', 'alice left; vic is now y and alice2 is now z'],
+    ['+a a>b', 'b joined'],
+    ['-vic alice>vic', 'vic left; alice is now vic'],
+    ['vic>x x>vic', 'vic changed names and back'],
+    ['+a +b +c +d +e', 'a, b, c, d and e joined'],
+    ['+a +b +c +d +e +f', 'a, b, c, d and 2 others joined'],
+  ]) {
+    assert.equal(summary(changes.split(' ').map((change) => {
+      const [nick, to] = change.split('>');
+      if (to) return { kind: 'rename', nick, to };
+      return { kind: change[0] === '+' ? 'join' : 'leave', nick: change.slice(1) };
+    })), expected, changes);
+  }
+  assert.equal(channel.lines[0].presence, null, 'our own');
+  feed(':x!u@h JOIN #c', ':x!u@h NICK y', ':y!u@h PART #c', ':vic!u@h QUIT', ':op!u@h TOPIC #c :t');
+  assert.deepEqual(channel.lines.slice(-5).map((l) => l.presence?.kind), ['join', 'rename', 'leave', 'leave', undefined]);
 });

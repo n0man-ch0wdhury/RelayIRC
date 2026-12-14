@@ -25,6 +25,7 @@ const ACTION = '\x01ACTION ';
 const TEXTS = ['message', 'action', 'notice'];
 
 export const COMMANDS = {
+  alert: ['[word]', 'be alerted to messages with this word or phrase, or list such words'],
   away: ['[reason]', 'mark yourself as away, or as back'],
   color: ['<colour> <text>', 'say something in a colour'],
   delete: ['[nick]', 'delete your latest message, or as an operator that of someone else'],
@@ -42,6 +43,7 @@ export const COMMANDS = {
   mode: ['[target] [modes] [params]', 'show or change modes'],
   monitor: ['[nick]', 'be told when someone comes and goes, or list them'],
   msg: ['<target> [text]', 'send or open a private message'],
+  mute: ['[conversation]', 'not be alerted to anything in a conversation; on the server page, list those'],
   nick: ['<nick>', 'change your nickname'],
   part: ['[#channel] [reason]', 'leave a channel or close a conversation'],
   passwd: ['<password>', 'change your password: first enter the current one, then the new one'],
@@ -53,9 +55,11 @@ export const COMMANDS = {
   setname: ['<name>', 'change your real name'],
   topic: ['[#channel] [text]', 'show or change the topic'],
   typing: ['<on|off>', 'whether others see that you are typing'],
+  unalert: ['<word>', 'no longer be alerted to this word'],
   unignore: ['<nick>', 'show again what someone writes'],
   unkline: ['<address>', 'lift a server ban'],
   unmonitor: ['<nick>', 'no longer be told'],
+  unmute: ['[conversation]', 'be alerted to a conversation again'],
   whois: ['<nick>', 'look someone up'],
 };
 
@@ -159,9 +163,13 @@ export function split(text, limit) {
 }
 
 /** Whether `text` contains `nick` as a word of its own. */
-export function mentions(text, nick) {
-  const part = /[\p{L}\p{N}_\-[\]\\`^{}|]/u;
-  const [where, what] = [lower(text), lower(nick)];
+export const mentions = (text, nick) => stands(lower(text), lower(nick), /[\p{L}\p{N}_\-[\]\\`^{}|]/u);
+
+/** Whether `text` contains a word or phrase, which may be next to any sign. */
+export const contains = (text, words) => stands(text.toLowerCase(), words.toLowerCase(), /[\p{L}\p{N}]/u);
+
+/** Whether `what` is somewhere without a `part` of a longer word next to it. */
+function stands(where, what, part) {
   for (let at = where.indexOf(what); what && at >= 0; at = where.indexOf(what, at + 1)) {
     if (!part.test(where[at - 1] ?? ' ') && !part.test(where[at + what.length] ?? ' ')) return true;
   }
@@ -193,6 +201,47 @@ const cutWord = (text) => {
   return end < 0 ? [text, ''] : [text.slice(0, end), text.slice(end).trimStart()];
 };
 const inBrackets = (text) => (text ? ` (${text})` : '');
+
+const listed = (names) => {
+  const shown = names.length > 5 ? [...names.slice(0, 4), `${names.length - 4} others`] : names;
+  return shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}` : shown[0];
+};
+
+/**
+ * What all the coming and going amounts to: someone who joined and left again
+ * is named once. The terminal client does the same in presence.rs.
+ */
+export function summary(changes) {
+  const people = [];
+  const byName = new Map();
+  for (const { kind, nick, to } of changes) {
+    let person = byName.get(lower(nick));
+    if (!person) {
+      person = { first: nick, nick, before: kind !== 'join', now: true, left: false };
+      people.push(person);
+      byName.set(lower(nick), person);
+    }
+    if (kind === 'rename') {
+      byName.delete(lower(nick));
+      byName.set(lower(to), person);
+      person.nick = to;
+    } else {
+      person.now = kind === 'join';
+      person.left ||= !person.now;
+    }
+  }
+  const names = (fits) => people.filter(fits).map(({ nick }) => nick);
+  const parts = [
+    [names((p) => !p.before && p.now), 'joined'],
+    [names((p) => p.before && p.now && p.left), 'left and came back'],
+    [names((p) => !p.before && !p.now), 'joined and left'],
+    [names((p) => p.before && !p.now), 'left'],
+  ].filter(([all]) => all.length).map(([all, what]) => `${listed(all)} ${what}`);
+  const renamed = people.filter((p) => p.before && p.now && !p.left)
+    .map(({ first, nick }) => (first === nick ? `${nick} changed names and back` : `${first} is now ${nick}`));
+  if (renamed.length) parts.push(listed(renamed));
+  return parts.join('; ');
+}
 
 class Buffer {
   constructor(name, kind) {
@@ -251,6 +300,10 @@ export class Client {
     this.channels = [...options.channels];
     /** People whose messages are hidden, by name. */
     this.ignored = new Map((options.ignored ?? []).map((nick) => [lower(nick), nick]));
+    /** Words to be alerted to, by their lower case. */
+    this.alerts = new Map((options.alerts ?? []).map((word) => [word.toLowerCase(), word]));
+    /** Conversations that never alert, by name. */
+    this.muted = new Map((options.muted ?? []).map((name) => [lower(name), name]));
     /** People we want to hear about, by name, and whether they are online. */
     this.monitored = new Map((options.monitored ?? []).map((nick) => [lower(nick), { nick, online: null }]));
     /** Whether to tell others that we are typing. */
@@ -388,7 +441,7 @@ export class Client {
       buffer.oldest = '';
     }
     this.count(buffer, line);
-    if (TEXTS.includes(kind) && line.highlight && !line.own && !line.hidden) this.onAlert(buffer, line);
+    if (TEXTS.includes(kind) && line.highlight && !line.own && !line.hidden && !this.isMuted(buffer)) this.onAlert(buffer, line);
     return line;
   }
 
@@ -412,7 +465,40 @@ export class Client {
     // Those that were missed may arrive after newer ones.
     if (!watched && (!buffer.unread || line.time < buffer.firstNew?.time)) buffer.firstNew = line;
     buffer.unread += 1;
-    buffer.highlight ||= highlight;
+    buffer.highlight ||= highlight && !this.isMuted(buffer);
+  }
+
+  // --- What to be alerted to
+
+  isMuted(buffer) {
+    return this.muted.has(lower(buffer.name));
+  }
+
+  mute(name, wanted) {
+    if (!name && this.active === this.server) {
+      const names = [...this.muted.values()].join(' ');
+      return this.info(names ? `Muted: ${names}` : 'No conversation is muted');
+    }
+    const title = name || this.active.name;
+    if (this.muted.has(lower(title)) === wanted) throw new Error(`${title} is ${wanted ? 'already' : 'not'} muted`);
+    if (wanted) this.muted.set(lower(title), title);
+    else this.muted.delete(lower(title));
+    const buffer = this.find(title);
+    if (wanted && buffer) buffer.highlight = false;
+    this.info(wanted ? `Nothing in ${title} alerts you any more. /unmute ${title} to undo this`
+      : `You are alerted to ${title} again`);
+  }
+
+  changeAlerts(words, wanted) {
+    if (!words) {
+      const all = [...this.alerts.values()].join(', ');
+      return this.info(all ? `You are alerted to: ${all}` : 'You are alerted to your name only');
+    }
+    const key = words.toLowerCase();
+    if (this.alerts.has(key) === wanted) throw new Error(`'${words}' is ${wanted ? 'already' : 'not'} on the list`);
+    if (wanted) this.alerts.set(key, words);
+    else this.alerts.delete(key);
+    this.info(wanted ? `You will be alerted to '${words}'` : `You are no longer alerted to '${words}'`);
   }
 
   // --- Who comes and goes
@@ -771,7 +857,8 @@ export class Client {
     this.transmit(withTags({ '+typing': active ? 'active' : 'done' }, build('TAGMSG', buffer.name)));
   }
 
-  event(buffer, text) { return this.add(buffer, 'event', text); }
+  /** `presence`: who came, went or changed names, for `summary`. */
+  event(buffer, text, presence = null) { return Object.assign(this.add(buffer, 'event', text), { presence }); }
   info(text, buffer = this.active) { this.add(buffer, 'info', text); }
   error(text, buffer = this.active) { this.add(buffer, 'error', text); }
 
@@ -848,7 +935,7 @@ export class Client {
         buffer.members.set(key, { nick: clean(from), status: '' });
         const named = arg(1) && arg(1) !== '*' && !same(arg(1), from);
         const account = named ? `logged in as ${arg(1)}` : '';
-        const line = this.event(buffer, `${from} joined${inBrackets(account)}`);
+        const line = this.event(buffer, `${from} joined${inBrackets(account)}`, isMe ? null : { kind: 'join', nick: clean(from) });
         if (isMe) {
           buffer.joinLine = line;
           this.loadRecent(buffer);
@@ -863,7 +950,7 @@ export class Client {
         }
         channel.members.delete(key);
         this.forgetAlias(from);
-        return this.event(channel, `${from} left${inBrackets(arg(1))}`);
+        return this.event(channel, `${from} left${inBrackets(arg(1))}`, { kind: 'leave', nick: clean(from) });
       case 'KICK':
         if (!channel) return;
         if (same(arg(1), this.nick)) {
@@ -878,7 +965,9 @@ export class Client {
       case 'QUIT':
         this.absent.delete(key);
         for (const buffer of this.buffers) {
-          if (buffer.members.delete(key)) this.event(buffer, `${from} quit${inBrackets(arg(0))}`);
+          if (buffer.members.delete(key)) {
+            this.event(buffer, `${from} quit${inBrackets(arg(0))}`, { kind: 'leave', nick: clean(from) });
+          }
         }
         this.forgetAlias(from);
         // Our old session has finally timed out.
@@ -1006,6 +1095,12 @@ export class Client {
     this.add(buffer, line.kind, line.text, line);
   }
 
+  /** Whether a text has our name in it, or a word that we look out for. */
+  concerns(text) {
+    const plain = clean(text);
+    return mentions(plain, this.nick) || [...this.alerts.values()].some((words) => contains(plain, words));
+  }
+
   messageLine(buffer, { tags, from, isUser, command, params: [, text] }) {
     const notice = command === 'NOTICE';
     const action = text.startsWith(ACTION);
@@ -1018,7 +1113,7 @@ export class Client {
     const line = this.line(action ? 'action' : kind, shown, {
       from: from || 'server',
       time: Number.isNaN(stamp.getTime()) ? new Date() : stamp,
-      highlight: !own && !notice && (buffer.kind === 'query' || toUs || mentions(shown, this.nick)),
+      highlight: !own && !notice && (buffer.kind === 'query' || toUs || this.concerns(shown)),
       msgid: tags.get('msgid') ?? '',
       hidden: isUser && this.ignores(from),
       replyTo,
@@ -1048,7 +1143,10 @@ export class Client {
         buffer.members.delete(lower(from));
         buffer.members.set(lower(to), { ...member, nick: clean(to) });
       }
-      if (conversation) buffer.name = clean(to);
+      if (conversation) {
+        if (this.muted.delete(lower(from))) this.muted.set(lower(to), clean(to));
+        buffer.name = clean(to);
+      }
       for (const [id, all] of buffer.reactions) {
         for (const people of all.values()) {
           const reaction = people.get(lower(from));
@@ -1058,7 +1156,9 @@ export class Client {
           buffer.reacted.add(id);
         }
       }
-      if (member || conversation) this.event(buffer, text);
+      if (member || conversation) {
+        this.event(buffer, text, isMe ? null : { kind: 'rename', nick: clean(from), to: clean(to) });
+      }
     }
   }
 
@@ -1306,6 +1406,11 @@ export class Client {
       const names = [...this.ignored.values()].join(' ');
       return this.info(names ? `Ignored: ${names}` : 'You ignore nobody');
     }
+    if (name === 'alert' || name === 'unalert') {
+      if (name === 'unalert') need(args);
+      return this.changeAlerts(args.trim(), name === 'alert');
+    }
+    if (name === 'mute' || name === 'unmute') return this.mute(first, name === 'mute');
     if (name === 'search') {
       need(first);
       return this.startSearch(args, this.active === this.server ? null : this.active);

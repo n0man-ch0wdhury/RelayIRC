@@ -4,6 +4,7 @@ mod app;
 mod format;
 mod link;
 mod net;
+mod presence;
 mod ui;
 
 use std::io::{self, IsTerminal};
@@ -54,6 +55,14 @@ struct Args {
     /// Hide what this person writes; may be repeated
     #[arg(long = "ignore", value_name = "NICK")]
     ignored: Vec<String>,
+
+    /// Alert to messages with this word or phrase, as to your name; may be repeated
+    #[arg(long = "alert", value_name = "WORD")]
+    alerts: Vec<String>,
+
+    /// Never alert to this channel or conversation; may be repeated
+    #[arg(long = "mute", value_name = "CHANNEL|NICK")]
+    muted: Vec<String>,
 
     /// Tell when this person comes and goes; may be repeated
     #[arg(long = "monitor", value_name = "NICK")]
@@ -159,6 +168,8 @@ async fn main() -> Result<()> {
         private,
         channels,
         ignored: args.ignored,
+        alerts: args.alerts,
+        muted: args.muted,
         monitored: args.monitored,
     };
     let mut app = App::new(&target.address.host, &identity);

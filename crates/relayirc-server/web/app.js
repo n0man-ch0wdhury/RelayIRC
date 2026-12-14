@@ -1,11 +1,14 @@
 // The page: shows the state kept by `Client`, and runs the connection.
 
 import { marked, pieces, veiled } from './format.js';
-import { Client, links, lower } from './irc.js';
+import { Client, links, lower, summary } from './irc.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'relayirc';
 const MAX_ROWS = 2000;
+/** This many lines about who comes and goes become one. */
+const FOLD = 3;
+const MAX_FOLDED = 500;
 const EMOJI = ['👍', '❤️', '😂', '🎉', '👀', '🙏'];
 /** Passwords may only be typed where nobody can listen in. */
 const SECURE = location.protocol === 'https:'
@@ -113,6 +116,8 @@ function save() {
       nick: client.login?.account ?? client.wantedNick,
       channels: client.channels,
       ignored: [...client.ignored.values()],
+      alerts: [...client.alerts.values()],
+      muted: [...client.muted.values()],
       monitored: [...client.monitored.values()].map((m) => m.nick),
       typing: client.tellTyping,
       notify,
@@ -137,6 +142,8 @@ $('connect').addEventListener('submit', (event) => {
     serverPassword: $('server-password').value,
     channels,
     ignored: saved().ignored,
+    alerts: saved().alerts,
+    muted: saved().muted,
     monitored: saved().monitored,
     typing: saved().typing,
     secure: SECURE,
@@ -193,6 +200,7 @@ function draw() {
   $('topic').title = active.topic;
   $('line').placeholder = active.kind === 'server' ? 'Type /join #channel, or /help' : `Message ${active.name}`;
 
+  drawMute();
   drawBuffers();
   drawMembers();
   drawLink();
@@ -229,6 +237,21 @@ function bufferItem(buffer) {
   return bufferItems.get(buffer);
 }
 
+function drawMute() {
+  const muted = client.isMuted(client.active);
+  const label = `Mute ${client.active.name}`;
+  $('mute').hidden = client.active === client.server;
+  $('mute').setAttribute('aria-pressed', String(muted));
+  $('mute').setAttribute('aria-label', label);
+  $('mute').title = muted ? `${client.active.name} is muted` : label;
+  $('mute').textContent = muted ? '🔕' : '🔔';
+}
+
+$('mute').addEventListener('click', () => {
+  client.mute(client.active.name, !client.isMuted(client.active));
+  changed();
+});
+
 function drawBuffers() {
   let mentions = 0;
   const focused = document.activeElement?.closest('#buffers li');
@@ -238,9 +261,11 @@ function drawBuffers() {
     const item = bufferItem(buffer);
     const button = item.firstChild;
     const name = button.firstChild;
+    const muted = client.isMuted(buffer);
     if (name.textContent !== buffer.name) name.textContent = buffer.name;
     button.classList.toggle('current', current);
-    button.classList.toggle('unread', buffer.unread > 0);
+    button.classList.toggle('unread', buffer.unread > 0 && !muted);
+    button.classList.toggle('muted', muted);
     button.classList.toggle('gone', buffer.kind === 'channel' && !buffer.joined);
     if (current) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
@@ -254,7 +279,7 @@ function drawBuffers() {
     return item;
   }));
   if (focused && !focused.isConnected) $('buffers').children[position]?.firstChild.focus();
-  $('elsewhere').hidden = !client.buffers.some((b) => b !== client.active && b.unread);
+  $('elsewhere').hidden = !client.buffers.some((b) => b !== client.active && b.unread && !client.isMuted(b));
   const count = mentions ? `(${mentions}) ` : '';
   document.title = `${count}${client.active.name} – RelayIRC`;
 }
@@ -308,6 +333,8 @@ let drawnBuffer = null;
 let drawnRevision = 0;
 let drawnLine = 0;
 let drawnDay = '';
+/** The latest lines about who comes and goes, if nothing was said since. */
+let run = null;
 const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 40;
 
 function drawLog() {
@@ -322,6 +349,7 @@ function drawLog() {
     drawnRevision = buffer.revision;
     drawnLine = 0;
     drawnDay = '';
+    run = null;
   }
   const hasHistory = client.hasHistory(buffer);
   $('earlier').hidden = !hasHistory || buffer.complete;
@@ -337,7 +365,7 @@ function drawLog() {
   const arrived = drawnLine > 0 && visible.length > 0;
   const border = rows.querySelector('.new');
   if (border && border.dataset.before !== String(buffer.firstNew?.id)) border.remove();
-  rows.append(...visible.flatMap(row));
+  for (const fold of new Set(visible.map(append))) fold?.update();
   // Earlier messages were added later, so the last line may not be the newest.
   for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
   for (const id of buffer.reacted) {
@@ -362,6 +390,49 @@ function drawLog() {
   const kept = keep && rows.querySelector(`[data-id="${keep.id}"]`);
   if (kept) log.scrollTop += kept.getBoundingClientRect().top - keep.top;
   if (arrived) $('newer').hidden = false;
+}
+
+/** Adds a line at the end. Returns what it was folded into, if anything. */
+function append(line) {
+  const nodes = row(line);
+  if (!line.presence) run = null;
+  else if (!run || nodes.length > 1 || run.lines.length >= MAX_FOLDED) run = { lines: [], nodes: [], fold: null };
+  if (run) {
+    run.lines.push(line);
+    if (run.fold) return run.fold;
+    run.nodes.push(nodes.at(-1));
+  }
+  rows.append(...nodes);
+  if (!run || run.lines.length < FOLD) return null;
+  run.fold = folded(run.lines);
+  run.nodes[0].replaceWith(run.fold.node);
+  for (const node of run.nodes) node.remove();
+  return run.fold;
+}
+
+/** One row for several lines, which shows them when it is clicked. */
+function folded(lines) {
+  const button = element('button');
+  button.type = 'button';
+  const time = element('time');
+  const all = element('div', 'all');
+  const node = element('div', 'fold', element('div', 'row event', time, element('p', '', button)), all);
+  node.dataset.id = lines[0].id;
+  // It is the lines that remember this, as they outlive the row.
+  let open = lines.some((line) => line.unfolded);
+  const update = () => {
+    setTime(time, lines.at(-1).time);
+    button.textContent = summary(lines.map((line) => line.presence));
+    button.setAttribute('aria-expanded', String(open));
+    if (open) all.append(...lines.slice(all.childElementCount).map(lineRow));
+    else all.replaceChildren();
+  };
+  button.addEventListener('click', () => {
+    open = !open;
+    for (const line of lines) line.unfolded = open;
+    update();
+  });
+  return { node, update };
 }
 
 /** The first row in view, which is to stay where it is. */
@@ -392,8 +463,18 @@ function row(line) {
     border.dataset.before = line.id;
     nodes.push(border);
   }
-  const time = element('time', '', line.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
-  time.dateTime = line.time.toISOString();
+  nodes.push(lineRow(line));
+  return nodes;
+}
+
+function setTime(node, time) {
+  node.textContent = time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  node.dateTime = time.toISOString();
+}
+
+function lineRow(line) {
+  const time = element('time');
+  setTime(time, line.time);
   const content = element('p');
   if (line.from) {
     content.append(element('span', `from ${colour(line.from)}`, line.kind === 'action' ? `* ${line.from}` : line.from), ' ');
@@ -409,8 +490,7 @@ function row(line) {
     node.dataset.msgid = line.msgid;
     node.append(reactions(client.active, line));
   }
-  nodes.push(node);
-  return nodes;
+  return node;
 }
 
 /** The text of a message as nodes. */
@@ -853,8 +933,9 @@ new ResizeObserver(() => {
 }).observe(log);
 
 const { nick = '', channels = ['#lobby'] } = saved();
-$('nick').value = nick;
-$('channels').value = channels.join(' ');
+// The user may have been faster than this file.
+$('nick').value ||= nick;
+$('channels').value ||= channels.join(' ');
 $('password-field').hidden = !SECURE;
 $('insecure').hidden = SECURE;
 welcome('');

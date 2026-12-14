@@ -210,6 +210,22 @@ them for secrets.
 
 A line marks where new messages begin, if some came while you were not looking.
 
+### Alerts, muting, and who comes and goes
+
+Messages that name you, answer you or are private alert you: they are marked, and cause a notification or a
+bell if you turned that on.
+
+| Command | Effect |
+|---|---|
+| `/alert <word>`, `/unalert <word>` | Be alerted to a word or phrase too, or no longer. Case does not matter, and only whole words count. `/alert` lists them |
+| `/mute`, `/unmute` | Not be alerted to anything in this conversation, or again. Takes a name for another one. The bell button on the web page does the same |
+
+A muted conversation still counts its unread messages, but quietly, even if they name you. Both lists are kept
+by the browser, not the server; for the terminal client, use `--alert <word>` and `--mute <name>`.
+
+Three or more lines in a row about people joining, leaving or changing names become one, such as "carol and
+dave joined; bob left". Click it to see each of them; in the terminal client, `/fold` does so for the conversation.
+
 ### Searching
 
 `/search <words>` finds messages in the conversation you are looking at that contain all of the words, also as
