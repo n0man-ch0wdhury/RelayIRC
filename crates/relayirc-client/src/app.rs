@@ -42,11 +42,16 @@ const WANTED_CAPS: [&str; 13] = [
     SEARCH,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 36] = [
+const COMMANDS: [(&str, &str, &str); 40] = [
     (
         "/bell",
         "<on|off>",
         "ring for mentions and private messages",
+    ),
+    (
+        "/alert",
+        "[word]",
+        "be alerted to messages with this word or phrase, or list such words",
     ),
     ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/color", "<colour> <text>", "say something in a colour"),
@@ -89,6 +94,11 @@ const COMMANDS: [(&str, &str, &str); 36] = [
         "be told when someone comes and goes, or list them",
     ),
     ("/msg", "<target> [text]", "send or open a private message"),
+    (
+        "/mute",
+        "[conversation]",
+        "not be alerted to anything in a conversation; in the first window, list those",
+    ),
     ("/names", "[#channel]", "refresh the member list"),
     ("/nick", "<nick>", "change your nickname"),
     (
@@ -135,9 +145,15 @@ const COMMANDS: [(&str, &str, &str); 36] = [
         "<on|off>",
         "whether others see that you are typing",
     ),
+    ("/unalert", "<word>", "no longer be alerted to this word"),
     ("/unignore", "<nick>", "show again what someone writes"),
     ("/unkline", "<address>", "lift a server ban"),
     ("/unmonitor", "<nick>", "no longer be told"),
+    (
+        "/unmute",
+        "[conversation]",
+        "be alerted to a conversation again",
+    ),
     ("/whois", "<nick>", "look someone up"),
 ];
 
@@ -523,6 +539,10 @@ pub struct Identity {
     pub channels: Vec<String>,
     /// Nicknames of people whose messages are hidden.
     pub ignored: Vec<String>,
+    /// Words to be alerted to, as to the nickname.
+    pub alerts: Vec<String>,
+    /// Names of channels and conversations that never alert.
+    pub muted: Vec<String>,
     /// Nicknames of people to be told about when they come and go.
     pub monitored: Vec<String>,
 }
@@ -595,6 +615,10 @@ pub struct App {
     absent: HashSet<String>,
     /// People whose messages are hidden, by key.
     ignored: BTreeMap<String, String>,
+    /// Words to be alerted to, by their lower case.
+    alerts: BTreeMap<String, String>,
+    /// Conversations that never alert, by key.
+    muted: BTreeMap<String, String>,
     /// People we want to hear about, by key, and whether they are online.
     monitored: BTreeMap<String, (String, Option<bool>)>,
     /// Keys of other names that ignored people have taken, and of the name
@@ -660,6 +684,18 @@ impl App {
                 .ignored
                 .iter()
                 .map(|nick| (irc_lower(nick), nick.clone()))
+                .collect(),
+            alerts: identity
+                .alerts
+                .iter()
+                .map(|word| word.trim())
+                .filter(|word| !word.is_empty())
+                .map(|word| (word.to_lowercase(), word.to_owned()))
+                .collect(),
+            muted: identity
+                .muted
+                .iter()
+                .map(|name| (irc_lower(name), name.clone()))
                 .collect(),
             aliases: HashMap::new(),
             monitored: identity
@@ -764,6 +800,7 @@ impl App {
         // Our own may come from another device.
         let own = irc_eq(&line.from, &self.nick);
         let seen = index == self.active && self.focused;
+        let muted = self.is_muted(&self.buffers[index].name);
         let buffer = &mut self.buffers[index];
         if buffer.looked && !seen && !own && line.is_said() {
             buffer.looked = false;
@@ -773,7 +810,7 @@ impl App {
         }
         if index != self.active && !own && !matches!(line.kind, LineKind::Event | LineKind::Info) {
             buffer.unread += 1;
-            buffer.highlight |= line.highlight;
+            buffer.highlight |= line.highlight && !muted;
         }
         buffer.push(line);
     }
@@ -927,6 +964,74 @@ impl App {
         let key = irc_lower(nick);
         !irc_eq(nick, &self.nick)
             && (self.ignored.contains_key(&key) || self.aliases.contains_key(&key))
+    }
+
+    pub fn is_muted(&self, name: &str) -> bool {
+        self.muted.contains_key(&irc_lower(name))
+    }
+
+    /// `/mute` and `/unmute`.
+    fn mute(&mut self, name: &str, wanted: bool) {
+        if name.is_empty() && self.active == 0 {
+            let names: Vec<&str> = self.muted.values().map(String::as_str).collect();
+            let text = if names.is_empty() {
+                "No conversation is muted".into()
+            } else {
+                format!("Muted: {}", names.join(" "))
+            };
+            return self.info(self.active, text);
+        }
+        let name = if name.is_empty() {
+            self.active_buffer().name.clone()
+        } else {
+            name.to_owned()
+        };
+        if self.is_muted(&name) == wanted {
+            let state = if wanted { "already" } else { "not" };
+            return self.error(format!("{name} is {state} muted"));
+        }
+        let text = if wanted {
+            if let Some(index) = self.find(&name) {
+                self.buffers[index].highlight = false;
+            }
+            self.muted.insert(irc_lower(&name), name.clone());
+            format!("Nothing in {name} alerts you any more. /unmute {name} to undo this")
+        } else {
+            self.muted.remove(&irc_lower(&name));
+            format!("You are alerted to {name} again")
+        };
+        self.info(self.active, text);
+    }
+
+    /// `/alert` and `/unalert`.
+    fn change_alerts(&mut self, words: &str, wanted: bool) {
+        if words.is_empty() {
+            let all: Vec<&str> = self.alerts.values().map(String::as_str).collect();
+            let text = if all.is_empty() {
+                "You are alerted to your name only".into()
+            } else {
+                format!("You are alerted to: {}", all.join(", "))
+            };
+            return self.info(self.active, text);
+        }
+        let key = words.to_lowercase();
+        if self.alerts.contains_key(&key) == wanted {
+            let state = if wanted { "already" } else { "not" };
+            return self.error(format!("'{words}' is {state} on the list"));
+        }
+        let text = if wanted {
+            self.alerts.insert(key, words.into());
+            format!("You will be alerted to '{words}'")
+        } else {
+            self.alerts.remove(&key);
+            format!("You are no longer alerted to '{words}'")
+        };
+        self.info(self.active, text);
+    }
+
+    /// Whether a text has our name in it, or a word that we look out for.
+    fn concerns(&self, text: &str) -> bool {
+        mentions(text, &self.nick) || self.alerts.keys().any(|words| contains(text, words))
     }
 
     /// Once we cannot see them any more, anyone might take the other name of
@@ -1775,14 +1880,15 @@ impl App {
         let private = self.buffers[index].kind == BufferKind::Query;
         let original = self.buffers[index].line(reply);
         let to_us = original.is_some_and(|line| irc_eq(&line.from, &self.nick));
-        let highlight = !irc_eq(from, &self.nick)
-            && !notice
-            && (private || to_us || mentions(&text, &self.nick));
+        let highlight =
+            !irc_eq(from, &self.nick) && !notice && (private || to_us || self.concerns(&text));
         let about = match original {
             Some(line) => format!("[re {}: {}] ", line.from, shorten(&line.preview())),
             None => String::new(),
         };
-        if highlight && live && self.bell && !(self.focused && index == self.active) {
+        let watched = self.focused && index == self.active;
+        let muted = self.is_muted(&self.buffers[index].name);
+        if highlight && live && self.bell && !watched && !muted {
             self.ringing = true;
         }
         let line = Line {
@@ -1829,6 +1935,9 @@ impl App {
             let conversation = buffer.kind == BufferKind::Query && irc_eq(&buffer.name, from);
             if conversation {
                 buffer.name = to.into();
+                if self.muted.remove(&irc_lower(from)).is_some() {
+                    self.muted.insert(irc_lower(to), to.into());
+                }
             }
             if let Some(member) = &member {
                 self.add_member(index, to, &member.status);
@@ -2252,6 +2361,11 @@ impl App {
         };
 
         match name.as_str() {
+            "/alert" => return self.change_alerts(args.trim_end(), true),
+            "/unalert" if !args.is_empty() => {
+                return self.change_alerts(args.trim_end(), false);
+            }
+            "/mute" | "/unmute" => return self.mute(first, name == "/mute"),
             "/ignore" => return self.ignore(first),
             "/bell" | "/typing" if matches!(first, "on" | "off") => {
                 let on = first == "on";
@@ -2565,7 +2679,7 @@ impl App {
             .buffers
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.unread > 0)
+            .filter(|(_, b)| b.unread > 0 && !self.is_muted(&b.name))
             .collect();
         unread.sort_by_key(|(_, b)| Reverse(b.highlight));
         unread
@@ -2603,6 +2717,17 @@ fn parenthesized(reason: &str) -> String {
 fn mentions(text: &str, nick: &str) -> bool {
     let nick_char = |c: char| c.is_alphanumeric() || "-_[]{}\\|^`".contains(c);
     text.split(|c| !nick_char(c)).any(|word| irc_eq(word, nick))
+}
+
+/// Whether `text` contains these words, which are in lower case. They may be
+/// next to any sign, but not inside a longer word.
+fn contains(text: &str, words: &str) -> bool {
+    let text = text.to_lowercase();
+    let inside = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(words).any(|(start, found)| {
+        let after = &text[start + found.len()..];
+        !inside(text[..start].chars().next_back()) && !inside(after.chars().next())
+    })
 }
 
 /// Splits text into parts of at most `max` bytes, at spaces where possible and
@@ -2677,6 +2802,8 @@ mod tests {
             private: true,
             channels: vec!["#c".into()],
             ignored: vec![],
+            alerts: vec![],
+            muted: vec![],
             monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
@@ -2738,6 +2865,8 @@ mod tests {
             private: true,
             channels: vec!["#c".into()],
             ignored: vec![],
+            alerts: vec![],
+            muted: vec![],
             monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
@@ -2819,6 +2948,46 @@ mod tests {
         ctrl(&mut app, 'p');
         ctrl(&mut app, 'p');
         assert_eq!(app.active, 2, "switching wraps around");
+    }
+
+    #[test]
+    fn what_alerts_the_user() {
+        // The same as for the web client.
+        assert!(contains("The Deploy-failed!", "deploy") && contains("we use C++.", "c++"));
+        assert!(contains("É: a big  no", "é"));
+        assert!(!contains("redeployed", "deploy") && !contains("a big no", "big n"));
+
+        let mut app = joined();
+        app.bell = true;
+        app.switch(0);
+        enter(&mut app, "/alert");
+        assert_eq!(last(&app, 0).text, "You are alerted to your name only");
+        enter(&mut app, "/alert Big release");
+        enter(&mut app, "/alert big RELEASE");
+        assert_eq!(last(&app, 0).text, "'big RELEASE' is already on the list");
+        feed(&mut app, ":vic!u@h PRIVMSG #c :the \u{2}big\u{2} release");
+        assert!(app.take_bell() && app.buffers[1].highlight);
+
+        enter(&mut app, "/mute #C");
+        assert!(!app.buffers[1].highlight && app.activity().is_empty());
+        enter(&mut app, "/mute #c");
+        assert_eq!(last(&app, 0).text, "#c is already muted");
+        feed(&mut app, ":vic!u@h PRIVMSG #c :me: big release");
+        assert!(!app.take_bell() && !app.buffers[1].highlight);
+        assert!(last(&app, 1).highlight, "still marked for those who look");
+        assert_eq!(app.buffers[1].unread, 2);
+        enter(&mut app, "/mute");
+        assert_eq!(last(&app, 0).text, "Muted: #C");
+        app.switch(1);
+        enter(&mut app, "/unmute");
+        enter(&mut app, "/unalert BIG release");
+        feed(&mut app, ":vic!u@h PRIVMSG #c :big release");
+        assert!(!last(&app, 1).highlight);
+
+        feed(&mut app, ":vic!u@h PRIVMSG me :psst");
+        enter(&mut app, "/mute vic");
+        feed(&mut app, ":vic!u@h NICK vicky");
+        assert!(app.is_muted("vicky") && !app.is_muted("vic"));
     }
 
     #[test]
@@ -2946,6 +3115,8 @@ mod tests {
             private: true,
             channels: vec![],
             ignored: vec![],
+            alerts: vec![],
+            muted: vec![],
             monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);

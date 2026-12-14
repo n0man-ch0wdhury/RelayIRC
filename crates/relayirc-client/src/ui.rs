@@ -99,6 +99,8 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         .map(|(index, buffer)| {
             let style = if index == app.active {
                 Style::new().add_modifier(Modifier::REVERSED)
+            } else if app.is_muted(&buffer.name) {
+                DIM
             } else if buffer.highlight {
                 Style::new()
                     .fg(Color::LightRed)
@@ -379,6 +381,8 @@ mod tests {
             private: true,
             channels: vec![],
             ignored: vec![],
+            alerts: vec![],
+            muted: vec![],
             monitored: vec![],
         };
         let mut app = App::new("irc.test", &identity);
