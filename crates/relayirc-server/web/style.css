@@ -15,10 +15,10 @@
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body { background: var(--ground); color: var(--text); }
-button, input { font: inherit; color: inherit; }
+button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 1px solid var(--line); border-radius: 6px; padding: .3rem .75rem; }
 button:hover { border-color: var(--accent); }
-input { width: 100%; background: var(--ground); border: 1px solid var(--line); border-radius: 6px; padding: .45rem .65rem; }
+input, textarea { width: 100%; background: var(--ground); border: 1px solid var(--line); border-radius: 6px; padding: .45rem .65rem; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 ul { list-style: none; padding: 0; }
 a { color: var(--accent); }
@@ -126,7 +126,8 @@ button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .reactions:empty { display: none; }
 .reactions button { border-radius: 1rem; padding: 0 .5rem; font-size: .87rem; }
 .reactions [aria-pressed="true"] { border-color: var(--accent); background: var(--mark); }
-#compose { display: flex; gap: .5rem; padding: .6rem 1rem; border-top: 1px solid var(--line); }
+#line { display: block; resize: none; max-height: 10rem; }
+#compose { display: flex; align-items: flex-end; gap: .5rem; padding: .6rem 1rem; border-top: 1px solid var(--line); }
 
 .n0 { color: light-dark(#a3360f, #ee9a75); }
 .n1 { color: light-dark(#7a5400, #d8b25a); }
@@ -173,7 +174,7 @@ button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 
 @media (max-width: 760px) {
   /* Smaller text would make phones zoom in on the input. */
-  input { font-size: 16px; }
+  input, textarea { font-size: 16px; }
   #chat, #chat.alone { grid-template-columns: minmax(0, 1fr); }
   #show-buffers, #show-members { display: block; }
   #sidebar, #members { display: none; position: fixed; z-index: 1; top: 3.4rem; bottom: 0; width: min(17rem, 85vw); box-shadow: 0 0 2rem #0006; }

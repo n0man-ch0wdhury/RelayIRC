@@ -668,3 +668,41 @@ test('who came and went, in short', () => {
   feed(':x!u@h JOIN #c', ':x!u@h NICK y', ':y!u@h PART #c', ':vic!u@h QUIT', ':op!u@h TOPIC #c :t');
   assert.deepEqual(channel.lines.slice(-5).map((l) => l.presence?.kind), ['join', 'rename', 'leave', 'leave', undefined]);
 });
+
+test('messages of several lines', () => {
+  const { client, feed, take } = start();
+  client.opened();
+  feed('CAP * LS * :batch message-tags echo-message', 'CAP * LS :relayirc/edit draft/multiline=max-bytes=600,max-lines=4',
+    'CAP * ACK :batch message-tags echo-message relayirc/edit draft/multiline', ':s 001 me :Welcome', ':me!u@h JOIN #c');
+  take();
+  const channel = client.active;
+  feed('@msgid=1;+reply=0 :vic!u@h BATCH +a draft/multiline #c', '@batch=a :vic!u@h PRIVMSG #c :one \x02me',
+    '@batch=a :vic!u@h PRIVMSG #c :', '@batch=a :vic!u@h PRIVMSG #c :tw', '@batch=a;draft/multiline-concat :vic!u@h PRIVMSG #c :o', ':vic!u@h BATCH -a');
+  assert.deepEqual([last(channel).text, last(channel).msgid, last(channel).from], ['one me\n\ntwo', '1', 'vic']);
+  assert.ok(last(channel).highlight);
+  assert.equal(veiled(last(channel)), 'one me  two');
+
+  client.input('\n  a\n\n**b**\n ');
+  assert.deepEqual(take(), ['BATCH +m1 draft/multiline #c', '@batch=m1 PRIVMSG #c :  a', '@batch=m1 PRIVMSG #c :',
+    '@batch=m1 PRIVMSG #c :\x02b\x02', 'BATCH -m1']);
+  client.input('x'.repeat(500));
+  assert.deepEqual(take().map((l) => l.split(' ')[0]), ['BATCH', '@batch=m2', '@batch=m2;draft/multiline-concat', 'BATCH']);
+  assert.equal(client.input('1\n2\n3\n4\n5'), false);
+  assert.equal(client.input('x'.repeat(601)), false);
+  assert.match(last(channel).text, /600 bytes/);
+  client.input('/me waves\nslowly');
+  assert.deepEqual(take(), ['PRIVMSG #c :\x01ACTION waves slowly\x01']);
+
+  feed('@msgid=2 :me!u@h PRIVMSG #c :short');
+  channel.editing = last(channel);
+  client.input('now\nlong');
+  assert.deepEqual(take()[0], '@+draft/edit=2 BATCH +m3 draft/multiline #c');
+  feed('@msgid=3;+draft/edit=2 :me!u@h BATCH +b draft/multiline #c', '@batch=b :me!u@h PRIVMSG #c :now',
+    '@batch=b :me!u@h PRIVMSG #c :long', ':me!u@h BATCH -b');
+  assert.deepEqual([last(channel).text, last(channel).edited > 0], ['now\nlong', true]);
+
+  // Without the capability, each is a message.
+  const old = joined();
+  old.client.input('a\n\nb');
+  assert.deepEqual(old.take(), ['PRIVMSG #c :a', 'PRIVMSG #c :b']);
+});

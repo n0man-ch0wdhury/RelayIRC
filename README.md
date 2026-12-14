@@ -226,6 +226,14 @@ by the browser, not the server; for the terminal client, use `--alert <word>` an
 Three or more lines in a row about people joining, leaving or changing names become one, such as "carol and
 dave joined; bob left". Click it to see each of them; in the terminal client, `/fold` does so for the conversation.
 
+### Several lines
+
+A message can have up to 24 lines. Press Shift+Enter for a new one on the web page, or Alt+Enter or Ctrl+J in the
+terminal client, which shows it as `↵` while you type. Pasted text keeps its lines and is never sent by itself.
+
+It is a single message, so it can be answered, edited and deleted as a whole. People with other IRC clients may
+get each line as a message of its own; of those, only the first disappears if you delete it.
+
 ### Searching
 
 `/search <words>` finds messages in the conversation you are looking at that contain all of the words, also as

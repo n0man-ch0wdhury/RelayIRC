@@ -8,7 +8,7 @@ const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
   'invite-notify', 'setname', 'draft/message-redaction', 'relayirc/edit',
-  'soju.im/search',
+  'soju.im/search', 'draft/multiline',
 ];
 const MAX_LINES = 2000;
 /** While typing, others are told this often, and believe it for twice as long. */
@@ -138,10 +138,16 @@ function withTags(tags, line) {
 }
 
 /** Removes formatting codes and characters that could disguise text. */
-export const clean = (text) => read(text).text;
+export const clean = (text) => read(text).text.replaceAll('\n', ' ');
 
 /** Splits text so that each piece takes at most `limit` bytes, at spaces if possible. */
 export function split(text, limit) {
+  const pieces = chop(text, limit);
+  return pieces.map((piece, i) => (i < pieces.length - 1 ? piece.trimEnd() : piece)).filter(Boolean);
+}
+
+/** The same, but the pieces together are exactly the text. */
+function chop(text, limit) {
   const size = (s) => new TextEncoder().encode(s).length;
   const pieces = [];
   let piece = '';
@@ -151,15 +157,22 @@ export function split(text, limit) {
     if (used + bytes > limit) {
       const space = piece.lastIndexOf(' ');
       const cut = space > piece.length / 2 ? space + 1 : piece.length;
-      pieces.push(piece.slice(0, cut).trimEnd());
+      pieces.push(piece.slice(0, cut));
       piece = piece.slice(cut);
       used = size(piece);
     }
     piece += char;
     used += bytes;
   }
-  if (piece) pieces.push(piece);
-  return pieces.filter((p) => p !== '');
+  return [...pieces, piece];
+}
+
+/** Text with line breaks, without blank lines around it. */
+function trimLines(text) {
+  const lines = text.split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  return lines.join('\n');
 }
 
 /** Whether `text` contains `nick` as a word of its own. */
@@ -348,6 +361,10 @@ export class Client {
     this.starting = null;
     /** Batches of earlier messages being received, by name. */
     this.batches = new Map();
+    /** What a message of several lines may have, if the server accepts those. */
+    this.multiline = null;
+    this.limits = { bytes: Infinity, lines: Infinity };
+    this.batchId = 0;
     /** Searches that the server has yet to answer, in order. */
     this.searches = [];
     this.canMonitor = false;
@@ -609,7 +626,22 @@ export class Client {
     this.send('CHATHISTORY', subcommand, buffer.name, from, String(limit));
   }
 
-  batch([name, type, target], tags) {
+  said(message) {
+    const { tags, command, params: [, text = ''] } = message;
+    const batch = this.batches.get(tags.get('batch'));
+    if (!batch?.opening) return this.edits(message) ? this.tagged(message) : this.text(message);
+    // A line of a message, which is complete at the end of the batch.
+    const between = batch.text === null || tags.has('draft/multiline-concat') ? '' : '\n';
+    batch.text = (batch.text ?? '') + between + text;
+    batch.command = command;
+  }
+
+  batch(message) {
+    const { params: [name, type, target], tags } = message;
+    if (name.startsWith('+') && type === 'draft/multiline') {
+      this.batches.set(name.slice(1), { opening: message, command: 'PRIVMSG', text: null });
+      return;
+    }
     if (name.startsWith('+') && type === 'chathistory') {
       const end = tags.has('draft/chathistory-end');
       this.batches.set(name.slice(1), { buffer: this.find(target), messages: [], end });
@@ -619,8 +651,9 @@ export class Client {
       this.batches.set(name.slice(1), { search: this.searches.shift(), messages: [] });
       return;
     }
-    const { buffer, search, messages, end } = this.batches.get(name.slice(1)) ?? {};
+    const { buffer, search, messages, end, opening, command, text } = this.batches.get(name.slice(1)) ?? {};
     this.batches.delete(name.slice(1));
+    if (text) this.said({ ...opening, command, params: [opening.params[2], text] });
     if (search) {
       for (const message of messages) this.found(search, message);
       this.endSearch(search);
@@ -914,8 +947,8 @@ export class Client {
       case 'TAGMSG': case 'REDACT': return this.tagged(message);
       case 'CAP': return this.capability(params);
       case 'AUTHENTICATE': return this.authenticate();
-      case 'PRIVMSG': case 'NOTICE': return this.edits(message) ? this.tagged(message) : this.text(message);
-      case 'BATCH': return this.batch(params, message.tags);
+      case 'PRIVMSG': case 'NOTICE': return this.said(message);
+      case 'BATCH': return this.batch(message);
       case 'JOIN': {
         const buffer = isMe ? this.open(arg(0)) : channel;
         if (!buffer) return;
@@ -1035,7 +1068,13 @@ export class Client {
 
   capability(params) {
     const [, verb = '', ...rest] = params;
-    const names = (rest.at(-1) ?? '').split(' ').filter(Boolean).map((c) => c.split('=')[0]);
+    const items = (rest.at(-1) ?? '').split(' ').filter(Boolean);
+    const names = items.map((c) => c.split('=')[0]);
+    const limits = items.find((c) => c.startsWith('draft/multiline='));
+    if (limits) {
+      const limit = (name) => Number(new RegExp(`\\b${name}=(\\d+)`).exec(limits)?.[1] ?? Infinity);
+      this.limits = { bytes: limit('max-bytes'), lines: limit('max-lines') };
+    }
     switch (verb.toUpperCase()) {
       case 'LS': {
         for (const name of names) this.offered.add(name);
@@ -1052,6 +1091,7 @@ export class Client {
       }
       case 'ACK':
         for (const name of names) this.caps.add(name);
+        if (['draft/multiline', 'batch', 'message-tags'].every((name) => this.caps.has(name))) this.multiline = this.limits;
         if (names.includes('sasl')) this.send('AUTHENTICATE', 'PLAIN');
         else this.register();
         return;
@@ -1326,17 +1366,23 @@ export class Client {
   // --- From the user
 
   /** Handles a line typed in. Problems are shown in the active buffer. */
+  /** False if that was not possible, which is then explained. */
   input(line) {
     try {
       if (!/^\/[^/ ]/.test(line)) {
         const text = line.replace(/^\/\//, '/');
         const { active } = this;
-        return active.editing ? this.edit(active, active.editing, text) : this.say(active, text);
+        if (active.editing) this.edit(active, active.editing, text);
+        else this.say(active, text);
+        return true;
       }
       const [name, args] = cutWord(line.slice(1));
-      this.command(name.toLowerCase(), args);
+      const texts = ['color', 'edit', 'msg', 'reply'].includes(name.toLowerCase());
+      this.command(name.toLowerCase(), texts ? args : args.replaceAll('\n', ' '));
+      return true;
     } catch (error) {
       this.error(error.message);
+      return false;
     }
   }
 
@@ -1349,13 +1395,32 @@ export class Client {
     if (!this.registered) throw new Error('Not connected');
     if (!this.canEdit(buffer, line)) throw new Error('This message cannot be changed');
     const action = line.kind === 'action';
-    const coded = write(text);
-    if (split(coded, this.room(buffer, action)).length !== 1) throw new Error('The new text is too long for one message');
+    const typed = action ? text.replaceAll('\n', ' ') : trimLines(text);
+    if (typed !== marked(line)) this.post(buffer, { '+draft/edit': line.msgid }, write(typed), action);
     buffer.editing = null;
     buffer.toldTyping = 0;
-    if (text === marked(line)) return;
-    const body = action ? `${ACTION}${coded}\x01` : coded;
-    this.transmit(withTags({ '+draft/edit': line.msgid }, `PRIVMSG ${buffer.name} :${body}`));
+  }
+
+  /** Sends a text, with its codes, as one message. */
+  post(buffer, tags, coded, action) {
+    const room = this.room(buffer, action);
+    const lines = coded.split('\n').flatMap((line) => chop(line, room).map((piece, i) => [piece, i > 0]));
+    if (lines.length === 1) {
+      const body = action ? `${ACTION}${coded}\x01` : coded;
+      return this.transmit(withTags(tags, `PRIVMSG ${buffer.name} :${body}`));
+    }
+    if (action || !this.multiline) throw new Error('This is too long for one message');
+    const most = this.multiline;
+    if (lines.length > most.lines) throw new Error(`A message can have ${most.lines} lines, and this needs ${lines.length}`);
+    if (new TextEncoder().encode(coded).length > most.bytes) throw new Error(`This is too long: a message can have ${most.bytes} bytes`);
+    this.batchId += 1;
+    const name = `m${this.batchId}`;
+    this.transmit(withTags(tags, `BATCH +${name} draft/multiline ${buffer.name}`));
+    for (const [piece, continues] of lines) {
+      const mark = continues ? ';draft/multiline-concat' : '';
+      this.transmit(`@batch=${name}${mark} PRIVMSG ${buffer.name} :${piece}`);
+    }
+    this.transmit(`BATCH -${name}`);
   }
 
   say(buffer, text, action = false, answering = buffer.replying, coded = write(text)) {
@@ -1363,23 +1428,37 @@ export class Client {
     if (!this.registered) throw new Error('Not connected');
     if (!text.trim()) return;
     let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
+    let messages;
+    if (this.multiline && !action) {
+      messages = [trimLines(coded)];
+      this.post(buffer, { '+reply': replyTo }, messages[0], action);
+    } else {
+      messages = this.divided(buffer, action ? coded.replaceAll('\n', ' ') : coded, action);
+      for (const message of messages) {
+        this.post(buffer, { '+reply': replyTo }, message, action);
+        replyTo = '';
+      }
+    }
+    if (!this.caps.has('echo-message')) {
+      for (const message of messages) this.add(buffer, action ? 'action' : 'message', message, { from: this.nick });
+    }
     buffer.replying = null;
     buffer.firstNew = null;
     // The message itself says that we are done.
     buffer.toldTyping = 0;
+  }
+
+  /** A message for each line, and more for long ones. */
+  divided(buffer, coded, action) {
     // Formatting goes on in the next piece, which takes some room.
     const codes = clean(coded) === coded ? 0 : 12;
     let carried = '';
-    for (const part of split(coded, this.room(buffer, action) - codes)) {
+    const lines = coded.split('\n').filter((line) => line.trim());
+    return lines.flatMap((line) => split(line, this.room(buffer, action) - codes)).map((part) => {
       const piece = carried + part;
       carried = codes ? unfinished(piece) : '';
-      const body = action ? `${ACTION}${piece}\x01` : piece;
-      this.transmit(withTags({ '+reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
-      replyTo = '';
-      if (!this.caps.has('echo-message')) {
-        this.add(buffer, action ? 'action' : 'message', piece, { from: this.nick });
-      }
-    }
+      return piece;
+    });
   }
 
   command(name, args) {
@@ -1400,7 +1479,7 @@ export class Client {
       for (const [command, [usage, summary]] of Object.entries(COMMANDS)) {
         this.info(`/${command} ${usage} - ${summary}`);
       }
-      return this.info('Tab completes names, Up and Down recall what you typed');
+      return this.info('Tab completes names, Up and Down recall what you typed, Shift+Enter starts a new line');
     }
     if (name === 'ignore' && !first) {
       const names = [...this.ignored.values()].join(' ');

@@ -16,7 +16,8 @@ export const COLOURS = ['white', 'black', 'navy', 'green', 'red', 'brown', 'purp
 /** Longest first. What is in `code` stays as it is. */
 const MARKS = [['**', '\x02', '\x02'], ['~~', '\x1e', '\x1e'], ['||', SPOILER, COLOUR], ['`', '\x11', '\x11'], ['*', '\x1d', '\x1d']];
 
-const UNSEEN = /[\p{Cc}\p{Bidi_Control}]/u;
+/** Line breaks are to be seen. */
+const UNSEEN = /(?!\n)[\p{Cc}\p{Bidi_Control}]/u;
 const WORD = /[\p{L}\p{N}]/u;
 
 function scan(text) {
@@ -133,8 +134,8 @@ export function pieces({ text, spans }) {
   return all;
 }
 
-/** What may be shown where people have not asked for spoilers. */
-export const veiled = (line) => pieces(line).map(([text, style]) => (style.spoiler ? '▒▒▒' : text)).join('');
+/** What may be shown, in one line, where people have not asked for spoilers. */
+export const veiled = (line) => pieces(line).map(([text, style]) => (style.spoiler ? '▒▒▒' : text)).join('').replaceAll('\n', ' ');
 
 /** What someone may have typed to get this, as far as that can be said. */
 export function marked(line) {

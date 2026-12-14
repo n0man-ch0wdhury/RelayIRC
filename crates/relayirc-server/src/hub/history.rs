@@ -2,6 +2,7 @@
 
 use relayirc_proto::PrefixRef;
 
+use super::multiline::expand;
 use super::*;
 use crate::history::{Entry, Position, Selection, Settings, micros, other_party};
 
@@ -341,12 +342,12 @@ fn batch(
         }
         messages.push(start);
     }
-    messages.extend(entries.iter().map(|entry| {
+    messages.extend(entries.iter().flat_map(|entry| {
         let mut message = replayed(entry, view, caps, &name);
         if caps.message_tags && missed.contains(&entry.id) {
             message.tags.push(Tag::new("relayirc/missed", ""));
         }
-        message
+        expand(message, entry.id, caps)
     }));
     if caps.batch {
         messages.push(marker('-'));
@@ -625,6 +626,7 @@ pub(super) fn replayed(entry: &Entry, view: &View, caps: Caps, batch: &str) -> M
     let time = time.format("[%m-%d %H:%M UTC]");
     message.trailing(match entry.text.strip_prefix("\u{1}ACTION ") {
         Some(action) => format!("\u{1}ACTION {time} {action}"),
-        None => format!("{time} {}", entry.text),
+        // On each line, as each may become a message.
+        None => format!("{time} {}", entry.text.replace('\n', &format!("\n{time} "))),
     })
 }
