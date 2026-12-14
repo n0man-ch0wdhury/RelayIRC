@@ -63,11 +63,13 @@ export class User {
     this.log = page.getByRole('log');
     this.problems = [];
     page.on('pageerror', (error) => this.problems.push(String(error)));
-    /** What happened since the user pressed the button, for `join`. */
+    /** What happened since the page was opened, for `join`. */
     this.events = [];
     this.started = 0;
     const note = (what) => this.events.push(`${Date.now() - this.started} ms: ${what}`);
     page.on('console', (message) => note(`console: ${message.text()}`));
+    page.on('requestfailed', (request) => note(`${request.url()} failed: ${request.failure()?.errorText}`));
+    page.on('load', () => note('page loaded'));
     page.on('websocket', (socket) => {
       note('connecting');
       socket.once('framesent', () => note('first line sent'));
@@ -78,12 +80,13 @@ export class User {
   }
 
   async enter(nick, { password = '', channels = '#lobby' } = {}) {
+    this.events.length = 0;
+    this.started = Date.now();
     await this.page.goto(`http://localhost:${this.relay.port}/`);
     await this.page.getByLabel('Nickname').fill(nick);
     if (password) await this.page.locator('#password').fill(password);
     await this.page.getByLabel('Channels').fill(channels);
-    this.events.length = 0;
-    this.started = Date.now();
+    this.events.push(`${Date.now() - this.started} ms: pressing the button`);
     await this.page.getByRole('button', { name: 'Connect' }).click();
   }
 
@@ -94,6 +97,7 @@ export class User {
     } catch (error) {
       // This has happened on slow machines only, where nobody can look.
       const page = await this.page.locator('body').innerText();
+      this.events.push(`the nickname typed is now '${await this.page.locator('#nick').inputValue()}'`);
       throw new Error(`${nick} could not join.\n${this.events.join('\n')}\nThe page: ${page}\n${error.message}`);
     }
   }

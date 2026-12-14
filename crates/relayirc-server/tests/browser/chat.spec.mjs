@@ -281,6 +281,23 @@ test('typing, and notifications', async ({ visitor }) => {
   expect(await alice.page.evaluate(() => globalThis.shown)).toEqual(['bob in #lobby: alice: two']);
 });
 
+test('what is typed before the page has loaded is kept', async ({ visitor, relay }) => {
+  const alice = await visitor();
+  const { page } = alice;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route('**/app.js', async (route) => { await held; await route.continue(); });
+  await page.goto(`http://localhost:${relay.port}/`, { waitUntil: 'commit' });
+  await page.getByLabel('Nickname').fill('alice');
+  await page.getByLabel('Channels').fill('#slow');
+  const pressed = page.getByRole('button', { name: 'Connect' }).click();
+  await page.waitForTimeout(200);
+  release();
+  await pressed;
+  await alice.sees('alice joined');
+  await expect(alice.conversation('#slow')).toBeVisible();
+});
+
 test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
   const alice = await visitor();
   await alice.join('alice');

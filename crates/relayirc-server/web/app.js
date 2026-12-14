@@ -933,8 +933,9 @@ new ResizeObserver(() => {
 }).observe(log);
 
 const { nick = '', channels = ['#lobby'] } = saved();
-$('nick').value = nick;
-$('channels').value = channels.join(' ');
+// The user may have been faster than this file.
+$('nick').value ||= nick;
+$('channels').value ||= channels.join(' ');
 $('password-field').hidden = !SECURE;
 $('insecure').hidden = SECURE;
 welcome('');
