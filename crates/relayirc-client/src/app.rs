@@ -29,7 +29,10 @@ const QUOTE_LEN: usize = 30;
 /// Messages shown by `/search`.
 const MAX_FOUND: usize = 20;
 const SEARCH: &str = "soju.im/search";
-const WANTED_CAPS: [&str; 13] = [
+/// Messages of several lines, and the mark of lines that continue others.
+const MULTILINE: &str = "draft/multiline";
+const CONCAT: &str = "draft/multiline-concat";
+const WANTED_CAPS: [&str; 14] = [
     "message-tags",
     "server-time",
     "echo-message",
@@ -43,6 +46,7 @@ const WANTED_CAPS: [&str; 13] = [
     "draft/message-redaction",
     "relayirc/edit",
     SEARCH,
+    MULTILINE,
 ];
 /// Command, usage and summary, for `/help` and completion.
 const COMMANDS: [(&str, &str, &str); 41] = [
@@ -495,7 +499,11 @@ impl Input {
         let visible = secret_start(&self.text).unwrap_or(self.text.len());
         let mask = |s: &str| -> String {
             s.char_indices()
-                .map(|(i, c)| if i < visible { c } else { '*' })
+                .map(|(i, c)| match c {
+                    _ if i >= visible => '*',
+                    '\n' => '↵',
+                    c => c,
+                })
                 .collect()
         };
         (mask(&self.text), mask(&self.text[..self.cursor]).len())
@@ -504,7 +512,7 @@ impl Input {
     /// Start of the word before the cursor, skipping spaces next to it.
     fn word_start(&self) -> usize {
         let before = self.text[..self.cursor].trim_end();
-        before.rfind(' ').map_or(0, |i| i + 1)
+        before.rfind([' ', '\n']).map_or(0, |i| i + 1)
     }
 }
 
@@ -636,6 +644,16 @@ pub struct App {
     tags: bool,
     /// The server lets people change messages, and checks who does.
     edits: bool,
+    /// Bytes and lines in a message, if it can have several lines.
+    multiline: Option<(usize, usize)>,
+    /// The same, as offered by the server.
+    limits: (usize, usize),
+    /// Messages of several lines sent, to name them.
+    batches: u64,
+    /// One being received: the name of its batch, and what came so far.
+    gathering: Option<(String, Message)>,
+    /// What was entered could not be sent.
+    returned: bool,
     /// The server can search what it has stored.
     searches: bool,
     /// Searches that the server has yet to answer, in order.
@@ -712,6 +730,11 @@ impl App {
             echo: false,
             tags: false,
             edits: false,
+            multiline: None,
+            limits: (usize::MAX, usize::MAX),
+            batches: 0,
+            gathering: None,
+            returned: false,
             searches: false,
             searching: VecDeque::new(),
             finding: None,
@@ -938,6 +961,8 @@ impl App {
         self.echo = false;
         self.tags = false;
         self.edits = false;
+        self.multiline = None;
+        self.gathering = None;
         self.searches = false;
         self.searching.clear();
         self.finding = None;
@@ -1212,6 +1237,21 @@ impl App {
             "PONG" => {}
             "TAGMSG" => self.on_tags(message),
             "REDACT" => self.on_deleted(from, message),
+            "BATCH" if arg(1) == MULTILINE => {
+                if let Some(name) = arg(0).strip_prefix('+') {
+                    let mut whole = Message::new("PRIVMSG").param(arg(2));
+                    whole.prefix.clone_from(&message.prefix);
+                    whole.tags.clone_from(&message.tags);
+                    self.gathering = Some((name.into(), whole));
+                }
+            }
+            "BATCH"
+                if let Some((_, whole)) = self
+                    .gathering
+                    .take_if(|(name, _)| arg(0).strip_prefix('-') == Some(name)) =>
+            {
+                self.on_text(&whole);
+            }
             "BATCH" if arg(1) == SEARCH => {
                 self.finding = arg(0).strip_prefix('+').map(Into::into);
             }
@@ -1230,7 +1270,11 @@ impl App {
             "BATCH" => {}
             "CAP" => self.on_cap(message),
             "AUTHENTICATE" => self.send_credentials(),
-            "PRIVMSG" | "NOTICE" => self.on_text(message),
+            "PRIVMSG" | "NOTICE" => {
+                if !self.gather(message) {
+                    self.on_text(message);
+                }
+            }
             "JOIN" => {
                 let index = if is_me {
                     let index = self.open(arg(0), BufferKind::Channel);
@@ -1428,6 +1472,16 @@ impl App {
                 // `CAP * LS * :...` means more lines follow.
                 let more = arg(2) == "*" && message.params.len() > 3;
                 let list = if more { arg(3) } else { arg(2) };
+                for limit in list
+                    .split([' ', '=', ','])
+                    .zip(list.split([' ', '=', ',']).skip(1))
+                {
+                    match (limit.0, limit.1.parse()) {
+                        ("max-bytes", Ok(bytes)) => self.limits.0 = bytes,
+                        ("max-lines", Ok(lines)) => self.limits.1 = lines,
+                        _ => {}
+                    }
+                }
                 // Drop values, as in `sasl=PLAIN`.
                 let names = list.split_whitespace().filter_map(|c| c.split('=').next());
                 self.offered_caps.extend(names.map(str::to_owned));
@@ -1462,6 +1516,12 @@ impl App {
                 self.echo |= granted("echo-message");
                 self.tags |= granted("message-tags");
                 self.edits |= granted("relayirc/edit");
+                if [MULTILINE, "batch", "message-tags"]
+                    .into_iter()
+                    .all(granted)
+                {
+                    self.multiline = Some(self.limits);
+                }
                 self.searches |= granted(SEARCH);
                 self.away_notify |= granted("away-notify");
                 if granted("sasl") {
@@ -1498,6 +1558,29 @@ impl App {
             }
             rest = tail;
         }
+    }
+
+    /// Adds a line to the message being received, if it belongs to that.
+    fn gather(&mut self, message: &Message) -> bool {
+        let tag = |key| message.tags.iter().find(|tag| tag.key == key);
+        let Some((name, whole)) = &mut self.gathering else {
+            return false;
+        };
+        if tag("batch").is_none_or(|tag| tag.value != *name) {
+            return false;
+        }
+        whole.command.clone_from(&message.command);
+        let text = message.arg(1).unwrap_or_default();
+        match whole.params.get_mut(1) {
+            Some(before) => {
+                if tag(CONCAT).is_none() {
+                    before.push('\n');
+                }
+                before.push_str(text);
+            }
+            None => whole.params.push(text.into()),
+        }
+        true
     }
 
     fn on_text(&mut self, message: &Message) {
@@ -1870,13 +1953,14 @@ impl App {
             return self.error("There is no message that you can change");
         };
         let action = line.kind == LineKind::Action;
-        let text = &format::write(text);
-        if split_text(text, self.room(&buffer.name, action)).len() != 1 {
-            return self.error("The new text is too long for one message");
-        }
-        let mut message = Message::new("PRIVMSG").param(buffer.name.clone());
-        message.tags.push(Tag::new("+draft/edit", line.id.clone()));
-        self.send(message.trailing(body(text, action)));
+        let (target, tag) = (buffer.name.clone(), Tag::new("+draft/edit", &line.id));
+        let text = trim_lines(text);
+        let text = if action {
+            text.replace('\n', " ")
+        } else {
+            text.to_owned()
+        };
+        self.post(&target, &format::write(&text), action, Some(tag));
     }
 
     /// Deletes the latest message in view of the user, or of someone else if the
@@ -2241,9 +2325,11 @@ impl App {
     // --- Keyboard ---------------------------------------------------------
 
     pub fn on_paste(&mut self, text: &str) {
-        // Newlines become spaces so that a paste cannot send by itself.
+        // A paste never sends by itself. Terminals send newlines as returns.
         self.completion = None;
-        self.input.insert(&sanitize(text));
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.input
+            .insert(format::read(&text).0.trim_end_matches('\n'));
     }
 
     /// `page` is the number of lines PageUp and PageDown move by.
@@ -2287,6 +2373,15 @@ impl App {
                 self.buffers[self.active].scroll_down(page);
             }
             KeyCode::Tab => self.complete(),
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                self.input.insert("\n");
+            }
+            // What terminals make of Ctrl+Enter, if anything.
+            KeyCode::Char('j') if ctrl => self.input.insert("\n"),
             KeyCode::Enter => self.submit(),
             _ => {}
         }
@@ -2392,6 +2487,9 @@ impl App {
             Some(literal) => self.say_here(literal, false, ""),
             None => self.say_here(&text, false, ""),
         }
+        if std::mem::take(&mut self.returned) {
+            self.input.insert(&text);
+        }
     }
 
     fn quit(&mut self, reason: &str) {
@@ -2406,6 +2504,10 @@ impl App {
     fn command(&mut self, line: &str) {
         let (name, args) = split_word(line);
         let name = format!("/{}", name.to_ascii_lowercase());
+        // Only messages can have several lines.
+        let flat = args.replace('\n', " ");
+        let lines = matches!(&*name, "/color" | "/edit" | "/msg" | "/reply");
+        let args = if lines { args } else { &flat };
         let (first, after_first) = split_word(args);
         let here = self.active_buffer();
         let (here_name, here_kind) = (here.name.clone(), here.kind);
@@ -2693,35 +2795,28 @@ impl App {
         512_usize.saturating_sub(overhead + framing).max(64)
     }
 
-    /// Sends text, split so that no part is cut off when the server relays it.
+    /// Sends text, divided into messages that the server can relay. `reply` is
+    /// the ID of the message to answer, if any.
     fn say(&mut self, target: &str, text: &str, action: bool, mut reply: &str) {
-        if let Some(index) = self.find(target) {
-            // The message itself says that we are done.
-            self.buffers[index].told_typing = None;
-            self.buffers[index].new_lines = 0;
-        }
-        // Formatting goes on in the next part, which takes some room.
-        let formatted = text.contains(char::is_control);
-        let codes = if formatted { 12 } else { 0 };
-        let mut carried = String::new();
-        for part in split_text(text, self.room(target, action) - codes) {
-            let part = carried + part;
-            carried = if formatted {
-                format::unfinished(&part)
-            } else {
-                String::new()
-            };
-            let body = body(&part, action);
-            let mut message = Message::new("PRIVMSG").param(target).trailing(&body);
+        let flat;
+        let text = if action {
+            flat = text.replace('\n', " ");
+            &flat
+        } else {
+            trim_lines(text)
+        };
+        let messages = if self.multiline.is_some() && !action {
+            vec![text.to_owned()]
+        } else {
+            self.divided(target, text, action)
+        };
+        for text in messages {
             // Only the first part is the answer.
             let reply = std::mem::take(&mut reply);
-            if !reply.is_empty() {
-                message.tags.push(Tag::new("+reply", reply));
+            let tag = (!reply.is_empty()).then(|| Tag::new("+reply", reply));
+            if !self.post(target, &text, action, tag) {
+                return;
             }
-            if message.encode().is_err() {
-                return self.error(format!("Cannot send to '{target}'"));
-            }
-            self.send(message);
             // With echo-message the server sends our own messages back, which
             // shows them in the order everyone else sees.
             if !self.echo {
@@ -2730,7 +2825,7 @@ impl App {
                 let incoming = Incoming {
                     time: Local::now(),
                     from: &nick,
-                    text: &body,
+                    text: &body(&text, action),
                     notice: false,
                     id: "",
                     reply,
@@ -2740,6 +2835,91 @@ impl App {
                 self.show_text(index, &incoming);
             }
         }
+        if let Some(index) = self.find(target) {
+            // The message itself says that we are done.
+            self.buffers[index].told_typing = None;
+            self.buffers[index].new_lines = 0;
+        }
+    }
+
+    /// A message for each line, and more for long ones.
+    fn divided(&self, target: &str, text: &str, action: bool) -> Vec<String> {
+        // Formatting goes on in the next part, which takes some room.
+        let formatted = text.contains(|c: char| c.is_control() && c != '\n');
+        let room = self.room(target, action) - if formatted { 12 } else { 0 };
+        let mut carried = String::new();
+        let lines = text.split('\n').filter(|line| !line.trim().is_empty());
+        let mut parts = Vec::new();
+        for part in lines.flat_map(|line| split_text(line, room)) {
+            let part = carried + part;
+            carried = if formatted {
+                format::unfinished(&part)
+            } else {
+                String::new()
+            };
+            parts.push(part);
+        }
+        parts
+    }
+
+    /// Sends a text as one message. If it is too long for that, the user gets
+    /// it back, and the answer is false.
+    fn post(&mut self, target: &str, text: &str, action: bool, tag: Option<Tag>) -> bool {
+        let room = self.room(target, action);
+        let mut lines = Vec::new();
+        for mut line in text.split('\n') {
+            let mut continues = false;
+            while line.len() > room {
+                let head = truncate_utf8(line, room);
+                let cut = head.rfind(' ').map_or(head.len(), |space| space + 1);
+                lines.push((&line[..cut], continues));
+                line = &line[cut..];
+                continues = true;
+            }
+            lines.push((line, continues));
+        }
+        let message = |text: &str| Message::new("PRIVMSG").param(target).trailing(text);
+        if message("").encode().is_err() {
+            self.error(format!("Cannot send to '{target}'"));
+            return false;
+        }
+        if lines.len() == 1 {
+            let mut message = message(&body(text, action));
+            message.tags.extend(tag);
+            self.send(message);
+            return true;
+        }
+        let problem = match self.multiline {
+            Some((bytes, _)) if text.len() > bytes => {
+                format!("This is too long: a message can have {bytes} bytes")
+            }
+            Some((_, most)) if lines.len() > most => {
+                let count = lines.len();
+                format!("A message can have {most} lines, and this needs {count}")
+            }
+            Some(_) if !action => {
+                self.batches += 1;
+                let name = format!("m{}", self.batches);
+                let start = Message::new("BATCH").param(format!("+{name}"));
+                let mut start = start.param(MULTILINE).param(target);
+                start.tags.extend(tag);
+                self.send(start);
+                for (line, continues) in lines {
+                    let mut message = message(line);
+                    message.tags.push(Tag::new("batch", &name));
+                    if continues {
+                        message.tags.push(Tag::new(CONCAT, ""));
+                    }
+                    self.send(message);
+                }
+                self.send(Message::new("BATCH").param(format!("-{name}")));
+                return true;
+            }
+            _ => "This is too long for one message".into(),
+        };
+        self.error(problem);
+        self.returned = true;
+        false
     }
 
     /// Buffers with unread activity, most important first, for the status bar.
@@ -2768,7 +2948,7 @@ fn secret_start(text: &str) -> Option<usize> {
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim_start();
-    match s.split_once(' ') {
+    match s.split_once([' ', '\n']) {
         Some((word, rest)) => (word, rest.trim_start()),
         None => (s, ""),
     }
@@ -2818,9 +2998,18 @@ fn split_text(mut text: &str, max: usize) -> Vec<&str> {
     parts
 }
 
-/// Makes remote text safe to display, without formatting.
+/// Makes remote text safe to display in a line, without formatting.
 pub fn sanitize(text: &str) -> String {
-    format::read(text).0
+    format::read(text).0.replace('\n', " ")
+}
+
+/// Text without blank lines around it.
+fn trim_lines(text: &str) -> &str {
+    let text = text.trim_end();
+    let blank = text.len() - text.trim_start().len();
+    // The first line keeps its indentation.
+    let start = text[..blank].rfind('\n').map_or(0, |end| end + 1);
+    &text[start..]
 }
 
 /// Breaks text into rows of at most `width` columns, preferring spaces. Returns
@@ -2832,6 +3021,13 @@ pub fn wrap(text: &str, width: usize) -> Vec<std::ops::Range<usize>> {
     let (mut start, mut columns) = (0, 0);
     let mut last_space = None;
     for (i, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" {
+            rows.push(start.min(i)..i);
+            start = i + 1;
+            columns = 0;
+            last_space = None;
+            continue;
+        }
         let w = grapheme.width();
         if columns + w > width && i > start {
             let (end, next) = match last_space {
@@ -2903,7 +3099,13 @@ mod tests {
     }
 
     fn typed(app: &mut App, text: &str) {
-        text.chars().for_each(|c| key(app, KeyCode::Char(c)));
+        for c in text.chars() {
+            if c == '\n' {
+                app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 10);
+            } else {
+                key(app, KeyCode::Char(c));
+            }
+        }
     }
 
     /// Types a line, presses Enter, and returns what was sent.
@@ -3403,6 +3605,8 @@ mod tests {
         let edit = "@+draft/edit=2 PRIVMSG #c :first one";
         assert_eq!(enter(&mut app, "/edit first one"), [edit]);
         assert!(enter(&mut app, &format!("/edit {}", "x".repeat(500))).is_empty());
+        assert!(app.input.text.starts_with("/edit x"), "not lost");
+        ctrl(&mut app, 'u');
         assert_eq!(enter(&mut app, "/delete"), ["REDACT #c 2"]);
         assert_eq!(enter(&mut app, "/delete alice"), ["REDACT #c 1"]);
         assert!(enter(&mut app, "/delete nobody").is_empty());
@@ -3561,6 +3765,73 @@ mod tests {
         assert!(last(&app, 1).text.ends_with("he ▒▒▒ me"));
         feed(&mut app, ":op!u@h REDACT #c 2");
         assert!(app.buffers[1].line("2").unwrap().spans.is_empty());
+    }
+
+    #[test]
+    fn messages_of_several_lines() {
+        let mut app = joined();
+        app.tell_typing = false;
+        // Without the capability, each is a message.
+        app.on_paste("a\r\rb\r");
+        assert_eq!(enter(&mut app, ""), ["PRIVMSG #c :a", "PRIVMSG #c :b"]);
+        feed(
+            &mut app,
+            ":s CAP * LS :batch draft/multiline=max-bytes=600,max-lines=4",
+        );
+        feed(
+            &mut app,
+            ":s CAP * ACK :batch message-tags echo-message relayirc/edit draft/multiline",
+        );
+        sent(&mut app);
+
+        let start = "@msgid=1;+reply=0 :vic!u@h BATCH +a draft/multiline #c";
+        for line in [
+            start,
+            "@batch=a :vic!u@h PRIVMSG #c :one \u{2}me",
+            "@batch=a :vic!u@h PRIVMSG #c :",
+            "@batch=a :vic!u@h PRIVMSG #c :tw",
+            "@batch=a;draft/multiline-concat :vic!u@h PRIVMSG #c :o",
+            ":vic!u@h BATCH -a",
+        ] {
+            feed(&mut app, line);
+        }
+        let line = last(&app, 1);
+        assert_eq!((&*line.text, &*line.from), ("one me\n\ntwo", "vic"));
+        assert!(line.highlight);
+        assert_eq!(line.preview(), "one me  two");
+        assert_eq!(wrap("ab cd\n\ne", 3), [0..2, 3..5, 6..6, 7..8]);
+
+        let expected = [
+            "BATCH +m1 draft/multiline #c",
+            "@batch=m1 PRIVMSG #c :  a",
+            "@batch=m1 PRIVMSG #c :",
+            "@batch=m1 PRIVMSG #c :\u{2}b\u{2}",
+            "BATCH -m1",
+        ];
+        assert_eq!(enter(&mut app, "\n  a\n\n**b**\n "), expected);
+        let long = enter(&mut app, &"x".repeat(500));
+        assert!(long[2].starts_with("@batch=m2;draft/multiline-concat PRIVMSG #c :x"));
+        assert_eq!(long.len(), 4);
+        for text in ["1\n2\n3\n4\n5".to_owned(), "x".repeat(601)] {
+            assert!(enter(&mut app, &text).is_empty());
+            assert_eq!(std::mem::take(&mut app.input).text, text, "not lost");
+        }
+        let action = "PRIVMSG #c :\u{1}ACTION waves slowly\u{1}";
+        assert_eq!(enter(&mut app, "/me waves\nslowly"), [action]);
+
+        feed(&mut app, "@msgid=2 :me!u@h PRIVMSG #c :short");
+        let sent = enter(&mut app, "/edit now\nlong");
+        assert_eq!(sent[0], "@+draft/edit=2 BATCH +m3 draft/multiline #c");
+        for line in [
+            "@msgid=3;+draft/edit=2 :me!u@h BATCH +b draft/multiline #c",
+            "@batch=b :me!u@h PRIVMSG #c :now",
+            "@batch=b :me!u@h PRIVMSG #c :long",
+            ":me!u@h BATCH -b",
+        ] {
+            feed(&mut app, line);
+        }
+        assert_eq!(last(&app, 1).text, "now\nlong");
+        assert!(last(&app, 1).is_edited());
     }
 
     #[test]
@@ -3916,7 +4187,8 @@ mod tests {
         assert_eq!(app.input.text, "a");
         ctrl(&mut app, 'w');
         app.on_paste("x\r\n/quit\n");
-        assert_eq!(app.input.text, "x /quit ");
+        assert_eq!(app.input.text, "x\n/quit");
+        assert_eq!(app.input.displayed(), ("x↵/quit".into(), 9));
         assert!(sent(&mut app).is_empty(), "pasting never submits");
     }
 

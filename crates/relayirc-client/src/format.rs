@@ -117,7 +117,8 @@ fn scan(text: &str) -> (String, Vec<Span>, Style) {
                 style = Style::default();
                 continue;
             }
-            '\t' | '\n' => ' ',
+            '\t' => ' ',
+            '\n' => '\n',
             // Overrides of the direction can disguise who said what.
             '\u{61c}' | '\u{200e}' | '\u{200f}' => continue,
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => continue,
@@ -266,12 +267,13 @@ pub fn pieces<'a>(text: &'a str, spans: &[Span]) -> Vec<(&'a str, Style)> {
 
 pub const VEIL: &str = "▒▒▒";
 
-/// What may be shown where people have not asked for spoilers.
+/// What may be shown, in one line, where people have not asked for spoilers.
 pub fn veiled(text: &str, spans: &[Span]) -> String {
     let pieces = pieces(text, spans).into_iter();
     pieces
         .map(|(piece, style)| if style.is_spoiler() { VEIL } else { piece })
-        .collect()
+        .collect::<String>()
+        .replace('\n', " ")
 }
 
 #[cfg(test)]
