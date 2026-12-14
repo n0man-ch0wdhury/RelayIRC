@@ -1,6 +1,7 @@
 //! RelayIRC terminal client: argument parsing and the event loop.
 
 mod app;
+mod format;
 mod link;
 mod net;
 mod ui;
@@ -201,8 +202,8 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Res
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) => app.on_key(key, page),
                 Some(Ok(Event::Paste(text))) => app.on_paste(&text),
-                Some(Ok(Event::FocusGained)) => app.focused = true,
-                Some(Ok(Event::FocusLost)) => app.focused = false,
+                Some(Ok(Event::FocusGained)) => app.focus(true),
+                Some(Ok(Event::FocusLost)) => app.focus(false),
                 Some(Ok(_)) => {} // a resize only needs the redraw
                 Some(Err(error)) => return Err(error).context("cannot read the keyboard"),
                 None => break,

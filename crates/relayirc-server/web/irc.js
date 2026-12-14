@@ -2,6 +2,8 @@
 // from the server go into `Client.receive`, and lines to send come out of the
 // `send` callback.
 
+import { coloured, marked, read, unfinished, write } from './format.js';
+
 const WANTED_CAPS = [
   'message-tags', 'server-time', 'echo-message', 'multi-prefix', 'batch',
   'away-notify', 'extended-join', 'draft/chathistory', 'draft/event-playback',
@@ -24,6 +26,7 @@ const TEXTS = ['message', 'action', 'notice'];
 
 export const COMMANDS = {
   away: ['[reason]', 'mark yourself as away, or as back'],
+  color: ['<colour> <text>', 'say something in a colour'],
   delete: ['[nick]', 'delete your latest message, or as an operator that of someone else'],
   edit: ['<text>', 'change your latest message'],
   help: ['', 'show this list'],
@@ -130,18 +133,8 @@ function withTags(tags, line) {
   return joined ? `@${joined} ${line}` : line;
 }
 
-/** Colour codes are followed by digits, which would stay behind as text. */
-const COLOURS = [['\x03', /^\d{1,2}(?:,\d{1,2})?/], ['\x04', /^[\da-f]{6}(?:,[\da-f]{6})?/i]];
-
 /** Removes formatting codes and characters that could disguise text. */
-export function clean(text) {
-  let plain = text;
-  for (const [code, digits] of COLOURS) {
-    const [start, ...coloured] = plain.split(code);
-    plain = start + coloured.map((part) => part.replace(digits, '')).join('');
-  }
-  return plain.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '');
-}
+export const clean = (text) => read(text).text;
 
 /** Splits text so that each piece takes at most `limit` bytes, at spaces if possible. */
 export function split(text, limit) {
@@ -213,6 +206,8 @@ class Buffer {
     this.unread = 0;
     this.highlight = false;
     this.awayShown = '';
+    /** The first line that came while nobody was looking. */
+    this.firstNew = null;
     /** IDs of the messages in `lines`, to recognize duplicates. */
     this.ids = new Set();
     /** Goes up when lines are added anywhere but at the end. */
@@ -262,6 +257,8 @@ export class Client {
     this.tellTyping = options.typing !== false;
     /** What was searched for last, until the user is done with it. See `startSearch`. */
     this.search = null;
+    /** Whether the user sees what arrives in the active buffer. */
+    this.watching = () => false;
     /** Called with what may be worth a notification: a buffer and a line. */
     this.onAlert = () => {};
     this.server = new Buffer('Server', 'server');
@@ -360,6 +357,8 @@ export class Client {
   }
 
   show(buffer) {
+    // Whoever leaves has seen what was new.
+    if (buffer !== this.active && !this.active.unread) this.active.firstNew = null;
     this.active = buffer;
     this.seen();
   }
@@ -393,18 +392,25 @@ export class Client {
     return line;
   }
 
-  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '', hidden = false, replyTo = '' } = {}) {
+  line(kind, text, { from = '', time = new Date(), highlight = false, msgid = '', hidden = false, replyTo = '', spans } = {}) {
+    const formatted = spans ? { text, spans } : read(text);
     return {
-      id: ++this.lineId, kind, text: clean(text), from: clean(from), time, highlight, msgid, hidden, replyTo,
+      id: ++this.lineId, kind, text: formatted.text, from: clean(from), time, highlight, msgid, hidden, replyTo,
       own: same(from, this.nick),
+      /** Formatting. See `read`. */
+      spans: TEXTS.includes(kind) ? formatted.spans : [],
       /** ID of the last change, if there was one. */
       edited: 0,
       deleted: false,
     };
   }
 
-  count(buffer, { kind, own, highlight, hidden }) {
+  count(buffer, line) {
+    const { kind, own, highlight, hidden } = line;
     if (!TEXTS.includes(kind) || own || hidden) return;
+    const watched = buffer === this.active && this.watching();
+    // Those that were missed may arrive after newer ones.
+    if (!watched && (!buffer.unread || line.time < buffer.firstNew?.time)) buffer.firstNew = line;
     buffer.unread += 1;
     buffer.highlight ||= highlight;
   }
@@ -665,7 +671,7 @@ export class Client {
     if (!line || line.deleted) return;
     if (deleted) {
       const by = same(from, line.from) ? '' : ` by ${clean(from)}`;
-      Object.assign(line, { deleted: true, text: `Deleted${by}${reason && `: ${clean(reason)}`}`, highlight: false, replyTo: '' });
+      Object.assign(line, { deleted: true, text: `Deleted${by}${reason && `: ${clean(reason)}`}`, highlight: false, replyTo: '', spans: [] });
       buffer.reactions.delete(msgid);
       if (buffer.replying === line) buffer.replying = null;
       if (buffer.editing === line) buffer.editing = null;
@@ -673,8 +679,8 @@ export class Client {
       // Stored ones may arrive after newer ones.
       const edited = Number(tags.get('msgid'));
       if (line.edited >= edited) return;
-      const { kind, text, highlight } = this.messageLine(buffer, message);
-      Object.assign(line, { kind, text, highlight, edited });
+      const { kind, text, spans, highlight } = this.messageLine(buffer, message);
+      Object.assign(line, { kind, text, spans, highlight, edited });
     }
     buffer.revision += 1;
   }
@@ -1243,23 +1249,30 @@ export class Client {
     if (!this.registered) throw new Error('Not connected');
     if (!this.canEdit(buffer, line)) throw new Error('This message cannot be changed');
     const action = line.kind === 'action';
-    if (split(text, this.room(buffer, action)).length !== 1) throw new Error('The new text is too long for one message');
+    const coded = write(text);
+    if (split(coded, this.room(buffer, action)).length !== 1) throw new Error('The new text is too long for one message');
     buffer.editing = null;
     buffer.toldTyping = 0;
-    if (text === line.text) return;
-    const body = action ? `${ACTION}${text}\x01` : text;
+    if (text === marked(line)) return;
+    const body = action ? `${ACTION}${coded}\x01` : coded;
     this.transmit(withTags({ '+draft/edit': line.msgid }, `PRIVMSG ${buffer.name} :${body}`));
   }
 
-  say(buffer, text, action = false, answering = buffer.replying) {
+  say(buffer, text, action = false, answering = buffer.replying, coded = write(text)) {
     if (buffer === this.server) throw new Error('This is not a conversation. /join a channel first');
     if (!this.registered) throw new Error('Not connected');
     if (!text.trim()) return;
     let replyTo = this.canAnswer(buffer, answering) ? answering.msgid : '';
     buffer.replying = null;
+    buffer.firstNew = null;
     // The message itself says that we are done.
     buffer.toldTyping = 0;
-    for (const piece of split(text, this.room(buffer, action))) {
+    // Formatting goes on in the next piece, which takes some room.
+    const codes = clean(coded) === coded ? 0 : 12;
+    let carried = '';
+    for (const part of split(coded, this.room(buffer, action) - codes)) {
+      const piece = carried + part;
+      carried = codes ? unfinished(piece) : '';
       const body = action ? `${ACTION}${piece}\x01` : piece;
       this.transmit(withTags({ '+reply': replyTo }, `PRIVMSG ${buffer.name} :${body}`));
       replyTo = '';
@@ -1327,6 +1340,10 @@ export class Client {
       case 'away':
         this.away = args || null;
         return this.send('AWAY', ...optional(args));
+      case 'color': {
+        need(first && rest);
+        return this.say(this.active, rest, false, this.active.replying, coloured(first, rest));
+      }
       case 'delete': {
         const line = this.active.lines.findLast((l) => this.canDelete(this.active, l)
           && (first ? same(l.from, first) : l.own));

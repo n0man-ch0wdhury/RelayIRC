@@ -215,6 +215,43 @@ test('searching', async ({ visitor, relay }) => {
   await expect(alice.page.getByText('No messages in #lobby')).toBeVisible();
 });
 
+test('formatting, and where new messages begin', async ({ visitor, relay }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice', { channels: '#lobby #other' });
+  await alice.conversation('#lobby').click();
+  await bob.join('bob');
+  await bob.say('**look**: the ||gardener https://example.com/ did it||');
+  const message = alice.log.locator('.message .text');
+  await expect(message.locator('.bold')).toHaveText('look');
+  await expect(message).not.toContainText('gardener');
+  await expect(alice.log.getByText('New messages', { exact: true })).toHaveCount(0);
+  await message.getByRole('button', { name: 'Show the spoiler' }).click();
+  await expect(message).toHaveText('look: the gardener https://example.com/ did it');
+  await expect(message.getByRole('link')).toBeVisible();
+
+  await bob.line.fill('so');
+  await bob.line.selectText();
+  await bob.line.press('Control+b');
+  await expect(bob.line).toHaveValue('**so**');
+  await bob.line.press('Enter');
+  await bob.log.locator('.row', { has: bob.page.getByText('so', { exact: true }) }).locator('.text').click();
+  await bob.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(bob.line).toHaveValue('**so**');
+
+  await alice.conversation('#other').click();
+  await relay.tell('carol', '#lobby', Array.from({ length: 90 }, (_, i) => `line ${i}`));
+  await expect(alice.conversation('#lobby')).toContainText('90');
+  await alice.conversation('#lobby').click();
+  const border = alice.log.getByText('New messages', { exact: true });
+  await expect(border).toBeInViewport();
+  await expect(alice.log.getByText('line 0', { exact: true })).toBeInViewport();
+  await expect(alice.log.getByText('line 89', { exact: true })).not.toBeInViewport();
+  await alice.page.getByRole('button', { name: 'New messages ↓' }).click();
+  await expect(alice.log.getByText('line 89', { exact: true })).toBeInViewport();
+  await alice.say('read it');
+  await expect(border).toHaveCount(0);
+});
+
 test('typing, and notifications', async ({ visitor }) => {
   const [alice, bob] = [await visitor(), await visitor()];
   // Browsers without a screen show none, so this stands in for them.

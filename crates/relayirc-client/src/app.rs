@@ -13,6 +13,8 @@ use relayirc_proto::numerics::*;
 use relayirc_proto::{Message, Tag, irc_eq, irc_lower, is_valid_nick, truncate_utf8};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
+use crate::format::{self, Span};
+
 const MAX_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
 /// Message IDs remembered to recognize duplicates.
@@ -40,13 +42,14 @@ const WANTED_CAPS: [&str; 13] = [
     SEARCH,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 34] = [
+const COMMANDS: [(&str, &str, &str); 36] = [
     (
         "/bell",
         "<on|off>",
         "ring for mentions and private messages",
     ),
     ("/away", "[reason]", "mark yourself as away, or as back"),
+    ("/color", "<colour> <text>", "say something in a colour"),
     (
         "/delete",
         "[nick]",
@@ -101,6 +104,11 @@ const COMMANDS: [(&str, &str, &str); 34] = [
     ("/quit", "[reason]", "disconnect and exit"),
     ("/reconnect", "", "connect again now"),
     (
+        "/reveal",
+        "",
+        "show the spoilers in this conversation, or hide them again",
+    ),
+    (
         "/react",
         "<emoji> [nick]",
         "react to the latest message, or take it back",
@@ -151,6 +159,8 @@ pub struct Line {
     /// The speaker, for messages, actions and notices.
     pub from: String,
     pub text: String,
+    /// Formatting of parts of the text.
+    pub spans: Vec<Span>,
     /// The line mentions the user.
     pub highlight: bool,
     /// The message ID, if it has one.
@@ -167,6 +177,21 @@ pub struct Line {
 impl Line {
     pub fn is_edited(&self) -> bool {
         self.edited > 0 && !self.deleted
+    }
+
+    /// Someone has said it, even if it has no ID.
+    fn is_said(&self) -> bool {
+        matches!(
+            self.kind,
+            LineKind::Message | LineKind::Action | LineKind::Notice
+        )
+    }
+
+    /// The message without spoilers, and without what it answers.
+    fn preview(&self) -> String {
+        let text = format::veiled(&self.text, &self.spans);
+        // Nothing before that is hidden.
+        text.get(self.quote..).unwrap_or_default().into()
     }
 
     fn is_text(&self) -> bool {
@@ -228,6 +253,13 @@ pub struct Buffer {
     /// Lines between the bottom of the view and the newest line.
     pub scroll: usize,
     pub unread: usize,
+    /// Lines since the user last looked: the first new message and all after
+    /// it. 0 if there is none.
+    pub new_lines: usize,
+    /// The user has seen all lines there are.
+    looked: bool,
+    /// Show spoilers.
+    pub reveal: bool,
     /// Unread lines include a mention or private message.
     pub highlight: bool,
     pub topic: String,
@@ -253,6 +285,9 @@ impl Buffer {
             lines: VecDeque::new(),
             scroll: 0,
             unread: 0,
+            new_lines: 0,
+            looked: true,
+            reveal: false,
             highlight: false,
             topic: String::new(),
             joined: false,
@@ -434,6 +469,14 @@ impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Login({})", self.account)
     }
+}
+
+/// Spans of a text that is put behind another one of this length.
+fn shifted(mut spans: Vec<Span>, by: usize) -> Vec<Span> {
+    for span in &mut spans {
+        span.range = span.range.start + by..span.range.end + by;
+    }
+    spans
 }
 
 /// When a message was sent, or else now.
@@ -693,8 +736,15 @@ impl App {
     }
 
     fn switch(&mut self, index: usize) {
+        if index != self.active
+            && let Some(left) = self.buffers.get_mut(self.active).filter(|b| b.looked)
+        {
+            left.new_lines = 0;
+        }
         self.active = index;
+        let focused = self.focused;
         let buffer = &mut self.buffers[index];
+        buffer.looked |= focused;
         buffer.unread = 0;
         buffer.highlight = false;
     }
@@ -713,7 +763,14 @@ impl App {
     fn push(&mut self, index: usize, line: Line) {
         // Our own may come from another device.
         let own = irc_eq(&line.from, &self.nick);
+        let seen = index == self.active && self.focused;
         let buffer = &mut self.buffers[index];
+        if buffer.looked && !seen && !own && line.is_said() {
+            buffer.looked = false;
+            buffer.new_lines = 1;
+        } else if buffer.new_lines > 0 {
+            buffer.new_lines += 1;
+        }
         if index != self.active && !own && !matches!(line.kind, LineKind::Event | LineKind::Info) {
             buffer.unread += 1;
             buffer.highlight |= line.highlight;
@@ -727,6 +784,7 @@ impl App {
             kind,
             from: String::new(),
             text: sanitize(text.as_ref()),
+            spans: Vec::new(),
             highlight: false,
             id: String::new(),
             own: false,
@@ -743,6 +801,12 @@ impl App {
 
     fn event(&mut self, index: usize, text: impl AsRef<str>) {
         self.note(index, LineKind::Event, text);
+    }
+
+    /// The terminal has got or lost the focus.
+    pub fn focus(&mut self, focused: bool) {
+        self.focused = focused;
+        self.buffers[self.active].looked |= focused;
     }
 
     /// Reports a problem where the user is looking.
@@ -1363,7 +1427,9 @@ impl App {
                 None => LineKind::Message,
             };
             line.text.truncate(line.quote);
-            line.text.push_str(&sanitize(action.unwrap_or(text)));
+            let (text, spans) = format::read(action.unwrap_or(text));
+            line.spans = shifted(spans, line.quote);
+            line.text.push_str(&text);
             line.edited = change;
         }
         true
@@ -1388,6 +1454,7 @@ impl App {
             };
             line.text = sanitize(&format!("Deleted{by}{}", parenthesized(arg(2))));
             line.quote = 0;
+            line.spans.clear();
             line.highlight = false;
             line.deleted = true;
         }
@@ -1441,7 +1508,7 @@ impl App {
         let emoji: String = emoji.graphemes(true).take(16).collect();
         let about = self.buffers[index].line(id).map_or_else(
             || "an earlier message".into(),
-            |line| format!("{}: {}", line.from, shorten(&line.text)),
+            |line| format!("{}: {}", line.from, shorten(&line.preview())),
         );
         let text = if added {
             format!("{from} reacted {emoji} to {about}")
@@ -1553,7 +1620,7 @@ impl App {
                     time: line.time,
                     place: buffer.name.clone(),
                     from: line.from.clone(),
-                    text: text.into(),
+                    text: line.preview(),
                 };
                 found.insert(key, message);
             }
@@ -1597,11 +1664,12 @@ impl App {
             return;
         };
         let private = !target.starts_with(['#', '&']) && !irc_eq(from, &self.nick);
+        let (text, spans) = format::read(action(text).unwrap_or(text));
         let found = Found {
             time: time_of(message),
             place: sanitize(if private { from } else { target }),
             from: sanitize(from),
-            text: sanitize(action(text).unwrap_or(text)),
+            text: format::veiled(&text, &spans),
         };
         if let Some(search) = self.searching.front_mut() {
             search.found.entry(id.value.clone()).or_insert(found);
@@ -1639,6 +1707,7 @@ impl App {
             return self.error("There is no message that you can change");
         };
         let action = line.kind == LineKind::Action;
+        let text = &format::write(text);
         if split_text(text, self.room(&buffer.name, action)).len() != 1 {
             return self.error("The new text is too long for one message");
         }
@@ -1698,6 +1767,7 @@ impl App {
             None if notice => (LineKind::Notice, text),
             None => (LineKind::Message, text),
         };
+        let (text, spans) = format::read(text);
         let day = time.date_naive();
         if std::mem::replace(&mut self.buffers[index].day, day) != day {
             self.event(index, day.format("%A, %-d %B %Y").to_string());
@@ -1707,9 +1777,9 @@ impl App {
         let to_us = original.is_some_and(|line| irc_eq(&line.from, &self.nick));
         let highlight = !irc_eq(from, &self.nick)
             && !notice
-            && (private || to_us || mentions(text, &self.nick));
+            && (private || to_us || mentions(&text, &self.nick));
         let about = match original {
-            Some(line) => format!("[re {}: {}] ", line.from, shorten(&line.text)),
+            Some(line) => format!("[re {}: {}] ", line.from, shorten(&line.preview())),
             None => String::new(),
         };
         if highlight && live && self.bell && !(self.focused && index == self.active) {
@@ -1720,7 +1790,8 @@ impl App {
             kind,
             from: sanitize(from),
             quote: about.len(),
-            text: about + &sanitize(text),
+            spans: shifted(spans, about.len()),
+            text: about + &text,
             highlight,
             id: id.into(),
             own: irc_eq(from, &self.nick),
@@ -2198,6 +2269,16 @@ impl App {
                 return self.info(self.active, text);
             }
             "/unignore" if !first.is_empty() => return self.unignore(first),
+            "/reveal" => {
+                let buffer = &mut self.buffers[self.active];
+                buffer.reveal = !buffer.reveal;
+                let text = if buffer.reveal {
+                    "Spoilers are shown here. /reveal to hide them again"
+                } else {
+                    "Spoilers are hidden"
+                };
+                return self.info(self.active, text);
+            }
             _ => {}
         }
         if !self.connected && !matches!(name.as_str(), "/quit" | "/help" | "/part" | "/reconnect") {
@@ -2258,7 +2339,7 @@ impl App {
                     self.switch(index);
                 }
                 if !after_first.is_empty() {
-                    self.say(first, after_first, false, "");
+                    self.say(first, &format::write(after_first), false, "");
                 }
                 return;
             }
@@ -2359,6 +2440,7 @@ impl App {
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
             "/search" if !args.is_empty() => return self.search(args),
+            "/color" if !after_first.is_empty() => return self.colour(first, after_first),
             "/edit" if !args.is_empty() => return self.edit(args),
             "/delete" => return self.delete(first),
             "/react" if !first.is_empty() => return self.react(first, after_first),
@@ -2391,6 +2473,11 @@ impl App {
 
     /// `reply` is the ID of the message to answer, if any.
     fn say_here(&mut self, text: &str, action: bool, reply: &str) {
+        self.say_coded_here(&format::write(text), action, reply);
+    }
+
+    /// The same for text that has formatting codes already.
+    fn say_coded_here(&mut self, text: &str, action: bool, reply: &str) {
         let buffer = self.active_buffer();
         match buffer.kind {
             _ if !self.connected => {
@@ -2404,6 +2491,13 @@ impl App {
                 let target = buffer.name.clone();
                 self.say(&target, text, action, reply);
             }
+        }
+    }
+
+    fn colour(&mut self, name: &str, text: &str) {
+        match format::coloured(name, text) {
+            Some(text) => self.say_coded_here(&text, false, ""),
+            None => self.error(format!("Colours are {}", format::COLOURS.join(", "))),
         }
     }
 
@@ -2421,9 +2515,20 @@ impl App {
         if let Some(index) = self.find(target) {
             // The message itself says that we are done.
             self.buffers[index].told_typing = None;
+            self.buffers[index].new_lines = 0;
         }
-        for part in split_text(text, self.room(target, action)) {
-            let body = body(part, action);
+        // Formatting goes on in the next part, which takes some room.
+        let formatted = text.contains(char::is_control);
+        let codes = if formatted { 12 } else { 0 };
+        let mut carried = String::new();
+        for part in split_text(text, self.room(target, action) - codes) {
+            let part = carried + part;
+            carried = if formatted {
+                format::unfinished(&part)
+            } else {
+                String::new()
+            };
+            let body = body(&part, action);
             let mut message = Message::new("PRIVMSG").param(target).trailing(&body);
             // Only the first part is the answer.
             let reply = std::mem::take(&mut reply);
@@ -2519,36 +2624,9 @@ fn split_text(mut text: &str, max: usize) -> Vec<&str> {
     parts
 }
 
-/// Makes remote text safe to display: drops mIRC formatting codes and control
-/// characters (which could carry terminal escapes), and the bidirectional
-/// overrides that can disguise who said what.
+/// Makes remote text safe to display, without formatting.
 pub fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            // Colour: up to two digits, then optionally a comma and two more.
-            '\u{3}' => {
-                let mut digits = 0;
-                while digits < 2 && chars.next_if(char::is_ascii_digit).is_some() {
-                    digits += 1;
-                }
-                let mut ahead = chars.clone();
-                if digits > 0
-                    && ahead.next() == Some(',')
-                    && ahead.next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    chars = ahead;
-                    chars.next_if(char::is_ascii_digit);
-                }
-            }
-            '\t' | '\n' => out.push(' '),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+    format::read(text).0
 }
 
 /// Breaks text into rows of at most `width` columns, preferring spaces. Returns
@@ -3202,6 +3280,75 @@ mod tests {
         feed(&mut app, "BATCH +c soju.im/search");
         feed(&mut app, "BATCH -c");
         assert_eq!(texts(&mut app).last().unwrap(), "vic <vic> a secret lunch");
+    }
+
+    #[test]
+    fn formatting() {
+        let mut app = joined();
+        app.echo = true;
+        app.edits = true;
+        app.tags = true;
+        app.tell_typing = false;
+        assert_eq!(enter(&mut app, "a *b*"), ["PRIVMSG #c :a \u{1d}b\u{1d}"]);
+        let red = "PRIVMSG #c :\u{3}04so \u{2}angry\u{2}";
+        assert_eq!(enter(&mut app, "/color red so **angry**"), [red]);
+        assert!(enter(&mut app, "/color reddish x").is_empty());
+        let sent = enter(
+            &mut app,
+            &format!("/msg bob **{}end**", "word ".repeat(150)),
+        );
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].starts_with("PRIVMSG bob :\u{2}word"), "still bold");
+
+        app.switch(1);
+        feed(
+            &mut app,
+            "@msgid=1 :vic!u@h PRIVMSG #c :he \u{3}1,1dies\u{3} \u{2}me",
+        );
+        assert_eq!(last(&app, 1).text, "he dies me");
+        assert!(last(&app, 1).highlight);
+        feed(&mut app, "@msgid=2;+reply=1 :vic!u@h PRIVMSG #c :\u{2}yes");
+        let line = last(&app, 1);
+        assert_eq!(line.text, "[re vic: he ▒▒▒ me] yes");
+        assert_eq!(&line.text[line.spans[0].range.clone()], "yes");
+        feed(
+            &mut app,
+            "@msgid=3;+draft/edit=2 :vic!u@h PRIVMSG #c :no \u{2}way",
+        );
+        let line = last(&app, 1);
+        assert_eq!(&line.text[line.spans[0].range.clone()], "way");
+        enter(&mut app, "/search dies");
+        assert!(last(&app, 1).text.ends_with("he ▒▒▒ me"));
+        feed(&mut app, ":op!u@h REDACT #c 2");
+        assert!(app.buffers[1].line("2").unwrap().spans.is_empty());
+    }
+
+    #[test]
+    fn where_new_messages_begin() {
+        let mut app = joined();
+        let say = |app: &mut App| feed(app, ":vic!u@h PRIVMSG #c :hi");
+        let new = |app: &App| app.buffers[1].new_lines;
+        say(&mut app);
+        assert_eq!(new(&app), 0, "we are looking");
+        app.focus(false);
+        feed(&mut app, ":vic!u@h TOPIC #c :t");
+        say(&mut app);
+        say(&mut app);
+        assert_eq!(new(&app), 2);
+        app.focus(true);
+        say(&mut app);
+        assert_eq!(new(&app), 3, "it stays in its place while we read");
+        app.focus(false);
+        say(&mut app);
+        assert_eq!(new(&app), 1);
+        app.focus(true);
+        app.switch(0);
+        assert_eq!(new(&app), 0);
+        say(&mut app);
+        app.switch(1);
+        assert_eq!(new(&app), 1);
+        enter(&mut app, "answer");
+        assert_eq!(new(&app), 0);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Run with: node --test crates/relayirc-server/tests/web/irc.test.mjs
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
+import { coloured, marked, read, unfinished, veiled, write } from '../../web/format.js';
 import { Client, build, clean, links, lower, mentions, parse, split } from '../../web/irc.js';
 
 function start(options = {}) {
@@ -533,4 +534,71 @@ test('searching', () => {
   client.startSearch('lunch');
   client.closed();
   assert.equal(client.search.problem, 'Disconnected');
+});
+
+test('formatting', () => {
+  // The same as in format.rs.
+  const shown = (text) => read(text).spans.map(({ from, to, style }) => {
+    const names = Object.entries(style).filter(([, value]) => value !== undefined && value !== false);
+    return `${read(text).text.slice(from, to)}: ${names.map(([name, value]) => (value === true ? name : name + value)).sort()}`;
+  });
+  for (const [typed, text, spans] of [
+    ['a **b c** d', 'a b c d', ['b c: bold']],
+    ['*a* ~~b~~ `*c*`', 'a b *c*', ['a: italic', 'b: struck', '*c*: code']],
+    ['***x***', 'x', ['x: bold,italic']],
+    ['**a *b* c**', 'a b c', ['a : bold', 'b: bold,italic', ' c: bold']],
+    ['||it was 5||!', 'it was 5!', ['it was 5: back1,front1,spoiler']],
+    ['2*3*4 5 * 6 * 7 a||b||c **kwargs, *args', '2*3*4 5 * 6 * 7 a||b||c **kwargs, *args', []],
+    ['https://a.b/*c* \\*d\\* ** x', 'https://a.b/*c* *d* ** x', []],
+    ['**é** "*ü*"', 'é "ü"', ['é: bold', 'ü: italic']],
+  ]) {
+    assert.equal(read(write(typed)).text, text);
+    assert.deepEqual(shown(write(typed)), spans, typed);
+  }
+  assert.deepEqual(shown('\x034,12a\x035b\x03c\x02d\x0fe'), ['a: back12,front4', 'b: back12,front5', 'd: bold']);
+  assert.deepEqual(shown(coloured('Red', ',5')), [',5: front4']);
+  assert.throws(() => coloured('reddish', 'x'));
+  assert.equal(unfinished('\x02a\x034,12b'), '\x02\x0304,12');
+  for (const typed of ['a **b** ||c d||', '***x***', 'plain *', '`a`']) assert.equal(marked(read(write(typed))), typed);
+  assert.equal(marked(read('\x02a\x02b')), 'ab', 'cannot be typed');
+  assert.equal(veiled(read(write('He ||dies||.'))), 'He ▒▒▒.');
+
+  const { client, feed, take } = joined();
+  const channel = client.active;
+  client.input(`**${'word '.repeat(150)}end**`);
+  const sent = take().map((l) => l.slice('PRIVMSG #c :'.length));
+  assert.ok(sent.length === 2 && sent.every((l) => l.startsWith('\x02')), 'bold in both');
+  assert.deepEqual(read(sent[1]).spans[0].style, { bold: true });
+  client.input('/color red so **angry**');
+  assert.deepEqual(take(), ['PRIVMSG #c :\x0304so \x02angry\x02']);
+  feed(':vic!u@h PRIVMSG #c :\x02hi\x02 \x1b[1mme');
+  assert.deepEqual([last(channel).text, last(channel).spans.length], ['hi [1mme', 1]);
+  feed(':vic!u@h TOPIC #c :\x02loud');
+  assert.deepEqual(last(channel).spans, []);
+});
+
+test('where new messages begin', () => {
+  const { client, feed } = joined();
+  const channel = client.active;
+  const say = (text, time = '2026-01-01T00:05:00.000Z') => feed(`@msgid=${text};time=${time} :vic!u@h PRIVMSG #c :${text}`);
+  client.watching = () => true;
+  say('1');
+  assert.equal(channel.firstNew, null, 'we are looking');
+  client.seen();
+  client.watching = () => false;
+  feed(':me!u@h PRIVMSG #c :own', ':vic!u@h JOIN #c');
+  say('2');
+  say('3');
+  assert.equal(channel.firstNew.text, '2');
+  client.seen();
+  assert.equal(channel.firstNew.text, '2', 'it stays while we read');
+  say('4');
+  assert.equal(channel.firstNew.text, '4');
+  client.seen();
+  client.show(client.server);
+  assert.equal(channel.firstNew, null);
+  say('6');
+  client.show(channel);
+  client.input('answer');
+  assert.equal(channel.firstNew, null);
 });

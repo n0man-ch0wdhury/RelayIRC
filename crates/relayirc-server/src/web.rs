@@ -18,7 +18,7 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 
 const HTML: &str = "text/html; charset=utf-8";
-const FILES: [(&str, &str, &str); 5] = [
+const FILES: [(&str, &str, &str); 6] = [
     ("/", HTML, include_str!("../web/index.html")),
     ("/index.html", HTML, include_str!("../web/index.html")),
     (
@@ -35,6 +35,11 @@ const FILES: [(&str, &str, &str); 5] = [
         "/irc.js",
         "text/javascript; charset=utf-8",
         include_str!("../web/irc.js"),
+    ),
+    (
+        "/format.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../web/format.js"),
     ),
 ];
 

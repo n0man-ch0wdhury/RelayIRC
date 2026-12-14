@@ -1,5 +1,6 @@
 // The page: shows the state kept by `Client`, and runs the connection.
 
+import { marked, pieces, veiled } from './format.js';
 import { Client, links, lower } from './irc.js';
 
 const $ = (id) => document.getElementById(id);
@@ -143,6 +144,7 @@ $('connect').addEventListener('submit', (event) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(line);
   });
   client.onAlert = alertUser;
+  client.watching = () => document.hasFocus() && atEnd();
   attempts = 0;
   connect();
 });
@@ -333,6 +335,8 @@ function drawLog() {
   const fresh = buffer.lines.slice(first);
   const visible = fresh.filter((line) => !line.hidden);
   const arrived = drawnLine > 0 && visible.length > 0;
+  const border = rows.querySelector('.new');
+  if (border && border.dataset.before !== String(buffer.firstNew?.id)) border.remove();
   rows.append(...visible.flatMap(row));
   // Earlier messages were added later, so the last line may not be the newest.
   for (const { id } of fresh) drawnLine = Math.max(drawnLine, id);
@@ -342,6 +346,13 @@ function drawLog() {
     if (line) old.replaceWith(reactions(buffer, line));
   }
   buffer.reacted.clear();
+  const unread = switched && rows.querySelector('.new');
+  if (unread && log.scrollHeight - unread.offsetTop > log.clientHeight) {
+    // Begin where the user has stopped reading.
+    log.scrollTop += unread.getBoundingClientRect().top - log.getBoundingClientRect().top;
+    $('newer').hidden = false;
+    return;
+  }
   if (follow) {
     while (rows.childElementCount > MAX_ROWS) rows.firstChild.remove();
     log.scrollTop = log.scrollHeight;
@@ -376,6 +387,11 @@ function row(line) {
     drawnDay = day;
     nodes.push(element('div', 'day', day));
   }
+  if (line === client.active.firstNew) {
+    const border = element('div', 'new', 'New messages');
+    border.dataset.before = line.id;
+    nodes.push(border);
+  }
   const time = element('time', '', line.time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
   time.dateTime = line.time.toISOString();
   const content = element('p');
@@ -383,7 +399,7 @@ function row(line) {
     content.append(element('span', `from ${colour(line.from)}`, line.kind === 'action' ? `* ${line.from}` : line.from), ' ');
   }
   if (line.replyTo) content.prepend(quote(client.active, line));
-  content.append(element('span', 'text', ...linked(line.text)));
+  content.append(element('span', 'text', ...formatted(line)));
   if (line.edited && !line.deleted) content.append(' ', element('span', 'edited', '(edited)'));
   const node = element('div', `row ${line.kind}`, time, content);
   node.classList.toggle('highlight', line.highlight);
@@ -397,10 +413,34 @@ function row(line) {
   return nodes;
 }
 
+/** The text of a message as nodes. */
+function formatted(line) {
+  return pieces(line).flatMap(([text, style]) => {
+    const parts = linked(text);
+    if (!Object.keys(style).length) return parts;
+    const names = ['bold', 'italic', 'underline', 'struck', 'reversed'].filter((name) => style[name]);
+    if (style.front < 16 && !style.spoiler) names.push(`front${style.front}`);
+    if (style.front < 16 && style.back < 16 && !style.spoiler) names.push(`back${style.back}`);
+    const shown = element(style.code ? 'code' : 'span', names.join(' '), ...parts);
+    if (!style.spoiler) return shown;
+    shown.classList.add('spoiler');
+    if (line.revealed) return shown;
+    const cover = element('button', 'spoiler', '▒▒▒');
+    cover.type = 'button';
+    cover.title = 'Show the spoiler';
+    cover.setAttribute('aria-label', 'Show the spoiler');
+    cover.addEventListener('click', () => {
+      line.revealed = true;
+      cover.closest('.text').replaceChildren(...formatted(line));
+    });
+    return cover;
+  });
+}
+
 function quote(buffer, line) {
   const original = client.answered(buffer, line);
   let text = 'an earlier message';
-  if (original) text = original.hidden ? 'someone you ignore' : `${original.from}: ${original.text}`;
+  if (original) text = original.hidden ? 'someone you ignore' : `${original.from}: ${veiled(original)}`;
   const button = element('button', 'quote', `↩ ${text}`);
   button.type = 'button';
   button.addEventListener('click', () => {
@@ -472,7 +512,7 @@ $('edit').addEventListener('click', () => {
 });
 $('delete').addEventListener('click', () => {
   answer((buffer, line) => {
-    if (confirm(`Delete this message for everyone?\n\n${line.from}: ${line.text}`)) client.delete(buffer, line);
+    if (confirm(`Delete this message for everyone?\n\n${line.from}: ${veiled(line)}`)) client.delete(buffer, line);
   });
 });
 rows.addEventListener('pointerover', (event) => { if (event.pointerType === 'mouse') showTools(event); });
@@ -487,7 +527,7 @@ function drawReplying() {
   endEditing();
   const { replying, editing } = client.active;
   $('replying').hidden = !replying && !editing;
-  if (replying) $('replying-to').textContent = `Replying to ${replying.from}: ${replying.text}`;
+  if (replying) $('replying-to').textContent = `Replying to ${replying.from}: ${veiled(replying)}`;
   if (editing) $('replying-to').textContent = `Editing: ${editing.text}`;
 }
 
@@ -498,7 +538,7 @@ function startEditing(buffer, message) {
   if (!unsent.has(buffer)) unsent.set(buffer, line.value);
   buffer.replying = null;
   buffer.editing = message;
-  line.value = message.text.replace(/^\//, '//');
+  line.value = marked(message).replace(/^\//, '//');
 }
 
 /** Once a message is no longer being edited, goes back to what was there before. */
@@ -561,7 +601,7 @@ function drawSearch() {
     const time = line.time.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
     const place = search.buffer ? time : `${name}, ${time}`;
     const button = element('button', '', element('span', 'where', place),
-      element('span', `from ${colour(line.from)}`, line.from), ' ', line.text);
+      element('span', `from ${colour(line.from)}`, line.from), ' ', veiled(line));
     button.type = 'button';
     button.addEventListener('click', () => goTo(result));
     return element('li', '', button);
@@ -638,12 +678,13 @@ function drawNotify() {
 }
 
 /** For mentions, answers and private messages while the user is elsewhere. */
-function alertUser(buffer, { from, text }) {
+function alertUser(buffer, line) {
   if (!canNotify || !notify || Notification.permission !== 'granted' || document.hasFocus()) return;
   try {
+    const { from } = line;
     const title = buffer.kind === 'channel' ? `${from} in ${buffer.name}` : from;
     // A newer one replaces that of the same conversation.
-    const shown = new Notification(title, { body: text, tag: buffer.name });
+    const shown = new Notification(title, { body: veiled(line), tag: buffer.name });
     shown.onclick = () => {
       window.focus();
       if (client?.buffers.includes(buffer)) show(buffer);
@@ -755,6 +796,14 @@ line.addEventListener('keydown', (event) => {
     return;
   }
   completion = null;
+  const mark = { b: '**', i: '*' }[event.key.toLowerCase()];
+  if (mark && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+    event.preventDefault();
+    const { selectionStart: start, selectionEnd: end, value } = line;
+    line.setRangeText(mark + value.slice(start, end) + mark, start, end);
+    line.setSelectionRange(start + mark.length, end + mark.length);
+    return;
+  }
   if (event.key === 'Escape') return cancelReply();
   if (event.key === 'PageUp' || event.key === 'PageDown') {
     event.preventDefault();
