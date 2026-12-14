@@ -1324,7 +1324,7 @@ export class Client {
       case 366:
         if (channel) channel.namesComplete = true;
         return;
-      case 219: case 321: case 323: case 329: case 333: case 368: case 911: return;
+      case 219: case 321: case 323: case 329: case 333: case 347: case 349: case 368: case 911: return;
       case 376: case 422:
         if (this.starting) this.joinChannels();
         this.starting = null;

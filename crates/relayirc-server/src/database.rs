@@ -16,7 +16,7 @@ const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -90,6 +90,17 @@ const MIGRATIONS: [&str; 8] = [
     UPDATE readers SET since = seen;",
     "ALTER TABLE channels ADD COLUMN password TEXT;
     ALTER TABLE channels ADD COLUMN member_limit INTEGER;",
+    "CREATE TABLE channel_masks (
+        channel TEXT NOT NULL,
+        list    TEXT NOT NULL,    -- b, e or I
+        mask    TEXT NOT NULL,
+        set_by  TEXT NOT NULL,
+        set_at  INTEGER NOT NULL,
+        PRIMARY KEY (channel, list, mask)
+    ) STRICT;
+    INSERT INTO channel_masks (channel, list, mask, set_by, set_at)
+        SELECT channel, 'b', mask, set_by, set_at FROM channel_bans ORDER BY rowid;
+    DROP TABLE channel_bans;",
 ];
 
 /// Opens the database, creating or upgrading it if necessary.
@@ -184,5 +195,25 @@ mod tests {
         open(&path).expect("opening twice is fine");
         db.pragma_update(None, "user_version", 99).unwrap();
         assert!(open(&path).is_err());
+    }
+
+    #[test]
+    fn channel_bans_survive_the_change_of_their_table() {
+        let db = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..8] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.pragma_update(None, "user_version", 8).unwrap();
+        db.execute_batch(
+            "INSERT INTO channel_bans VALUES ('#c', 'z!*@*', 'op', 1), ('#c', 'a!*@*', 'op', 2)",
+        )
+        .unwrap();
+        let db = prepare(db).unwrap();
+        let mut query = db
+            .prepare("SELECT list || mask || set_at FROM channel_masks ORDER BY rowid")
+            .unwrap();
+        let rows = query.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let rows: Vec<String> = rows.map(Result::unwrap).collect();
+        assert_eq!(rows, ["bz!*@*1", "ba!*@*2"]);
     }
 }

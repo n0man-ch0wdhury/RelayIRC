@@ -2250,7 +2250,8 @@ impl App {
                 None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
             },
             RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_ENDOFSTATS | RPL_ENDOFAUTOOPLIST
-            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST => {}
+            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST | RPL_ENDOFEXCEPTLIST
+            | RPL_ENDOFINVITELIST => {}
             RPL_WHOREPLY if self.asked_who.contains(&irc_lower(arg(1))) => {
                 self.set_absent(arg(5), arg(6).starts_with('G'));
             }

@@ -867,6 +867,48 @@ async fn bans() {
 }
 
 #[tokio::test]
+async fn exceptions_to_bans_and_invitations() {
+    let server = start(config()).await;
+    let mut op = Client::join(&server, "op", "#c").await;
+    let mut bob = Client::join(&server, "bob", "#c").await;
+    let mut eve = Client::register(&server, "eve").await;
+    op.until("JOIN").await;
+    assert_eq!(bob.ask("MODE #c +e bob").await.command, "482");
+    let change = op.ask("MODE #c +beI *!*@* Bob bob").await;
+    assert_eq!(change.params, ["#c", "+beI", "*!*@*", "Bob!*@*", "bob!*@*"]);
+    bob.until("MODE").await;
+    bob.send("PRIVMSG #c :still here").await;
+    assert_eq!(op.recv().await.command, "PRIVMSG");
+    assert_eq!(eve.ask("JOIN #c").await.command, "474");
+    op.ask("MODE #c -b *!*@*").await;
+    op.ask("MODE #c +i").await;
+    assert_eq!(eve.ask("JOIN #c").await.command, "473");
+    bob.send("PART #c").await;
+    bob.until("PART").await;
+    op.until("PART").await;
+    assert_eq!(
+        bob.ask("JOIN #c").await.command,
+        "JOIN",
+        "any number of times"
+    );
+    op.until("JOIN").await;
+
+    for (query, row, end) in [("e", "348", "349"), ("+I", "346", "347")] {
+        let seen = op.ask(&format!("MODE #c {query}")).await;
+        assert_eq!(seen.command, row);
+        assert!(seen.params[2].eq_ignore_ascii_case("bob!*@*"));
+        assert_eq!(op.recv().await.command, end);
+    }
+    assert_eq!(
+        op.ask("MODE #c b").await.command,
+        "368",
+        "lists are separate"
+    );
+    assert_eq!(op.ask("MODE #c -I BOB").await.params[1], "-I");
+    assert_eq!(op.ask("MODE #c I").await.command, "347");
+}
+
+#[tokio::test]
 async fn queries() {
     let server = start(config()).await;
     let mut alice = Client::join(&server, "alice", "#c").await;

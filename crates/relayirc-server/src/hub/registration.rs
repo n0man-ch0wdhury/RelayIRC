@@ -2,7 +2,7 @@
 
 use super::multiline::{MAX_BYTES, MAX_LINES};
 use super::*;
-use crate::channel::{MAX_BANS, MAX_KEY_LEN, MAX_MASK_LEN};
+use crate::channel::{MAX_KEY_LEN, MAX_MASK_LEN, MAX_MASKS};
 use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
 use crate::hub::messaging::MAX_TARGETS;
 use crate::hub::monitor::MAX_MONITORED;
@@ -332,9 +332,9 @@ impl Hub {
         let optional = |on: bool, letters: &'static str| if on { letters } else { "" };
         let (a, r) = (optional(owners, "a"), optional(owners, "r"));
         let (d, h) = (optional(history, "D"), optional(history, "H"));
-        let modes = format!("{d}{h}{a}biklmno{r}stv");
+        let modes = format!("{d}{h}I{a}beiklmno{r}stv");
         // Lists, then modes with a parameter always, when set, and never.
-        let groups = format!("CHANMODES={a}b,k,{h}l,{d}imn{r}st");
+        let groups = format!("CHANMODES=I{a}be,k,{h}l,{d}imn{r}st");
         reply.numeric(RPL_MYINFO, &[server_name, version, "io", &modes], None);
         for tokens in [
             vec![
@@ -343,7 +343,9 @@ impl Hub {
                 "PREFIX=(ov)@+".into(),
                 groups,
                 format!("CHANLIMIT=#:{MAX_CHANNELS_PER_CLIENT}"),
-                format!("MAXLIST=b:{MAX_BANS}"),
+                format!("MAXLIST=b:{MAX_MASKS},e:{MAX_MASKS},I:{MAX_MASKS}"),
+                "EXCEPTS=e".into(),
+                "INVEX=I".into(),
                 format!("MODES={MAX_MODE_PARAMS}"),
                 format!("NETWORK={network}"),
             ],
