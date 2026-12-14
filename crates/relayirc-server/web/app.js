@@ -618,14 +618,14 @@ function startEditing(buffer, message) {
   if (!unsent.has(buffer)) unsent.set(buffer, line.value);
   buffer.replying = null;
   buffer.editing = message;
-  line.value = marked(message).replace(/^\//, '//');
+  fill(marked(message).replace(/^\//, '//'));
 }
 
 /** Once a message is no longer being edited, goes back to what was there before. */
 function endEditing() {
   const buffer = client.active;
   if (buffer.editing || !unsent.has(buffer)) return;
-  line.value = unsent.get(buffer);
+  fill(unsent.get(buffer));
   unsent.delete(buffer);
 }
 
@@ -814,6 +814,17 @@ let recalled = 0;
 let completion = null;
 const line = $('line');
 
+function fill(text) {
+  line.value = text;
+  fit();
+}
+
+/** As high as what was typed, up to what the style allows. */
+function fit() {
+  line.style.height = 'auto';
+  line.style.height = `${line.scrollHeight + line.offsetHeight - line.clientHeight}px`;
+}
+
 function show(buffer) {
   toggle('buffers-open', false);
   toggle('members-open', false);
@@ -827,7 +838,7 @@ function switching(action) {
   action();
   if (client.active !== before) {
     drafts.set(before, line.value);
-    line.value = drafts.get(client.active) ?? '';
+    fill(drafts.get(client.active) ?? '');
   }
   changed();
 }
@@ -841,11 +852,12 @@ $('compose').addEventListener('submit', (event) => {
   recalled = typed.length;
   completion = null;
   // A message that could not be sent is not lost.
-  if (client.registered || text.startsWith('/')) line.value = '';
+  if (client.registered || text.startsWith('/')) fill('');
   const { active } = client;
-  switching(() => client.input(text));
+  let done = true;
+  switching(() => { done = client.input(text); });
   // It was too long, for example.
-  if (active.editing && client.active === active && !/^\/[^/ ]/.test(text)) line.value = text;
+  if (!done && client.active === active && !/^\/[^/ ]/.test(text)) fill(text);
   endEditing();
   log.scrollTop = log.scrollHeight;
   if (client.refused === 'You have left') {
@@ -871,7 +883,7 @@ line.addEventListener('keydown', (event) => {
     const { start, options, after } = completion;
     const before = line.value.slice(0, start) + options[completion.next];
     completion.next = (completion.next + 1) % options.length;
-    line.value = before + after;
+    fill(before + after);
     line.setSelectionRange(before.length, before.length);
     return;
   }
@@ -882,6 +894,12 @@ line.addEventListener('keydown', (event) => {
     const { selectionStart: start, selectionEnd: end, value } = line;
     line.setRangeText(mark + value.slice(start, end) + mark, start, end);
     line.setSelectionRange(start + mark.length, end + mark.length);
+    fit();
+    return;
+  }
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    $('compose').requestSubmit();
     return;
   }
   if (event.key === 'Escape') return cancelReply();
@@ -890,17 +908,20 @@ line.addEventListener('keydown', (event) => {
     log.scrollBy(0, log.clientHeight * (event.key === 'PageUp' ? -0.9 : 0.9));
     return;
   }
-  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+  // Within several lines, these move between them.
+  const beyond = event.key === 'ArrowUp' ? line.value.slice(0, line.selectionStart) : line.value.slice(line.selectionEnd);
+  if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !beyond.includes('\n')) {
     event.preventDefault();
     const next = recalled + (event.key === 'ArrowUp' ? -1 : 1);
     if (next < 0 || next > typed.length) return;
     if (recalled === typed.length) drafts.set(typed, line.value);
     recalled = next;
-    line.value = typed[next] ?? drafts.get(typed) ?? '';
+    fill(typed[next] ?? drafts.get(typed) ?? '');
   }
 });
 line.addEventListener('input', () => {
   completion = null;
+  fit();
   client.typing(client.active, line.value);
 });
 
@@ -920,7 +941,7 @@ $('earlier').addEventListener('click', loadOlder);
 $('newer').addEventListener('click', () => { log.scrollTop = log.scrollHeight; line.focus(); });
 $('retry').addEventListener('click', reconnect);
 $('leave').addEventListener('click', () => {
-  line.value = '/quit';
+  fill('/quit');
   $('compose').requestSubmit();
 });
 addEventListener('focus', () => { if (client) changed(); });

@@ -298,6 +298,43 @@ test('what is typed before the page has loaded is kept', async ({ visitor, relay
   await expect(alice.conversation('#slow')).toBeVisible();
 });
 
+test('messages of several lines, also in the history', async ({ visitor, relay }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await alice.say('/register password');
+  await alice.sees('Account alice created');
+  await bob.join('bob');
+  const height = async () => (await alice.line.boundingBox()).height;
+  const before = await height();
+  await alice.line.pressSequentially('first');
+  await alice.line.press('Shift+Enter');
+  await alice.line.pressSequentially('second');
+  expect(await height()).toBeGreaterThan(before + 10);
+  // Into the first line, not to what was typed before.
+  await alice.line.press('ArrowUp');
+  await expect(alice.line).toHaveValue('first\nsecond');
+  await alice.line.press('Enter');
+  await expect(alice.line).toHaveValue('');
+  expect(await height()).toBe(before);
+  await expect.poll(() => bob.messages()).toEqual(['first\nsecond']);
+
+  await alice.log.locator('.message .text').click();
+  await alice.page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await expect(alice.line).toHaveValue('first\nsecond');
+  await alice.say('first\nsecond\nthird');
+  await expect.poll(() => bob.messages()).toEqual(['first\nsecond\nthird']);
+
+  const long = Array.from({ length: 30 }, (_, i) => `${i}`).join('\n');
+  await alice.say(long);
+  await alice.sees('A message can have 24 lines');
+  await expect(alice.line).toHaveValue(long);
+
+  await alice.join('alice', { password: 'password' });
+  await expect.poll(() => alice.messages()).toContain('first\nsecond\nthird');
+  await relay.tell('carol', '#lobby', ['x']);
+  await alice.sees('carol');
+});
+
 test('ignored people stay hidden, also after a reload', async ({ visitor, relay }) => {
   const alice = await visitor();
   await alice.join('alice');
