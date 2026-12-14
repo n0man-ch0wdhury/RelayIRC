@@ -5,6 +5,7 @@ mod format;
 mod link;
 mod net;
 mod presence;
+mod servers;
 mod ui;
 
 use std::io::{self, IsTerminal};
@@ -20,6 +21,7 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::style::Print;
 use futures_util::StreamExt;
+use futures_util::future::{join_all, select_all};
 use ratatui::DefaultTerminal;
 use relayirc_proto::{is_valid_channel, is_valid_nick};
 use tokio::sync::mpsc::error::TrySendError;
@@ -27,7 +29,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::app::{App, Identity, Login};
 use crate::link::{Link, LinkEvent, Target};
-use crate::net::{Address, NetEvent};
+use crate::net::{Address, Connection, NetEvent};
+use crate::servers::{Change, Place, Servers};
 
 /// Network events handled between redraws, at most.
 const EVENT_BATCH: usize = 500;
@@ -39,6 +42,12 @@ struct Args {
     /// Server as HOST or HOST:PORT; the port defaults to 6667, or 6697 with --tls
     #[arg(short, long, default_value = "127.0.0.1")]
     server: String,
+
+    /// Another server, such as ircs://nick@irc.example.org:6697/channel,channel;
+    /// may be repeated. Add ?login to log in to the account with that nickname,
+    /// and ?ca=FILE to trust only these certificates
+    #[arg(long = "also", value_name = "URL")]
+    others: Vec<String>,
 
     /// Nickname
     #[arg(short, long)]
@@ -153,13 +162,16 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
+    let mut others = Vec::new();
+    for url in &args.others {
+        // The address is repeated only where it cannot hold a password.
+        others.push(Place::parse(url).context("--also")?);
+    }
     let target = Target {
         address,
         tls: args.tls,
         ca_file: args.tls_ca,
     };
-    // The first failure ends the program: it is most likely a typing error.
-    let connection = target.clone().connect().await?;
     let identity = Identity {
         nick: args.nick,
         user,
@@ -175,13 +187,29 @@ async fn main() -> Result<()> {
     let mut app = App::new(&target.address.host, &identity);
     app.bell = args.bell;
     app.tell_typing = !args.no_typing;
+    let mut servers = Servers::new(app, target.address.clone(), identity);
+    let mut targets = Vec::new();
+    for place in others {
+        let password = if place.login {
+            let nick = servers.check(&place, true)?;
+            let prompt = format!("Password for {nick} on {}: ", place.target.address.host);
+            Some(rpassword::prompt_password(prompt).context("cannot read the password")?)
+        } else {
+            None
+        };
+        targets.push(servers.add(place, password)?);
+    }
+    // This failure ends the program: it is most likely a typing error.
+    let connection = target.clone().connect().await?;
+    let mut links = vec![Link::new(target, connection)];
+    links.extend(targets.into_iter().map(Link::connecting));
 
     // `init` also restores the terminal if the program panics.
     let terminal = ratatui::init();
     let pasting = execute!(io::stdout(), EnableBracketedPaste);
     // To know whether the user is looking. Terminals that cannot tell ignore it.
     let _ = execute!(io::stdout(), EnableFocusChange);
-    let result = run(terminal, app, Link::new(target, connection)).await;
+    let result = run(terminal, servers, links).await;
     let _ = execute!(io::stdout(), DisableFocusChange);
     if pasting.is_ok() {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
@@ -190,79 +218,123 @@ async fn main() -> Result<()> {
     result
 }
 
-async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Result<()> {
+/// `links` are in the order of `servers`.
+async fn run(
+    mut terminal: DefaultTerminal,
+    mut servers: Servers,
+    mut links: Vec<Link>,
+) -> Result<()> {
     let mut keys = EventStream::new();
     let terminated = termination();
     tokio::pin!(terminated);
 
-    while !app.should_quit {
-        for message in app.take_outgoing() {
-            // Never wait here: a stalled network must not freeze the screen.
-            if let Some(connection) = link.connection()
-                && let Err(TrySendError::Full(_)) = connection.outgoing.try_send(message)
-            {
-                app.error("The connection is stalled; a message was not sent");
-            }
+    // Where to look first, so that a busy server does not keep others waiting.
+    let mut turn = 0;
+
+    while !servers.active_app().should_quit {
+        for (app, link) in servers.apps_mut().iter_mut().zip(&mut links) {
+            post(app, link);
         }
         terminal
-            .draw(|frame| ui::draw(frame, std::slice::from_ref(&app), 0))
+            .draw(|frame| ui::draw(frame, servers.apps(), servers.active()))
             .context("cannot draw")?;
         let page = usize::from(terminal.size().map_or(24, |size| size.height)).max(6) / 2;
 
+        let typing = !servers.active_app().typing().is_empty();
+
         tokio::select! {
             key = keys.next() => match key {
-                Some(Ok(Event::Key(key))) => app.on_key(key, page),
-                Some(Ok(Event::Paste(text))) => app.on_paste(&text),
-                Some(Ok(Event::FocusGained)) => app.focus(true),
-                Some(Ok(Event::FocusLost)) => app.focus(false),
+                Some(Ok(Event::Key(key))) => match servers.on_key(key, page) {
+                    Some(Change::Added(target)) => links.push(Link::connecting(target)),
+                    Some(Change::Removed(index)) => {
+                        let mut app = servers.remove(index);
+                        // Its connection closes once this is written.
+                        post(&mut app, &mut links.remove(index));
+                    }
+                    None => {}
+                },
+                Some(Ok(Event::Paste(text))) => servers.active_app().on_paste(&text),
+                Some(Ok(Event::FocusGained)) => servers.focus(true),
+                Some(Ok(Event::FocusLost)) => servers.focus(false),
                 Some(Ok(_)) => {} // a resize only needs the redraw
                 Some(Err(error)) => return Err(error).context("cannot read the keyboard"),
                 None => break,
             },
-            event = link.next() => {
-                handle(&mut app, &mut link, event);
+            (index, event) = next(&mut links, turn) => {
+                turn = index + 1;
+                let (app, link) = (&mut servers.apps_mut()[index], &mut links[index]);
+                handle(app, link, event);
                 // Redraw once for a burst of messages, not once for each.
                 for _ in 0..EVENT_BATCH {
                     let Some(connection) = link.connection() else { break };
                     let Ok(event) = connection.events.try_recv() else { break };
-                    handle(&mut app, &mut link, LinkEvent::Net(event));
+                    handle(app, link, LinkEvent::Net(event));
                 }
             }
             // Whoever is typing may stop without telling.
-            () = sleep(Duration::from_secs(1)), if !app.typing().is_empty() => {}
+            () = sleep(Duration::from_secs(1)), if typing => {}
             () = &mut terminated => break,
         }
-        if app.take_bell() {
-            let _ = execute!(io::stdout(), Print('\u{7}'));
+        let mut ring = false;
+        for (app, link) in servers.apps_mut().iter_mut().zip(&mut links) {
+            ring |= app.take_bell();
+            if app.take_reconnect() {
+                app.on_link("Connecting");
+                link.connect_now();
+            }
         }
-        if app.take_reconnect() {
-            app.on_link("Reconnecting");
-            link.connect_now();
+        if ring {
+            let _ = execute!(io::stdout(), Print('\u{7}'));
         }
     }
 
-    // Deliver QUIT, then give the server a moment to close the connection.
-    if let Some(connection) = link.connection() {
-        for message in app.take_outgoing() {
-            let _ = connection.outgoing.try_send(message);
-        }
-        let closed = async {
-            while let Some(event) = connection.events.recv().await {
-                if matches!(event, NetEvent::Closed(_)) {
-                    break;
-                }
-            }
-        };
-        let _ = timeout(Duration::from_secs(1), closed).await;
-    }
+    // Deliver QUIT, then give the servers a moment to close the connections.
+    let apps = servers.apps_mut().iter_mut();
+    let closed = apps.zip(&mut links).filter_map(|(app, link)| {
+        post(app, link);
+        link.connection().map(closed)
+    });
+    let _ = timeout(Duration::from_secs(1), join_all(closed)).await;
     Ok(())
+}
+
+/// Passes on what a server is to be sent.
+fn post(app: &mut App, link: &mut Link) {
+    for message in app.take_outgoing() {
+        // Never wait here: a stalled network must not freeze the screen.
+        if let Some(connection) = link.connection()
+            && let Err(TrySendError::Full(_)) = connection.outgoing.try_send(message)
+        {
+            app.error("The connection is stalled; a message was not sent");
+        }
+    }
+}
+
+/// Waits for the next event of any link. Dropping the future loses nothing.
+async fn next(links: &mut [Link], first: usize) -> (usize, LinkEvent) {
+    let count = links.len();
+    let mut waiting: Vec<_> = links
+        .iter_mut()
+        .enumerate()
+        .map(|(index, link)| Box::pin(async move { (index, link.next().await) }))
+        .collect();
+    waiting.rotate_left(first % count);
+    select_all(waiting).await.0
+}
+
+async fn closed(connection: &mut Connection) {
+    while let Some(event) = connection.events.recv().await {
+        if matches!(event, NetEvent::Closed(_)) {
+            break;
+        }
+    }
 }
 
 fn handle(app: &mut App, link: &mut Link, event: LinkEvent) {
     match event {
         LinkEvent::Net(NetEvent::Message(message)) => return app.on_message(&message),
         LinkEvent::Net(NetEvent::Closed(reason)) => app.on_closed(&reason),
-        LinkEvent::Connected => return app.on_reconnected(),
+        LinkEvent::Connected => return app.on_connected(),
         LinkEvent::Failed(reason) => app.on_link(reason),
     }
     if app.refused {

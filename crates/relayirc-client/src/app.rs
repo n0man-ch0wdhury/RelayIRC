@@ -48,7 +48,7 @@ const WANTED_CAPS: [&str; 14] = [
     MULTILINE,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 41] = [
+const COMMANDS: [(&str, &str, &str); 43] = [
     (
         "/bell",
         "<on|off>",
@@ -62,9 +62,19 @@ const COMMANDS: [(&str, &str, &str); 41] = [
     ("/away", "[reason]", "mark yourself as away, or as back"),
     ("/color", "<colour> <text>", "say something in a colour"),
     (
+        "/connect",
+        "<address> [password]",
+        "open another server, such as ircs://irc.example.org/channel",
+    ),
+    (
         "/delete",
         "[nick]",
         "delete your latest message, or as an operator that of someone else",
+    ),
+    (
+        "/disconnect",
+        "[reason]",
+        "leave this server and close its conversations",
     ),
     ("/edit", "<text>", "change your latest message"),
     (
@@ -597,6 +607,25 @@ pub struct Identity {
     pub monitored: Vec<String>,
 }
 
+/// What concerns more than one server.
+#[derive(Debug)]
+pub enum Request {
+    /// An address, and perhaps a password.
+    Connect(String, String),
+    /// From this server, with this reason.
+    Disconnect(String),
+    /// With this reason, from all.
+    Quit(String),
+}
+
+/// What the user wants everywhere.
+#[derive(Clone)]
+pub struct Preferences {
+    bell: bool,
+    tell_typing: bool,
+    alerts: BTreeMap<String, String>,
+}
+
 pub struct App {
     pub nick: String,
     pub server: String,
@@ -633,6 +662,9 @@ pub struct App {
     /// We have been in our channels before.
     returning: bool,
     reconnect: bool,
+    /// There has been a connection.
+    was_connected: bool,
+    request: Option<Request>,
     /// IDs of recent messages, also in order of arrival.
     ids: HashSet<String>,
     id_order: VecDeque<String>,
@@ -665,7 +697,9 @@ pub struct App {
     /// Whether to ring the terminal's bell.
     pub bell: bool,
     ringing: bool,
-    /// The terminal has the focus, as far as it tells.
+    /// This server is the one on screen.
+    shown: bool,
+    /// It is, and the terminal has the focus, as far as it tells.
     pub focused: bool,
     /// Why we are away, if we are. Sent again after reconnecting.
     pub away: Option<String>,
@@ -725,6 +759,8 @@ impl App {
             starting: None,
             returning: false,
             reconnect: false,
+            was_connected: true,
+            request: None,
             ids: HashSet::new(),
             id_order: VecDeque::new(),
             replaying: None,
@@ -743,6 +779,7 @@ impl App {
             tell_typing: true,
             bell: false,
             ringing: false,
+            shown: true,
             focused: true,
             away: None,
             away_notify: false,
@@ -782,6 +819,17 @@ impl App {
         };
         app.info(0, "Connected. Type /help for commands.");
         app.register();
+        app
+    }
+
+    /// The same, before there is a connection.
+    pub fn offline(server: &str, identity: &Identity) -> Self {
+        let mut app = Self::new(server, identity);
+        app.outgoing.clear();
+        app.connected = false;
+        app.was_connected = false;
+        app.buffers[0].lines.clear();
+        app.info(0, format!("Connecting to {server}"));
         app
     }
 
@@ -876,7 +924,8 @@ impl App {
         } else if buffer.new_lines > 0 {
             buffer.new_lines += 1;
         }
-        if index != self.active && !own && !matches!(line.kind, LineKind::Event | LineKind::Info) {
+        let hidden = index != self.active || !self.shown;
+        if hidden && !own && !matches!(line.kind, LineKind::Event | LineKind::Info) {
             buffer.unread += 1;
             buffer.highlight |= line.highlight && !muted;
         }
@@ -917,6 +966,38 @@ impl App {
         }
     }
 
+    /// Another server is shown instead.
+    pub fn leave(&mut self) {
+        self.shown = false;
+        self.focused = false;
+        self.completion = None;
+        let buffer = &mut self.buffers[self.active];
+        if buffer.looked {
+            buffer.new_lines = 0;
+        }
+    }
+
+    /// This server is shown again, at this conversation.
+    pub fn enter(&mut self, index: usize, focused: bool) {
+        self.shown = true;
+        self.focused = focused;
+        self.switch(index);
+    }
+
+    pub fn preferences(&self) -> Preferences {
+        Preferences {
+            bell: self.bell,
+            tell_typing: self.tell_typing,
+            alerts: self.alerts.clone(),
+        }
+    }
+
+    pub fn set_preferences(&mut self, preferences: Preferences) {
+        self.bell = preferences.bell;
+        self.tell_typing = preferences.tell_typing;
+        self.alerts = preferences.alerts;
+    }
+
     /// The terminal has got or lost the focus.
     pub fn focus(&mut self, focused: bool) {
         self.focused = focused;
@@ -942,7 +1023,7 @@ impl App {
             buffer.typing.clear();
             buffer.told_typing = None;
             let was_joined = std::mem::take(&mut buffer.joined);
-            if index == self.active {
+            if index == self.active && self.shown {
                 self.error(format!("Disconnected: {reason}"));
             } else if index == 0 || was_joined {
                 // An event, so that losing the link does not mark everything unread.
@@ -957,7 +1038,7 @@ impl App {
     }
 
     /// Starts a new session on a new connection, keeping buffers and history.
-    pub fn on_reconnected(&mut self) {
+    pub fn on_connected(&mut self) {
         self.connected = true;
         self.refused = false;
         self.echo = false;
@@ -981,13 +1062,22 @@ impl App {
         self.replaying = None;
         self.starting = None;
         self.nick = self.reclaim.as_ref().unwrap_or(&self.first_nick).clone();
-        self.event(0, "Reconnected");
+        if std::mem::replace(&mut self.was_connected, true) {
+            self.event(0, "Reconnected");
+        } else {
+            self.info(0, "Connected. Type /help for commands.");
+        }
         self.register();
     }
 
     /// Whether the user asked to reconnect since the last call.
     pub fn take_reconnect(&mut self) -> bool {
         std::mem::take(&mut self.reconnect)
+    }
+
+    /// What the last key asked for, beyond this server.
+    pub fn take_request(&mut self) -> Option<Request> {
+        self.request.take()
     }
 
     /// Adds or removes a channel from those to join on connecting.
@@ -2514,13 +2604,19 @@ impl App {
         }
     }
 
-    fn quit(&mut self, reason: &str) {
+    /// Leaves the server, and the program.
+    pub fn quit(&mut self, reason: &str) {
+        self.say_goodbye(reason);
+        self.request = Some(Request::Quit(reason.into()));
+        self.should_quit = true;
+    }
+
+    pub fn say_goodbye(&mut self, reason: &str) {
         let mut quit = Message::new("QUIT");
         if !reason.is_empty() {
             quit = quit.trailing(reason);
         }
         self.send(quit);
-        self.should_quit = true;
     }
 
     fn command(&mut self, line: &str) {
@@ -2566,6 +2662,15 @@ impl App {
                 return self.info(self.active, text);
             }
             "/unignore" if !first.is_empty() => return self.unignore(first),
+            "/connect" if !first.is_empty() => {
+                self.request = Some(Request::Connect(first.into(), after_first.into()));
+                return;
+            }
+            "/connect" => return self.usage("/connect"),
+            "/disconnect" => {
+                self.request = Some(Request::Disconnect(args.into()));
+                return;
+            }
             "/fold" => {
                 let buffer = &mut self.buffers[self.active];
                 buffer.unfolded = !buffer.unfolded;
@@ -2953,13 +3058,18 @@ impl App {
 
 /// Where the password starts in a command that contains one.
 fn secret_start(text: &str) -> Option<usize> {
-    ["/register ", "/passwd "]
+    let command = ["/register ", "/passwd ", "/connect "]
         .into_iter()
         .find(|command| {
             text.get(..command.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(command))
-        })
-        .map(str::len)
+        })?;
+    if command != "/connect " {
+        return Some(command.len());
+    }
+    // The address comes first.
+    let after = split_word(&text[command.len()..]).1;
+    (!after.is_empty()).then(|| text.len() - after.len())
 }
 
 fn split_word(s: &str) -> (&str, &str) {
@@ -3336,7 +3446,7 @@ mod tests {
         // Our own status outlives the connection.
         enter(&mut app, "/away asleep");
         app.on_closed("gone");
-        app.on_reconnected();
+        app.on_connected();
         app.take_outgoing();
         feed(&mut app, ":s 001 me :Welcome");
         assert!(sent(&mut app).contains(&"AWAY :asleep".to_owned()));
@@ -3936,7 +4046,7 @@ mod tests {
         feed(&mut app, ":op!u@h MODE #c +lk 5 new");
         let mut again = |expected: &[&str]| {
             app.on_closed("gone");
-            app.on_reconnected();
+            app.on_connected();
             app.take_outgoing();
             feed(&mut app, ":s 001 me :Welcome");
             assert_eq!(sent(&mut app), expected);
@@ -3994,7 +4104,7 @@ mod tests {
         assert!(enter(&mut app, "/reconnect").is_empty());
         assert!(app.take_reconnect() && !app.take_reconnect());
 
-        app.on_reconnected();
+        app.on_connected();
         assert_eq!(
             sent(&mut app),
             ["CAP LS 302", "NICK newme", "USER me 0 * :me"]
@@ -4003,7 +4113,7 @@ mod tests {
         feed(&mut app, ":s 001 newme :Welcome");
         assert_eq!(sent(&mut app), ["JOIN #c,#d"]);
         app.on_closed("again");
-        app.on_reconnected();
+        app.on_connected();
         feed(&mut app, ":s 001 newme :Welcome");
         assert_eq!(sent(&mut app).last().unwrap(), "JOIN #c,#d");
         feed(&mut app, ":newme!u@h JOIN #c");
@@ -4026,7 +4136,7 @@ mod tests {
             feed(app, ":s 376 name :End");
         };
         app.on_closed("gone");
-        app.on_reconnected();
+        app.on_connected();
         app.returning = false;
         connect(&mut app, &["#a", "#b", "#z"]);
         assert_eq!(sent(&mut app), ["JOIN #new"], "and no NICK");
@@ -4036,7 +4146,7 @@ mod tests {
 
         // Meanwhile, another device leaves one and joins one.
         app.on_closed("gone");
-        app.on_reconnected();
+        app.on_connected();
         connect(&mut app, &["#a", "#b", "#new", "#other"]);
         assert!(sent(&mut app).is_empty());
         let left = app.find("#z").unwrap();
@@ -4046,7 +4156,7 @@ mod tests {
 
         // After a restart of the server, nobody is in any channel.
         app.on_closed("gone");
-        app.on_reconnected();
+        app.on_connected();
         connect(&mut app, &[]);
         assert_eq!(sent(&mut app), ["JOIN #a,#b,#new,#other"]);
 
@@ -4061,7 +4171,7 @@ mod tests {
         let mut app = joined();
         for _ in 0..2 {
             app.on_closed("gone");
-            app.on_reconnected();
+            app.on_connected();
             assert!(sent(&mut app).contains(&"NICK me".to_owned()));
             feed(&mut app, ":s 433 * me :in use");
             feed(&mut app, ":s 001 me_ :Welcome");
@@ -4081,7 +4191,7 @@ mod tests {
         let mut app = joined();
         app.on_closed("gone");
         enter(&mut app, "/part");
-        app.on_reconnected();
+        app.on_connected();
         sent(&mut app);
         feed(&mut app, ":s 001 me :Welcome");
         assert!(sent(&mut app).is_empty());
@@ -4091,10 +4201,10 @@ mod tests {
     fn a_wrong_password_is_final_until_the_next_attempt() {
         let mut app = app();
         app.on_closed("gone");
-        app.on_reconnected();
+        app.on_connected();
         feed(&mut app, ":s 464 me :Password incorrect");
         assert!(app.refused);
-        app.on_reconnected();
+        app.on_connected();
         assert!(!app.refused);
     }
 
