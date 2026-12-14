@@ -29,8 +29,8 @@ Otherwise everything below applies unchanged.
 | Mode parameters per command | 3 |
 
 The 512-byte limit still applies after the tags because the message may be relayed to clients without
-the capability. Relayed messages gain a prefix and are truncated to 512 bytes if necessary, never in
-the middle of a character.
+the capability. Relayed lines gain a prefix and are truncated to 512 bytes if necessary, never in the
+middle of a character; messages are [divided](#several-lines) instead.
 
 Names are compared under `CASEMAPPING=rfc1459`: case-insensitively, with `{}|^` as the lowercase forms
 of `[]\~`.
@@ -60,6 +60,7 @@ of `[]\~`.
 | `draft/message-redaction` | The server accepts `REDACT`, and sends it when a message is [deleted](#editing-and-deleting) |
 | `relayirc/edit` | None on live messages: tells that the server checks [`+draft/edit`](#editing-and-deleting). Stored changes are included in history. Requires `message-tags` |
 | `soju.im/search` | The server accepts [`SEARCH`](#searching). Requires history |
+| `draft/multiline` | Messages can have [several lines](#several-lines). Requires `batch` and `message-tags` |
 | `standard-replies` | None: the server uses `FAIL` and `NOTE` only for commands that define them |
 | `cap-notify` | None, as capabilities never change. On after `CAP LS 302` |
 | `sts` | Not to be requested. Shown after `CAP LS 302` if the server runs with `--sts` |
@@ -91,6 +92,7 @@ of `[]\~`.
 | `MODE <nick> [modes]` | Only for oneself; `i` hides from `WHO`, `-o` gives up server operator status |
 | `PRIVMSG <target[,target]> <text>` | |
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
+| `BATCH +<name> draft/multiline <target>`, `BATCH -<name>` | A message of [several lines](#several-lines) |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
 | `SEARCH <attributes>` | [Finds messages](#searching) in the history |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
@@ -268,7 +270,32 @@ clients with `draft/event-playback`, with its `msgid`; the newest one for each p
 server does not check that the message answered exists. `+draft/reply`, the older name of `+reply`, is treated
 the same, and the included clients understand both.
 
-### Editing and deleting
+### Several lines
+
+Follows the draft [multiline](https://ircv3.net/specs/extensions/multiline) specification. A message with
+line breaks is a batch, and one message in every other way: it has one ID, and is stored, found, edited and
+deleted as a whole.
+
+```text
+C: BATCH +1 draft/multiline #rust
+C: @batch=1 PRIVMSG #rust :Two things:
+C: @batch=1 PRIVMSG #rust :this is a long
+C: @batch=1;draft/multiline-concat PRIVMSG #rust : line
+C: BATCH -1
+```
+
+Tags for the message, such as `+reply`, `+draft/edit` or `label`, go on the first command, and the server puts
+`msgid`, `time` and `account` there too. The text has up to 4096 bytes and 24 lines, counting those that
+continue others. Each line counts for the rate limit. A connection can have one open batch.
+
+Clients without `draft/multiline`, `batch` and `message-tags` get a message for each line that is not blank.
+Only the first has the ID and the client's tags, so they can only tell about that one if it is deleted. A single
+message that becomes too long with the sender's name in front is divided in the same way, instead of cut off.
+
+The codes for `FAIL BATCH` are `MULTILINE_INVALID`, `MULTILINE_INVALID_TARGET`, `MULTILINE_MAX_LINES` and
+`MULTILINE_MAX_BYTES`. What remains of such a batch is ignored.
+
+## Editing and deleting
 
 ```text
 C: @+draft/edit=1767268800000000 PRIVMSG #lobby :a better text

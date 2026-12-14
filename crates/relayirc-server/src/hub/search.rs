@@ -1,6 +1,7 @@
 //! `SEARCH`, following the `soju.im/search` extension.
 
 use super::history::{encode, replayed};
+use super::multiline::expand;
 use super::*;
 use crate::history::{Position, Query, parse_tags};
 
@@ -124,7 +125,8 @@ impl Hub {
         }
         for (entry, key) in found {
             if let Some(view) = self.view(id, key) {
-                messages.push(replayed(entry, &view, caps, &name));
+                let message = replayed(entry, &view, caps, &name);
+                messages.extend(expand(message, entry.id, caps));
             }
         }
         if caps.batch {

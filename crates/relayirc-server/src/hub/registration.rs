@@ -1,5 +1,6 @@
 //! Connection registration: `CAP`, `PASS`, `NICK`, `USER`, `PING`.
 
+use super::multiline::{MAX_BYTES, MAX_LINES};
 use super::*;
 use crate::channel::{MAX_BANS, MAX_KEY_LEN, MAX_MASK_LEN};
 use crate::hub::channels::{MAX_CHANNELS_PER_CLIENT, MAX_KICK_LEN, MAX_MODE_PARAMS, MAX_TOPIC_LEN};
@@ -7,7 +8,7 @@ use crate::hub::messaging::MAX_TARGETS;
 use crate::hub::monitor::MAX_MONITORED;
 use crate::hub::presence::MAX_AWAY_LEN;
 use relayirc_proto::names::{MAX_CHANNEL_LEN, MAX_NICK_LEN};
-use relayirc_proto::{is_valid_nick, truncate_utf8};
+use relayirc_proto::{MAX_BODY, is_valid_nick, truncate_utf8};
 
 /// Longest username, counting the `~` that marks it as unverified.
 const MAX_USER_LEN: usize = 10;
@@ -34,6 +35,7 @@ impl Hub {
                 .param(kind)
                 .trailing(list)
         };
+        let mut earlier = Vec::new();
         let message = match subcommand.as_deref() {
             Some("LS") => {
                 client.negotiating |= !registered;
@@ -46,6 +48,9 @@ impl Hub {
                     .filter(|name| offered(name))
                     .map(|name| match name {
                         "sasl" if version >= 302 => "sasl=PLAIN".into(),
+                        "draft/multiline" if version >= 302 => {
+                            format!("{name}=max-bytes={MAX_BYTES},max-lines={MAX_LINES}")
+                        }
                         name => name.into(),
                     })
                     .collect();
@@ -53,7 +58,31 @@ impl Hub {
                 if let Some((port, time)) = self.config.sts.filter(|_| version >= 302) {
                     list.push(format!("sts=port={port},duration={}", time.as_secs()));
                 }
-                answer(nick, "LS", list.join(" "))
+                // Newer clients know that a line ending in * is not the last.
+                let around = self.config.server_name.len() + nick.len() + 20;
+                let mut lines = vec![String::new()];
+                for item in list {
+                    match lines.last_mut() {
+                        Some(line)
+                            if around + line.len() + item.len() < MAX_BODY || version < 302 =>
+                        {
+                            line.push_str(if line.is_empty() { "" } else { " " });
+                            line.push_str(&item);
+                        }
+                        _ => lines.push(item),
+                    }
+                }
+                let last = lines.pop().unwrap_or_default();
+                for line in lines {
+                    let message = Message::new("CAP")
+                        .from(Prefix::server(&self.config.server_name))
+                        .param(nick)
+                        .param("LS")
+                        .param("*")
+                        .trailing(line);
+                    earlier.push(message);
+                }
+                answer(nick, "LS", last)
             }
             Some("LIST") => answer(nick, "LIST", client.caps.enabled().join(" ")),
             Some("REQ") => {
@@ -87,7 +116,9 @@ impl Hub {
             }
         };
         let mut reply = self.reply(id);
-        reply.message(&message);
+        for message in earlier.iter().chain([&message]) {
+            reply.message(message);
+        }
         self.send(id, reply);
     }
 

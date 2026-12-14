@@ -109,7 +109,7 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
             .await
             .expect("timed out waiting for the server");
         match read {
-            Ok(n) if n > 0 => Some(line.trim_end().to_owned()),
+            Ok(n) if n > 0 => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
             _ => None,
         }
     }
@@ -2356,6 +2356,238 @@ async fn edited_messages_in_the_history() {
         old.send(&line).await;
         assert_eq!(texts(&old.pending().await), ["hello"]);
     }
+}
+
+/// Lines as they come, with the text and the tags that matter for batches.
+fn outline(messages: &[Message]) -> Vec<String> {
+    let line = |message: &Message| {
+        let mut line = message.params.join(" ");
+        for key in ["batch", "draft/multiline-concat", "+reply", "label"] {
+            if let Some(value) = tag(message, key) {
+                line += &format!(" {key}={value}");
+            }
+        }
+        let id = if tag(message, "msgid").is_some() {
+            "ID "
+        } else {
+            ""
+        };
+        format!("{id}{} {line}", message.command)
+    };
+    messages.iter().map(line).collect()
+}
+
+const MULTILINE: &str = "CAP REQ :batch message-tags echo-message draft/multiline";
+
+#[tokio::test]
+async fn messages_of_several_lines() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    let mut bob = Client::register(&server, "bob").await;
+    let mut old = Client::register(&server, "old").await;
+    let offer = alice.ask("CAP LS 302").await;
+    assert!(offer.params[2].contains("draft/multiline=max-bytes=4096,max-lines=24"));
+    let offer = alice.ask("CAP LS").await;
+    assert!(offer.params[2].ends_with(" draft/multiline"));
+    assert_eq!(
+        alice.ask("BATCH +a draft/multiline #c").await.command,
+        "421"
+    );
+    alice.ask(&format!("{MULTILINE} labeled-response")).await;
+    bob.ask(MULTILINE).await;
+    old.ask("CAP REQ :message-tags").await;
+    for client in [&mut alice, &mut bob, &mut old] {
+        client.send("JOIN #c").await;
+        client.until("366").await;
+    }
+    alice.pending().await;
+    bob.pending().await;
+
+    for line in [
+        "@label=x;+reply=1 BATCH +a draft/multiline #c",
+        "@batch=a PRIVMSG #c :one",
+        "@batch=a PRIVMSG #c :",
+        "@batch=a PRIVMSG #C :tw",
+        "@batch=a;draft/multiline-concat PRIVMSG #c :o ",
+        "BATCH -a",
+    ] {
+        alice.send(line).await;
+    }
+    let seen = alice.pending().await;
+    let name = format!("lines{}", id_of(&seen));
+    assert_eq!(
+        outline(&seen),
+        [
+            format!("ID BATCH +{name} draft/multiline #c +reply=1 label=x"),
+            format!("PRIVMSG #c one batch={name}"),
+            format!("PRIVMSG #c  batch={name}"),
+            format!("PRIVMSG #c two  batch={name}"),
+            format!("BATCH -{name}"),
+        ]
+    );
+    assert_eq!(bob.pending().await.len(), 5);
+    let expected = ["ID PRIVMSG #c one +reply=1", "PRIVMSG #c two "];
+    assert_eq!(outline(&old.pending().await), expected);
+
+    // Nothing is cut off, however long the sender's name is.
+    let words = "wörd ".repeat(78);
+    for (index, text) in [&words, &words].iter().enumerate() {
+        let tags = ["@batch=b", "@batch=b;draft/multiline-concat"][index];
+        if index == 0 {
+            alice.send("BATCH +b draft/multiline bob").await;
+        }
+        alice.send(&format!("{tags} PRIVMSG bob :{text}")).await;
+    }
+    alice.send("BATCH -b").await;
+    alice.pending().await;
+    let seen = bob.pending().await;
+    let lines: Vec<&Message> = seen.iter().filter(|m| m.command == "PRIVMSG").collect();
+    let text: String = lines.iter().map(|m| m.params[1].as_str()).collect();
+    assert_eq!(text, words.repeat(2));
+    let continued = |m: &&Message| tag(m, "draft/multiline-concat").is_some();
+    assert_eq!(
+        lines.iter().filter(|m| continued(m)).count(),
+        lines.len() - 1
+    );
+
+    // It is one message, so it can be edited, and deleted, as a whole.
+    for client in [&mut alice, &mut bob] {
+        client
+            .ask("CAP REQ :relayirc/edit draft/message-redaction")
+            .await;
+    }
+    alice.send("PRIVMSG #c :short").await;
+    let id = id_of(&alice.pending().await);
+    bob.pending().await;
+    let edit = format!("@+draft/edit={id} BATCH +a draft/multiline #c");
+    for line in [
+        &edit,
+        "@batch=a PRIVMSG #c :1",
+        "@batch=a PRIVMSG #c :2",
+        "BATCH -a",
+    ] {
+        alice.send(line).await;
+    }
+    alice.pending().await;
+    let seen = bob.pending().await;
+    assert_eq!(tag(&seen[0], "+draft/edit"), Some(&*id));
+    assert_eq!(seen.len(), 4);
+}
+
+#[tokio::test]
+async fn mistakes_in_messages_of_several_lines() {
+    let server = start(config()).await;
+    let mut alice = Client::register(&server, "alice").await;
+    alice.ask(MULTILINE).await;
+    alice.send("JOIN #c").await;
+    alice.pending().await;
+    let long = format!("@batch=a PRIVMSG #c :{}", "x".repeat(450));
+    let start = "BATCH +a draft/multiline #c";
+    let line = "@batch=a PRIVMSG #c :x";
+    let more = "@batch=a;draft/multiline-concat PRIVMSG #c :x";
+    for (lines, code) in [
+        (vec!["BATCH a draft/multiline #c"], "MULTILINE_INVALID"),
+        (vec!["BATCH +a chathistory #c"], "MULTILINE_INVALID"),
+        (vec!["BATCH -a"], "MULTILINE_INVALID"),
+        (vec![line], "MULTILINE_INVALID"),
+        (
+            vec!["BATCH +a draft/multiline #c,#d", line, "BATCH -a"],
+            "MULTILINE_INVALID",
+        ),
+        (vec![start, "BATCH -a"], "MULTILINE_INVALID"),
+        (
+            vec![start, "@batch=a PRIVMSG #c : ", "BATCH -a"],
+            "MULTILINE_INVALID",
+        ),
+        (vec![start, more, "BATCH -a"], "MULTILINE_INVALID"),
+        (
+            vec![start, line, "@batch=a NOTICE #c :x", "BATCH -a"],
+            "MULTILINE_INVALID",
+        ),
+        (
+            vec![start, "@batch=a TAGMSG #c", "BATCH -a"],
+            "MULTILINE_INVALID",
+        ),
+        (
+            vec![start, "@batch=a PRIVMSG #c :\u{1}x", "BATCH -a"],
+            "MULTILINE_INVALID",
+        ),
+        (
+            vec![start, "@batch=a PRIVMSG #d :x", line, "BATCH -a"],
+            "MULTILINE_INVALID_TARGET",
+        ),
+        (
+            [&[start][..], &[line; 26], &["BATCH -a"]].concat(),
+            "MULTILINE_MAX_LINES",
+        ),
+        (
+            [&[start][..], &[&*long; 11], &["BATCH -a"]].concat(),
+            "MULTILINE_MAX_BYTES",
+        ),
+    ] {
+        for line in &lines {
+            alice.send(line).await;
+        }
+        let seen = alice.pending().await;
+        assert_eq!(seen.len(), 1, "{lines:?}: {seen:?}");
+        assert_eq!(seen[0].params[..2], ["BATCH", code], "{lines:?}");
+    }
+    alice.send(start).await;
+    let seen = alice.ask("BATCH +b draft/multiline #c").await;
+    assert_eq!(seen.params[1], "MULTILINE_INVALID");
+    alice.send(line).await;
+    alice.send("BATCH -a").await;
+    assert_eq!(outline(&alice.pending().await), ["ID PRIVMSG #c x"]);
+}
+
+#[tokio::test]
+async fn messages_of_several_lines_in_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::keeper(&server, "alice").await;
+    alice.ask(MULTILINE).await;
+    alice.send("JOIN #c").await;
+    alice.until("366").await;
+    for line in [
+        "BATCH +a draft/multiline #c",
+        "@batch=a PRIVMSG #c :one",
+        "@batch=a PRIVMSG #c :two",
+        "BATCH -a",
+    ] {
+        alice.send(line).await;
+    }
+    alice.pending().await;
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+
+    let server = start_with_accounts(&dir).await;
+    let caps = "batch message-tags draft/multiline server-time soju.im/search draft/chathistory";
+    let (mut alice, _) = Client::back(&server, "alice", caps).await;
+    alice.send("JOIN #c").await;
+    alice.pending().await;
+    for request in ["CHATHISTORY LATEST #c * 5", "SEARCH text=two"] {
+        alice.send(request).await;
+        let seen = alice.pending().await;
+        let outer = &seen[0].params[0][1..];
+        let inner = &seen[1].params[0][1..];
+        assert_eq!(
+            outline(&seen[1..5]),
+            [
+                format!("ID BATCH +{inner} draft/multiline #c batch={outer}"),
+                format!("PRIVMSG #c one batch={inner}"),
+                format!("PRIVMSG #c two batch={inner}"),
+                format!("BATCH -{inner} batch={outer}"),
+            ]
+        );
+    }
+    let (mut plain, _) = Client::back(&server, "alice", "message-tags").await;
+    let seen = plain.ask("CAP REQ :soju.im/search").await;
+    assert_eq!(seen.params[1], "ACK");
+    sleep(Duration::from_millis(1100)).await;
+    plain.send("SEARCH text=two").await;
+    let seen = plain.pending().await;
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].params[1].ends_with("UTC] one") && seen[1].params[1].ends_with("UTC] two"));
 }
 
 #[tokio::test]

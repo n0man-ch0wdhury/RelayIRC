@@ -15,6 +15,7 @@ mod history;
 mod label;
 mod messaging;
 mod monitor;
+mod multiline;
 mod operators;
 mod ownership;
 mod presence;
@@ -121,10 +122,11 @@ struct Caps {
     redaction: bool,
     edits: bool,
     search: bool,
+    multiline: bool,
 }
 
 impl Caps {
-    const NAMES: [&str; 24] = [
+    const NAMES: [&str; 25] = [
         "message-tags",
         "server-time",
         "echo-message",
@@ -149,6 +151,7 @@ impl Caps {
         "draft/message-redaction",
         "relayirc/edit",
         "soju.im/search",
+        "draft/multiline",
     ];
 
     /// Capabilities that only exist where accounts can be used.
@@ -189,6 +192,7 @@ impl Caps {
             "draft/message-redaction" => Some(&mut self.redaction),
             "relayirc/edit" => Some(&mut self.edits),
             "soju.im/search" => Some(&mut self.search),
+            "draft/multiline" => Some(&mut self.multiline),
             _ => None,
         }
     }
@@ -200,6 +204,11 @@ impl Caps {
             deletions: self.redaction,
             edits: self.edits && self.message_tags,
         }
+    }
+
+    /// Whether the client can send and receive messages of several lines.
+    fn takes_multiline(self) -> bool {
+        self.multiline && self.batch && self.message_tags
     }
 
     fn enabled(mut self) -> Vec<&'static str> {
@@ -294,6 +303,8 @@ struct Client {
     /// When the client last gave its current password, to set a new one.
     password_confirmed: Option<Instant>,
     caps: Caps,
+    /// A message of several lines that is not complete yet.
+    incoming: Option<multiline::Incoming>,
     tags_enabled: Arc<AtomicBool>,
     /// The client has certainly received all messages up to this ID.
     confirmed: MessageId,
@@ -327,6 +338,7 @@ impl Client {
             failed_logins: 0,
             password_confirmed: None,
             caps: Caps::default(),
+            incoming: None,
             tags_enabled: new.tags_enabled,
             confirmed: 0,
             asked: 0,
@@ -351,20 +363,35 @@ struct Relay {
     /// The sender's account as a tag, for clients with `account-tag`.
     account: String,
     time: DateTime<Utc>,
-    /// Indexed by `server_time + 2 * message_tags + 4 * account_tag`.
-    cache: [Option<Bytes>; 8],
+    /// The message itself with its ID, if it takes more than one line. It then
+    /// has the same tags as above.
+    long: Option<(MessageId, Message)>,
+    /// Indexed by `server_time + 2 * message_tags + 4 * account_tag`, and 8 more
+    /// for those who take several lines as one message.
+    cache: [Option<Bytes>; 16],
 }
 
 impl Relay {
     /// `id` is given for messages that clients may want to refer to.
     fn new(message: &Message, client_tags: &[Tag], id: Option<MessageId>) -> Option<Self> {
+        let long = id.filter(|_| multiline::is_long(message));
         let body = match message.encode_body() {
+            _ if long.is_some() => String::new(),
             Ok(body) => body,
             Err(error) => {
                 warn!(%error, command = message.command, "dropped unencodable message");
                 return None;
             }
         };
+        let long = long.map(|id| {
+            let mut message = message.clone();
+            let valid = |tag: &&Tag| tag.encode(&mut String::new()).is_ok();
+            message.tags = vec![Tag::new("msgid", id.to_string())];
+            message
+                .tags
+                .extend(client_tags.iter().filter(valid).cloned());
+            (id, message)
+        });
         let mut encoded = id.map(|id| format!("msgid={id}")).unwrap_or_default();
         for tag in client_tags {
             let rollback = encoded.len();
@@ -382,7 +409,8 @@ impl Relay {
             time: id
                 .and_then(DateTime::from_timestamp_micros)
                 .unwrap_or_else(Utc::now),
-            cache: [const { None }; 8],
+            long,
+            cache: [const { None }; 16],
         })
     }
 
@@ -394,12 +422,35 @@ impl Relay {
         self
     }
 
+    fn lines(&self, id: MessageId, mut message: Message, caps: Caps) -> String {
+        if !caps.message_tags {
+            message.tags.clear();
+        }
+        if caps.server_time {
+            let time = self.time.to_rfc3339_opts(SecondsFormat::Millis, true);
+            message.tags.push(Tag::new("time", time));
+        }
+        if let Some((key, account)) = self.account.split_once('=').filter(|_| caps.account_tag) {
+            message.tags.push(Tag::new(key, account));
+        }
+        history::encode(&multiline::expand(message, id, caps))
+    }
+
     fn for_caps(&mut self, caps: Caps) -> Bytes {
         let with_tags = caps.message_tags && !self.tags.is_empty();
         let with_account = caps.account_tag && !self.account.is_empty();
         let slot = usize::from(caps.server_time)
             + 2 * usize::from(with_tags)
-            + 4 * usize::from(with_account);
+            + 4 * usize::from(with_account)
+            + 8 * usize::from(self.long.is_some() && caps.takes_multiline());
+        if let Some((id, message)) = &self.long {
+            if let Some(lines) = &self.cache[slot] {
+                return lines.clone();
+            }
+            let lines = Bytes::from(self.lines(*id, message.clone(), caps));
+            self.cache[slot] = Some(lines.clone());
+            return lines;
+        }
         self.cache[slot]
             .get_or_insert_with(|| {
                 let mut tags = Vec::new();
@@ -558,7 +609,10 @@ impl Hub {
                 self.refuse_banned(id);
             }
             HubEvent::Command { id, message } => {
-                self.start_response(id, &message);
+                // A batch is answered when it is complete.
+                if !message.command.eq_ignore_ascii_case("BATCH") {
+                    self.start_response(id, &message);
+                }
                 self.dispatch(id, message);
                 self.finish_response();
             }
@@ -615,7 +669,12 @@ impl Hub {
             "KLINE" => self.ban_network(id, args),
             "UNKLINE" => self.unban_network(id, args),
             "STATS" => self.stats(id, args),
-            "PRIVMSG" | "NOTICE" | "TAGMSG" => self.relay_message(id, &command, &message),
+            "PRIVMSG" | "NOTICE" | "TAGMSG" => {
+                if let Some(message) = self.take_line(id, &command, message) {
+                    self.relay_message(id, &command, &message);
+                }
+            }
+            "BATCH" => self.batch(id, message),
             "REDACT" => self.redact(id, args),
             "AWAY" => self.away(id, args),
             "MONITOR" => self.monitor(id, args),

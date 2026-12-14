@@ -7,7 +7,7 @@ pub mod message;
 pub mod names;
 pub mod numerics;
 
-pub use codec::{Frame, Limits, LineCodec};
+pub use codec::{Frame, Limits, LineCodec, MAX_BODY};
 pub use error::{EncodeError, FrameError, ParseError};
 pub use message::{Message, MessageRef, Params, Prefix, PrefixRef, Tag, Tags};
 pub use names::{irc_eq, irc_lower, is_valid_channel, is_valid_nick, truncate_utf8};
