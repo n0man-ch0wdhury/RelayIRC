@@ -390,7 +390,7 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 221 | `RPL_UMODEIS` | | 352 | `RPL_WHOREPLY` |
 | 301 | `RPL_AWAY` | | 353 | `RPL_NAMREPLY` |
 | 302 | `RPL_USERHOST` | | 354 | `RPL_WHOSPCRPL` |
-| 305, 306 | `RPL_UNAWAY`, `RPL_NOWAWAY` | | | |
+| 305, 306 | `RPL_UNAWAY`, `RPL_NOWAWAY` | | 346–349 | `RPL_INVITELIST`, `RPL_EXCEPTLIST` and their ends |
 | 311 | `RPL_WHOISUSER` | | 366 | `RPL_ENDOFNAMES` |
 | 312 | `RPL_WHOISSERVER` | | 367 | `RPL_BANLIST` |
 | 315 | `RPL_ENDOFWHO` | | 368 | `RPL_ENDOFBANLIST` |

@@ -689,6 +689,8 @@ pub struct App {
     asked_who: HashSet<String>,
     /// A `WHOIS` answer is being received.
     in_whois: bool,
+    /// Entries received of a list of bans or exceptions.
+    masks: usize,
     offered_caps: Vec<String>,
     support: Support,
     history: VecDeque<String>,
@@ -771,6 +773,7 @@ impl App {
                 .collect(),
             asked_who: HashSet::new(),
             in_whois: false,
+            masks: 0,
             offered_caps: Vec::new(),
             support: Support::default(),
             history: VecDeque::new(),
@@ -2250,8 +2253,27 @@ impl App {
                 None => self.info(self.active, format!("Topic of {}: {}", arg(1), arg(2))),
             },
             RPL_TOPICWHOTIME | RPL_CREATIONTIME | RPL_ENDOFSTATS | RPL_ENDOFAUTOOPLIST
-            | RPL_LISTSTART | RPL_LISTEND | RPL_ENDOFBANLIST | RPL_ENDOFEXCEPTLIST
-            | RPL_ENDOFINVITELIST => {}
+            | RPL_LISTSTART | RPL_LISTEND => {}
+            RPL_INVITELIST | RPL_EXCEPTLIST | RPL_BANLIST => {
+                self.masks += 1;
+                let what = match code {
+                    RPL_INVITELIST => "may join uninvited",
+                    RPL_EXCEPTLIST => "is exempt from bans",
+                    _ => "is banned",
+                };
+                let by = match arg(3).split('!').next().unwrap_or_default() {
+                    "" => String::new(),
+                    nick => format!(" (set by {nick})"),
+                };
+                let index = self.find(arg(1)).unwrap_or(self.active);
+                self.info(index, format!("{} {what}{by}", arg(2)));
+            }
+            RPL_ENDOFINVITELIST | RPL_ENDOFEXCEPTLIST | RPL_ENDOFBANLIST => {
+                if std::mem::take(&mut self.masks) == 0 {
+                    let index = self.find(arg(1)).unwrap_or(self.active);
+                    self.info(index, format!("This list of {} is empty", arg(1)));
+                }
+            }
             RPL_WHOREPLY if self.asked_who.contains(&irc_lower(arg(1))) => {
                 self.set_absent(arg(5), arg(6).starts_with('G'));
             }
@@ -3260,6 +3282,21 @@ mod tests {
         enter(&mut app, "/mute vic");
         feed(&mut app, ":vic!u@h NICK vicky");
         assert!(app.is_muted("vicky") && !app.is_muted("vic"));
+    }
+
+    #[test]
+    fn lists_of_masks() {
+        let mut app = joined();
+        feed(&mut app, ":s 348 me #c bob!*@* op!u@h 1797235942");
+        assert_eq!(
+            last(&app, 1).text,
+            "bob!*@* is exempt from bans (set by op)"
+        );
+        let before = app.buffers[1].lines.len();
+        feed(&mut app, ":s 349 me #c :End");
+        assert_eq!(app.buffers[1].lines.len(), before);
+        feed(&mut app, ":s 347 me #c :End");
+        assert_eq!(last(&app, 1).text, "This list of #c is empty");
     }
 
     #[test]
