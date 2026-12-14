@@ -347,7 +347,9 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 | `+o <nick>` | Operator |
 | `+v <nick>` | Voice: may speak under `+m` or a ban |
 | `+b <mask>` | Ban from joining and speaking. Without a mask, lists bans |
+| `+e <mask>` | Exception: bans do not concern those who match. Without a mask, lists exceptions |
 | `+i` | Invitation required. An invitation works once. It also overrides `+k`, but neither a ban nor `+l` |
+| `+I <mask>` | Those who match may join despite `+i`, any number of times. Overrides nothing else. Without a mask, lists them |
 | `+m` | Only operators and voiced members may speak |
 | `+n` | Only members may speak |
 | `+s` | Secret: hidden from everyone but members and server operators |
@@ -364,14 +366,15 @@ New channels start as `+nt`, with `+H` and `+D` as configured on the server.
 Outsiders get the same answers about a secret channel as about one that does not exist. They can still join it
 if they know its name, and `JOIN` then tells them why if they may not.
 
-Ban masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
-`bob!*@*`.
+Masks take the form `nick!user@host` with `*` and `?`. Short forms are expanded: `bob` becomes
+`bob!*@*`. Each of the lists `b`, `e` and `I` has up to 100, and anyone who may see the channel can read them.
+A nickname proves nothing unless it belongs to an account, as others may take it.
 
 A channel ceases to exist when its last member leaves, and its modes with it, except `H` and
 `D`, which are remembered for 30 days. Kept messages remain.
 Operator status is not passed on.
 
-A registered channel keeps its name, modes, topic and bans, including its password, which is not encrypted. Its owner and permanent operators become
+A registered channel keeps its name, modes, topic and lists of masks, including its password, which is not encrypted. Its owner and permanent operators become
 operators on joining, and may join despite `+i`, `+k`, `+l` and `+b`; nobody else becomes one by being first. An
 account can own 20 channels, with 20 permanent operators each. A channel unused for 90 days is released.
 
@@ -387,7 +390,7 @@ account can own 20 channels, with 20 permanent operators each. A channel unused 
 | 221 | `RPL_UMODEIS` | | 352 | `RPL_WHOREPLY` |
 | 301 | `RPL_AWAY` | | 353 | `RPL_NAMREPLY` |
 | 302 | `RPL_USERHOST` | | 354 | `RPL_WHOSPCRPL` |
-| 305, 306 | `RPL_UNAWAY`, `RPL_NOWAWAY` | | | |
+| 305, 306 | `RPL_UNAWAY`, `RPL_NOWAWAY` | | 346–349 | `RPL_INVITELIST`, `RPL_EXCEPTLIST` and their ends |
 | 311 | `RPL_WHOISUSER` | | 366 | `RPL_ENDOFNAMES` |
 | 312 | `RPL_WHOISSERVER` | | 367 | `RPL_BANLIST` |
 | 315 | `RPL_ENDOFWHO` | | 368 | `RPL_ENDOFBANLIST` |

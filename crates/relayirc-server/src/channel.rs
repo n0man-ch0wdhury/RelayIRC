@@ -8,7 +8,8 @@ use relayirc_proto::{irc_eq, irc_lower};
 use crate::history::format_retention;
 use crate::hub::UserId;
 
-pub const MAX_BANS: usize = 100;
+/// In each list of a channel.
+pub const MAX_MASKS: usize = 100;
 pub const MAX_MASK_LEN: usize = 100;
 pub const MAX_KEY_LEN: usize = 30;
 
@@ -37,8 +38,36 @@ pub struct Topic {
     pub set_at: i64,
 }
 
+/// The lists of masks that a channel has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    /// `+b`
+    Bans,
+    /// `+e`: those whom no ban concerns.
+    Exceptions,
+    /// `+I`: those who need no invitation.
+    Invitations,
+}
+
+impl List {
+    pub fn letter(self) -> char {
+        match self {
+            Self::Bans => 'b',
+            Self::Exceptions => 'e',
+            Self::Invitations => 'I',
+        }
+    }
+
+    pub fn from_letter(letter: char) -> Option<Self> {
+        [Self::Bans, Self::Exceptions, Self::Invitations]
+            .into_iter()
+            .find(|list| list.letter() == letter)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ban {
+pub struct Mask {
+    pub list: List,
     pub mask: String,
     pub set_by: String,
     pub set_at: i64,
@@ -136,7 +165,8 @@ pub struct Channel {
     pub retention: Option<Duration>,
     /// `None` unless registered.
     pub ownership: Option<Ownership>,
-    pub bans: Vec<Ban>,
+    /// Of all lists.
+    pub masks: Vec<Mask>,
     pub members: BTreeMap<UserId, Member>,
     /// Users with an unused invitation.
     pub invited: HashSet<UserId>,
@@ -160,7 +190,7 @@ impl Channel {
             limit: None,
             retention: None,
             ownership: None,
-            bans: Vec::new(),
+            masks: Vec::new(),
             members: BTreeMap::new(),
             invited: HashSet::new(),
         }
@@ -192,18 +222,25 @@ impl Channel {
         modes
     }
 
+    pub fn list(&self, list: List) -> impl Iterator<Item = &Mask> {
+        self.masks.iter().filter(move |mask| mask.list == list)
+    }
+
     /// `hostmask` is the user's full `nick!user@host`.
-    pub fn is_banned(&self, hostmask: &str) -> bool {
-        !self.bans.is_empty() && {
+    fn lists(&self, list: List, hostmask: &str) -> bool {
+        let mut masks = self.list(list).peekable();
+        masks.peek().is_some() && {
             let folded = irc_lower(hostmask);
-            self.bans
-                .iter()
-                .any(|ban| glob_match(&irc_lower(&ban.mask), &folded))
+            masks.any(|mask| glob_match(&irc_lower(&mask.mask), &folded))
         }
     }
 
+    pub fn is_banned(&self, hostmask: &str) -> bool {
+        self.lists(List::Bans, hostmask) && !self.lists(List::Exceptions, hostmask)
+    }
+
     /// An invitation overrides `+i` and `+k`, but neither a ban nor the limit, as
-    /// any member can invite.
+    /// any member can invite. `+I` only overrides `+i`.
     pub fn check_join(
         &self,
         id: UserId,
@@ -214,7 +251,7 @@ impl Channel {
         let full = |limit| self.members.len() >= limit as usize;
         if self.is_banned(hostmask) {
             Err(JoinDenied::Banned)
-        } else if self.modes.invite_only && !invited {
+        } else if self.modes.invite_only && !invited && !self.lists(List::Invitations, hostmask) {
             Err(JoinDenied::InviteOnly)
         } else if self.key.is_some() && self.key.as_deref() != key && !invited {
             Err(JoinDenied::WrongKey)
@@ -243,7 +280,7 @@ pub fn is_valid_key(key: &str) -> bool {
         && !key.contains(|c: char| c == ',' || c.is_whitespace() || c.is_control())
 }
 
-/// Expands shorthand ban masks to `nick!user@host` form.
+/// Expands shorthand masks to `nick!user@host` form.
 pub fn normalize_mask(mask: &str) -> String {
     let (left, host) = match mask.split_once('@') {
         Some((left, host)) => (Some(left), host),
@@ -351,11 +388,13 @@ mod tests {
         assert!(!c.can_speak(UserId(1), "a!b@c"));
         assert!(c.can_speak(UserId(2), "v!b@c"));
         c.modes.moderated = false;
-        c.bans.push(Ban {
-            mask: "A!*@*".into(),
+        let mask = |list, mask: &str| Mask {
+            list,
+            mask: mask.into(),
             set_by: "op".into(),
             set_at: 0,
-        });
+        };
+        c.masks.push(mask(List::Bans, "A!*@*"));
         assert!(
             !c.can_speak(UserId(1), "a!b@c"),
             "bans are case-insensitive"
@@ -365,5 +404,18 @@ mod tests {
             c.check_join(UserId(3), "a!b@c", None),
             Err(JoinDenied::Banned)
         );
+
+        c.masks.push(mask(List::Invitations, "a!*@*"));
+        let join = |c: &Channel, who| c.check_join(UserId(3), who, None);
+        assert!(c.is_banned("a!b@c"), "an invitation is no exception");
+        c.masks.push(mask(List::Exceptions, "*!B@C"));
+        assert!(c.can_speak(UserId(1), "a!b@c"));
+        assert_eq!(join(&c, "a!b@c"), Ok(()));
+        assert_eq!(join(&c, "a!b@d"), Err(JoinDenied::Banned));
+        c.modes.invite_only = true;
+        assert_eq!(join(&c, "a!b@c"), Ok(()));
+        assert_eq!(join(&c, "x!b@c"), Err(JoinDenied::InviteOnly));
+        c.key = Some("k".into());
+        assert_eq!(join(&c, "a!b@c"), Err(JoinDenied::WrongKey));
     }
 }

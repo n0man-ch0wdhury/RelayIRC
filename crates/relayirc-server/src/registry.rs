@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
-use crate::channel::{Ban, Channel, Ownership, Topic};
+use crate::channel::{Channel, List, Mask, Ownership, Topic};
 use crate::database;
 use crate::metrics::LOST_WRITES;
 use crate::network::Network;
@@ -56,7 +56,7 @@ struct Registered {
     password: Option<String>,
     limit: Option<u32>,
     topic: Option<Topic>,
-    bans: Vec<Ban>,
+    masks: Vec<Mask>,
     used: i64,
 }
 
@@ -174,7 +174,7 @@ impl Registry {
         channel.key.clone_from(&saved.password);
         channel.limit = saved.limit;
         channel.topic.clone_from(&saved.topic);
-        channel.bans.clone_from(&saved.bans);
+        channel.masks.clone_from(&saved.masks);
         for letter in SAVED_MODES {
             if let Some(flag) = channel.modes.flag_mut(letter) {
                 *flag = saved.modes.contains(letter);
@@ -203,7 +203,7 @@ impl Registry {
             password: channel.key.clone(),
             limit: channel.limit,
             topic: channel.topic.clone(),
-            bans: channel.bans.clone(),
+            masks: channel.masks.clone(),
             used: now,
         };
         self.channels.insert(key.clone(), saved.clone());
@@ -273,7 +273,7 @@ fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
             password: row.get(9)?,
             limit: row.get(10)?,
             topic,
-            bans: Vec::new(),
+            masks: Vec::new(),
             used: row.get(8)?,
         };
         channels.insert(row.get::<_, String>(0)?, channel);
@@ -286,11 +286,15 @@ fn load_channels(db: &Connection) -> Result<HashMap<String, Registered>> {
         }
     }
     let mut query =
-        db.prepare("SELECT channel, mask, set_by, set_at FROM channel_bans ORDER BY rowid")?;
+        db.prepare("SELECT channel, mask, set_by, set_at, list FROM channel_masks ORDER BY rowid")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        if let Some(channel) = channels.get_mut(&row.get::<_, String>(0)?) {
-            channel.bans.push(Ban {
+        let list = row.get::<_, String>(4)?.chars().next();
+        if let Some(channel) = channels.get_mut(&row.get::<_, String>(0)?)
+            && let Some(list) = list.and_then(List::from_letter)
+        {
+            channel.masks.push(Mask {
+                list,
                 mask: row.get(1)?,
                 set_by: row.get(2)?,
                 set_at: row.get(3)?,
@@ -304,7 +308,7 @@ fn drop_channel(tx: &Transaction, key: &str) -> Result<()> {
     for delete in [
         "DELETE FROM channels WHERE channel = ?1",
         "DELETE FROM channel_operators WHERE channel = ?1",
-        "DELETE FROM channel_bans WHERE channel = ?1",
+        "DELETE FROM channel_masks WHERE channel = ?1",
     ] {
         tx.prepare_cached(delete)?.execute([key])?;
     }
@@ -341,12 +345,19 @@ fn write(tx: &Transaction, save: &Save) -> Result<()> {
                 )?
                 .execute([key, account])?;
             }
-            for ban in &channel.bans {
+            for mask in &channel.masks {
+                let list = mask.list.letter().to_string();
                 tx.prepare_cached(
-                    "INSERT INTO channel_bans (channel, mask, set_by, set_at)
-                     VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO channel_masks (channel, list, mask, set_by, set_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?
-                .execute(params![key, ban.mask, ban.set_by, ban.set_at])?;
+                .execute(params![
+                    key,
+                    list,
+                    mask.mask,
+                    mask.set_by,
+                    mask.set_at
+                ])?;
             }
         }
         Save::Used(key, now) => {
@@ -431,8 +442,14 @@ mod tests {
         channel.key = Some("pass".into());
         channel.limit = Some(7);
         channel.modes.no_external = false;
-        for mask in ["z!*@*", "a!*@*"] {
-            channel.bans.push(Ban {
+        for (list, mask) in [
+            (List::Bans, "z!*@*"),
+            (List::Invitations, "a!*@*"),
+            (List::Exceptions, "a!*@*"),
+            (List::Bans, "a!*@*"),
+        ] {
+            channel.masks.push(Mask {
+                list,
                 mask: mask.into(),
                 set_by: "a!b@c".into(),
                 set_at: 7,
@@ -459,7 +476,7 @@ mod tests {
         writer.await.unwrap();
         let (registry, _) = Registry::start(open()).unwrap();
         assert!(registry.channels.is_empty());
-        for table in ["channels", "channel_operators", "channel_bans"] {
+        for table in ["channels", "channel_operators", "channel_masks"] {
             let count = format!("SELECT count(*) FROM {table}");
             let rows: i64 = open().query_row(&count, [], |row| row.get(0)).unwrap();
             assert_eq!(rows, 0, "{table}");

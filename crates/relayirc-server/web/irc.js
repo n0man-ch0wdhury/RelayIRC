@@ -354,6 +354,8 @@ export class Client {
     this.aliases = new Map();
     this.askedWho = new Set();
     this.inWhois = false;
+    /** Entries received of a list of bans or exceptions. */
+    this.masks = 0;
     /**
      * While the server may still tell us about channels that our other devices
      * are in: the channels we want, in lower case.
@@ -1293,6 +1295,16 @@ export class Client {
         this.inWhois = true;
         return this.info(`${arg(1)} is ${arg(2)}@${arg(3)} (${arg(5)})`);
       case 317: return this.info(`${arg(1)} has been idle for ${arg(2)} seconds`);
+      case 346: case 348: case 367: {
+        this.masks += 1;
+        const [by] = arg(3).split('!');
+        const what = { 346: 'may join uninvited', 348: 'is exempt from bans', 367: 'is banned' }[code];
+        return this.info(`${arg(2)} ${what}${inBrackets(by && `set by ${by}`)}`, channel);
+      }
+      case 347: case 349: case 368:
+        if (!this.masks) this.info(`This list of ${arg(1)} is empty`, channel);
+        this.masks = 0;
+        return;
       case 318: this.inWhois = false; return;
       case 319: return this.info(`${arg(1)} is in ${arg(2)}`);
       case 315: this.askedWho.delete(lower(arg(1))); return;
@@ -1324,7 +1336,7 @@ export class Client {
       case 366:
         if (channel) channel.namesComplete = true;
         return;
-      case 219: case 321: case 323: case 329: case 333: case 368: case 911: return;
+      case 219: case 321: case 323: case 329: case 333: case 911: return;
       case 376: case 422:
         if (this.starting) this.joinChannels();
         this.starting = null;

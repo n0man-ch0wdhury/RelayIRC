@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::channel::{
-    Ban, JoinDenied, MAX_BANS, MAX_MASK_LEN, Member, Topic, is_valid_key, normalize_mask,
+    JoinDenied, List, MAX_MASK_LEN, MAX_MASKS, Mask, Member, Topic, is_valid_key, normalize_mask,
 };
 use crate::history::{format_retention, parse_retention};
 use relayirc_proto::{is_valid_channel, truncate_utf8};
@@ -349,9 +349,13 @@ impl Hub {
             }
             return;
         }
-        if params.is_empty() && matches!(letters.as_str(), "b" | "+b") {
+        let mut asked = letters.strip_prefix('+').unwrap_or(letters).chars();
+        if params.is_empty()
+            && let (Some(letter), None) = (asked.next(), asked.next())
+            && let Some(list) = List::from_letter(letter)
+        {
             if let Some(key) = self.require_channel(id, name) {
-                self.send_bans(id, &key);
+                self.send_masks(id, &key, list);
             }
             return;
         }
@@ -424,10 +428,10 @@ impl Hub {
                         None
                     }
                 },
-                'b' => match params.next() {
-                    Some(mask) => self.set_ban(id, &key, adding, mask),
+                _ if let Some(list) = List::from_letter(letter) => match params.next() {
+                    Some(mask) => self.set_mask(id, &key, list, adding, mask),
                     None => {
-                        self.send_bans(id, &key);
+                        self.send_masks(id, &key, list);
                         None
                     }
                 },
@@ -553,11 +557,13 @@ impl Hub {
         Some(self.users.get(&target).map(|u| u.nick().to_owned()))
     }
 
-    /// Applies `±b`, with the same return convention as `set_member_mode`.
-    fn set_ban(
+    /// Applies `±b`, `±e` or `±I`, with the same return convention as
+    /// `set_member_mode`.
+    fn set_mask(
         &mut self,
         id: ClientId,
         key: &str,
+        list: List,
         adding: bool,
         mask: &str,
     ) -> Option<Option<String>> {
@@ -569,45 +575,54 @@ impl Hub {
         let channel = self.channels.get_mut(key)?;
         let folded = irc_lower(&mask);
         let existing = channel
-            .bans
+            .masks
             .iter()
-            .position(|ban| irc_lower(&ban.mask) == folded);
+            .position(|known| known.list == list && irc_lower(&known.mask) == folded);
         match (adding, existing) {
-            (true, None) if channel.bans.len() >= MAX_BANS => {
-                let name = channel.name.clone();
-                self.error(
-                    id,
-                    ERR_BANLISTFULL,
-                    &[&name, "b"],
-                    "Channel ban list is full",
-                );
+            (true, None) if channel.list(list).count() >= MAX_MASKS => {
+                let (name, letter) = (channel.name.clone(), list.letter().to_string());
+                let text = "This list is full";
+                self.error(id, ERR_BANLISTFULL, &[&name, &letter], text);
                 None
             }
             (true, None) => {
-                channel.bans.push(Ban {
+                channel.masks.push(Mask {
+                    list,
                     mask: mask.clone(),
                     set_by,
                     set_at: Utc::now().timestamp(),
                 });
                 Some(Some(mask))
             }
-            (false, Some(index)) => Some(Some(channel.bans.remove(index).mask)),
+            (false, Some(index)) => Some(Some(channel.masks.remove(index).mask)),
             _ => None,
         }
     }
 
-    fn send_bans(&mut self, id: ClientId, key: &str) {
+    fn send_masks(&mut self, id: ClientId, key: &str, list: List) {
         let Some(channel) = self.channels.get(key) else {
             return;
         };
+        let (row, end, text) = match list {
+            List::Bans => (RPL_BANLIST, RPL_ENDOFBANLIST, "End of channel ban list"),
+            List::Exceptions => (
+                RPL_EXCEPTLIST,
+                RPL_ENDOFEXCEPTLIST,
+                "End of channel exception list",
+            ),
+            List::Invitations => (
+                RPL_INVITELIST,
+                RPL_ENDOFINVITELIST,
+                "End of channel invite list",
+            ),
+        };
         let mut reply = self.reply(id);
-        for ban in &channel.bans {
-            let at = ban.set_at.to_string();
-            let row = [channel.name.as_str(), &ban.mask, &ban.set_by, &at];
-            reply.numeric(RPL_BANLIST, &row, None);
+        for mask in channel.list(list) {
+            let at = mask.set_at.to_string();
+            let fields = [channel.name.as_str(), &mask.mask, &mask.set_by, &at];
+            reply.numeric(row, &fields, None);
         }
-        let end = Some("End of channel ban list");
-        reply.numeric(RPL_ENDOFBANLIST, &[&channel.name], end);
+        reply.numeric(end, &[&channel.name], Some(text));
         self.send(id, reply);
     }
 }

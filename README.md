@@ -150,11 +150,23 @@ A channel's operators can limit who gets in and who knows about it:
 | `/mode +k <password>`, `/mode -k` | Require a password, as in `/join #den <password>`; or no longer |
 | `/mode +l 20`, `/mode -l` | Allow at most 20 members; or any number |
 | `/mode +i`, `/mode -i` | Let in only those who were invited with `/invite`; or anyone |
+| `/mode +I bob`, `/mode -I bob` | Let `bob` in without an invitation, every time; or no longer |
 | `/mode +s`, `/mode -s` | Hide the channel from everyone who is not in it; or show it |
 
 Someone who is invited needs no password, but the limit still applies. Members can see the password, and so
 can server operators. It is stored unencrypted if the channel is [registered](#registered-channels), so do not
 use one that protects something else.
+
+### Banning people from a channel
+
+| | |
+|---|---|
+| `/mode +b *!*@192.0.2.*`, `/mode -b *!*@192.0.2.*` | Ban everyone with such an address; lift the ban |
+| `/mode +e bob`, `/mode -e bob` | Make an exception for `bob`, whatever the bans say; or no longer |
+| `/mode +b`, `/mode +e`, `/mode +I` | List the bans, the exceptions, and those who need no invitation |
+
+Those who are banned can neither join nor speak. This does not remove them: use `/kick` for that. A name alone
+is written in the lists as `bob!*@*`, and fits whoever uses that name. Only accounts keep their names from others.
 
 ### Replies, reactions and typing
 
@@ -257,7 +269,7 @@ in, join it, and as its operator use `/mode +r`:
 | `/mode +a` | List the owner and the permanent operators |
 
 The owner and permanent operators get operator status whenever they join, even if the channel is
-invite-only or they are banned. Nobody else gets it for being first. The topic, modes and bans are kept
+invite-only or they are banned. Nobody else gets it for being first. The topic, modes, bans and exceptions are kept
 while the channel is empty and across restarts. An account can own 20 channels. A channel that nobody has
 used for 90 days is released.
 

@@ -706,3 +706,15 @@ test('messages of several lines', () => {
   old.client.input('a\n\nb');
   assert.deepEqual(old.take(), ['PRIVMSG #c :a', 'PRIVMSG #c :b']);
 });
+
+test('lists of bans and exceptions', () => {
+  const { client, feed } = joined();
+  const channel = client.active;
+  feed(':s 348 me #c bob!*@* op!u@h 1797235942');
+  assert.equal(last(channel).text, 'bob!*@* is exempt from bans (set by op)');
+  const before = channel.lines.length;
+  feed(':s 349 me #c :End');
+  assert.equal(channel.lines.length, before);
+  feed(':s 347 me #c :End');
+  assert.equal(last(channel).text, 'This list of #c is empty');
+});
