@@ -1,7 +1,6 @@
 //! Client state and behaviour, with no I/O: messages and keys go in, and
 //! messages to send come out through [`App::take_outgoing`].
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -2945,16 +2944,10 @@ impl App {
         false
     }
 
-    /// Buffers with unread activity, most important first, for the status bar.
-    pub fn activity(&self) -> Vec<(usize, &Buffer)> {
-        let mut unread: Vec<(usize, &Buffer)> = self
-            .buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.unread > 0 && !self.is_muted(&b.name))
-            .collect();
-        unread.sort_by_key(|(_, b)| Reverse(b.highlight));
-        unread
+    /// Buffers with unread activity, for the status bar.
+    pub fn activity(&self) -> Vec<&Buffer> {
+        let unread = self.buffers.iter().filter(|b| b.unread > 0);
+        unread.filter(|b| !self.is_muted(&b.name)).collect()
     }
 }
 

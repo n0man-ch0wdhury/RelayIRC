@@ -205,7 +205,7 @@ async fn run(mut terminal: DefaultTerminal, mut app: App, mut link: Link) -> Res
             }
         }
         terminal
-            .draw(|frame| ui::draw(frame, &app))
+            .draw(|frame| ui::draw(frame, std::slice::from_ref(&app), 0))
             .context("cannot draw")?;
         let page = usize::from(terminal.size().map_or(24, |size| size.height)).max(6) / 2;
 
