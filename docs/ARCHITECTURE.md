@@ -90,9 +90,9 @@ in the configuration, since a client can put anything at the beginning.
 ### Web client
 
 `web/` holds a few static files that are compiled into the server. There is no build step and nothing is
-loaded from elsewhere. `format.js` reads and
-writes formatting codes, as `format.rs` does in the terminal client. `irc.js` has the protocol and state without touching the page, so it is tested
-outside a browser; `app.js` draws it.
+loaded from elsewhere. `irc.js` has the protocol and state without touching the page, so it is tested
+outside a browser; `app.js` draws it. `format.js` reads and writes formatting codes, as `format.rs` does in
+the terminal client. `summary` in `irc.js` and `presence.rs` are such a pair too, with the same test cases.
 
 Messages come from strangers, so they are only ever inserted as text. As a second barrier, the
 `Content-Security-Policy` allows only the page's own scripts and connections.
