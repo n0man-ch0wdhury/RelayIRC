@@ -5,6 +5,9 @@ export default defineConfig({
   timeout: 30_000,
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
+  // Firefox on CI rarely ignores a press on Connect; see `record` in relay.mjs.
+  // What passes only the second time is reported as flaky.
+  retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [['list'], ['github']] : 'list',
   use: { trace: 'retain-on-failure' },
   projects: [
