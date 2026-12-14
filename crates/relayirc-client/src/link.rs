@@ -43,9 +43,9 @@ enum State {
 
 pub enum LinkEvent {
     Net(NetEvent),
-    /// A reconnection succeeded.
+    /// Connecting succeeded.
     Connected,
-    /// A reconnection failed.
+    /// Connecting failed.
     Failed(String),
 }
 
@@ -63,6 +63,17 @@ impl Link {
             state: up(connection),
             attempts: 0,
         }
+    }
+
+    /// One that is yet to be established.
+    pub fn connecting(target: Target) -> Self {
+        let mut link = Self {
+            target,
+            state: State::Down,
+            attempts: 0,
+        };
+        link.connect_now();
+        link
     }
 
     pub fn connection(&mut self) -> Option<&mut Connection> {

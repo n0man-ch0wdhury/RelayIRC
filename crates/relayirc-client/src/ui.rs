@@ -50,7 +50,9 @@ const COLORS: [Color; 16] = [
     Color::Gray,
 ];
 
-pub fn draw(frame: &mut Frame, app: &App) {
+/// `apps` are the servers, of which the one at `shown` is on screen.
+pub fn draw(frame: &mut Frame, apps: &[App], shown: usize) {
+    let Some(app) = apps.get(shown) else { return };
     let area = frame.area();
     let buffer = app.active_buffer();
     let sidebar = if area.width >= MIN_WIDTH_FOR_SIDEBAR {
@@ -78,29 +80,33 @@ pub fn draw(frame: &mut Frame, app: &App) {
     .areas(center);
 
     if sidebar > 0 {
-        draw_sidebar(frame, app, left);
+        draw_sidebar(frame, apps, shown, left);
     }
     if members > 0 {
         draw_members(frame, app, right);
     }
     draw_title(frame, buffer, title);
     draw_messages(frame, buffer, messages);
-    draw_status(frame, app, status);
+    draw_status(frame, apps, shown, status);
     draw_input(frame, app, input);
 }
 
-fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_sidebar(frame: &mut Frame, apps: &[App], shown: usize, area: Rect) {
     let block = Block::new().borders(Borders::RIGHT).border_style(DIM);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let rows: Vec<Row> = app
-        .buffers
+    let several = apps.len() > 1;
+    let rows: Vec<Row> = apps
         .iter()
         .enumerate()
-        .map(|(index, buffer)| {
-            let style = if index == app.active {
+        .flat_map(|(server, app)| {
+            let buffers = app.buffers.iter().enumerate();
+            buffers.map(move |(index, buffer)| (server, app, index, buffer))
+        })
+        .map(|(server, app, index, buffer)| {
+            let style = if server == shown && index == app.active {
                 Style::new().add_modifier(Modifier::REVERSED)
-            } else if app.is_muted(&buffer.name) {
+            } else if app.is_muted(&buffer.name) || several && !app.connected {
                 DIM
             } else if buffer.highlight {
                 Style::new()
@@ -116,14 +122,18 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 n if n > 99 => " 99+".into(),
                 n => format!(" {n}"),
             };
-            let room = usize::from(inner.width).saturating_sub(badge.len());
+            // Conversations are below their server.
+            let indent = if several && index > 0 { " " } else { "" };
+            let room = usize::from(inner.width).saturating_sub(badge.len() + indent.len());
             let name = clip(&buffer.name, room);
             let gap = " ".repeat(room.saturating_sub(name.width()));
-            Row::styled(format!("{name}{gap}{badge}"), style)
+            Row::styled(format!("{indent}{name}{gap}{badge}"), style)
         })
         .collect();
     // Keep the active buffer in view when there are more than fit.
-    let offset = (app.active + 1).saturating_sub(usize::from(inner.height));
+    let above: usize = apps.iter().take(shown).map(|app| app.buffers.len()).sum();
+    let active = apps.get(shown).map_or(0, |app| above + app.active);
+    let offset = (active + 1).saturating_sub(usize::from(inner.height));
     let rows: Vec<Row> = rows.into_iter().skip(offset).collect();
     frame.render_widget(Paragraph::new(rows), inner);
 }
@@ -293,8 +303,12 @@ fn render_line(line: &Line, width: usize, reveal: bool) -> Vec<Row<'static>> {
         .collect()
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, apps: &[App], shown: usize, area: Rect) {
+    let Some(app) = apps.get(shown) else { return };
     let mut spans = vec![Span::raw(format!(" {} ", app.nick))];
+    if apps.len() > 1 {
+        spans.push(Span::raw(format!("on {} ", app.server)));
+    }
     if !app.connected {
         let alert = Style::new().fg(Color::White).bg(Color::Red);
         spans.push(Span::styled(" DISCONNECTED ", alert));
@@ -313,16 +327,27 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         [a, b] => spans.push(Span::raw(format!("| {a}, {b} are typing "))),
         _ => spans.push(Span::raw("| several are typing ")),
     }
-    let activity = app.activity();
+    let mut activity: Vec<(bool, String)> = Vec::new();
+    for (index, other) in apps.iter().enumerate() {
+        activity.extend(other.activity().into_iter().map(|buffer| {
+            let name = match buffer.kind {
+                _ if index == shown => buffer.name.clone(),
+                BufferKind::Server => buffer.name.clone(),
+                _ => format!("{} ({})", buffer.name, other.server),
+            };
+            (buffer.highlight, name)
+        }));
+    }
+    activity.sort_by_key(|(highlight, _)| !highlight);
     if !activity.is_empty() {
         spans.push(Span::raw("| new: "));
-        for (_, buffer) in activity {
-            let style = if buffer.highlight {
+        for (highlight, name) in activity {
+            let style = if highlight {
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
             };
-            spans.push(Span::styled(format!("{} ", buffer.name), style));
+            spans.push(Span::styled(format!("{name} "), style));
         }
     }
     frame.render_widget(Paragraph::new(Row::from(spans)).style(BAR), area);
@@ -415,7 +440,9 @@ mod tests {
 
     fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, std::slice::from_ref(app), 0))
+            .unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
@@ -444,7 +471,9 @@ mod tests {
             ":ferris!u@h PRIVMSG #rust :\u{2}bold\u{2} \u{3}4red\u{3} \u{3}1,1secret\u{3} end";
         app.on_message(&Message::parse(line).unwrap());
         let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
-        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, std::slice::from_ref(&app), 0))
+            .unwrap();
         let rows = screen(&app, 50, 8);
         assert!(rows[4].contains("── new messages ──"), "{rows:#?}");
         let text = "12:34 <ferris> bold red ▒▒▒ end";
@@ -476,6 +505,20 @@ mod tests {
         assert!(!shown(&app).contains("a quit"));
         app.buffers[1].unfolded = true;
         assert!(shown(&app).contains("-- a quit (bye)"));
+    }
+
+    #[test]
+    fn several_servers() {
+        let apps = [app(), app()];
+        let mut terminal = Terminal::new(TestBackend::new(90, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &apps, 1)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| -> String { (0..90).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert!(row(3).starts_with("irc.test "));
+        assert!(row(4).starts_with(" #rust "));
+        assert!(row(5).starts_with(" ferris "));
+        let status = "me on irc.test | new: ferris (irc.test) ferris";
+        assert!(row(10).contains(status), "{}", row(10));
     }
 
     #[test]
