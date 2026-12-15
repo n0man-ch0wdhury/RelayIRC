@@ -94,6 +94,7 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `BATCH +<name> draft/multiline <target>`, `BATCH -<name>` | A message of [several lines](#several-lines) |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
+| `PREVIEW <reference> <url>` | Asks what a [linked page](#link-previews) is about |
 | `UPLOAD` | Asks to upload an [image](#images) |
 | `SEARCH <attributes>` | [Finds messages](#searching) in the history |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
@@ -362,6 +363,24 @@ account or the server has no more space. A permit works once, for 60 seconds, an
 the message is deleted, so are the images in it that its author has uploaded.
 
 The server stores what it gets, including what a file says about its origin. Clients should remove that.
+
+## Link previews
+
+With `--link-previews`, `005` has `relayirc/PREVIEWS`. A client that is logged in can ask about a link, with a
+reference of its own choice, up to 30 characters:
+
+```text
+C: PREVIEW 1 https://www.rust-lang.org/
+S: :irc.relayirc.local PREVIEW 1 HOST :rust-lang.org
+S: :irc.relayirc.local PREVIEW 1 TITLE :Rust Programming Language
+S: :irc.relayirc.local PREVIEW 1 DESCRIPTION :A language empowering everyone to build ...
+S: :irc.relayirc.local PREVIEW 1 END
+```
+
+`HOST` is where the page was found after any redirects. `DESCRIPTION` may be missing. If there is nothing to
+show, for whatever reason, only `END` is sent. Answers can come in another order than the questions. At most 30
+pages a minute are opened for a user; answers already known do not count. `FAIL PREVIEW` comes with
+`ACCOUNT_REQUIRED` or `INVALID_PARAMS`.
 
 ## Channel modes
 

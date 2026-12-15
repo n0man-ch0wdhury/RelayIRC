@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `previews` (linked pages), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -113,6 +113,19 @@ scripts, and images are served with a policy that forbids everything.
 
 The hub remembers which images a message refers to for as long as it can be deleted. Only the uploader's own are
 deleted with it: otherwise anyone could quote a link, delete their message, and so delete the image.
+
+### Link previews
+
+Here strangers choose where the server connects to, which must not become a way into its network. `Fetcher`
+looks a name up once, refuses it if any of the addresses is not public, and connects to those same addresses: a
+second lookup could be answered differently. Each redirect goes through the same checks. IPv6 ranges that
+embed IPv4 addresses are refused as a whole.
+
+A page is read up to the end of its head, 1 MB at most, and everything together may take 8 seconds. The small
+parser only looks for titles and descriptions, and never fails on garbage. The result is text, and shown as such.
+
+The hub remembers answers, and lets everyone who asks about the same page wait for a single request. The web
+client asks for one link at a time, and only when it is in view.
 
 ## Metrics
 
