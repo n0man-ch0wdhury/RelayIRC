@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { coloured, marked, read, unfinished, veiled, write } from '../../web/format.js';
-import { Client, build, clean, contains, links, lower, mentions, parse, split, summary } from '../../web/irc.js';
+import { Client, build, clean, contains, images, links, lower, mentions, parse, split, summary } from '../../web/irc.js';
 
 function start(options = {}) {
   const sent = [];
@@ -717,4 +717,29 @@ test('lists of bans and exceptions', () => {
   assert.equal(channel.lines.length, before);
   feed(':s 347 me #c :End');
   assert.equal(last(channel).text, 'This list of #c is empty');
+});
+
+test('sharing images', async () => {
+  const { client, feed, take } = joined();
+  assert.ok(!client.canShare);
+  feed(':s 005 me relayirc/IMAGES=5000000 :are supported by this server');
+  assert.ok(!client.canShare, 'not without an account');
+  feed(':s 900 me me!u@h me :You are now logged in as me');
+  assert.ok(client.canShare);
+  const permits = [client.permit(), client.permit(), client.permit()];
+  assert.deepEqual(take(), ['UPLOAD', 'UPLOAD', 'UPLOAD']);
+  feed(':s UPLOAD abc', ':s FAIL UPLOAD TRY_AGAIN :Wait');
+  assert.equal(await permits[0], 'abc');
+  await assert.rejects(permits[1], /Wait/);
+  client.closed();
+  await assert.rejects(permits[2], /Disconnected/);
+});
+
+test('only images of our own server are shown', () => {
+  const base = 'https://a.b/chat/images/';
+  const own = `${base}${'0123456789abcdef'.repeat(2)}`;
+  assert.deepEqual(images(`see ${own}, ${own} and (${own}).`, base), [own]);
+  for (const other of [`${base}../x`, `${own}0`, `${own}?x`, own.replace('a.b', 'evil.example')]) {
+    assert.deepEqual(images(other, base), [], other);
+  }
 });

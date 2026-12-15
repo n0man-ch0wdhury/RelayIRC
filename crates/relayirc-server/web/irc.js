@@ -209,6 +209,15 @@ export function links(text) {
   return parts.filter((part) => part !== '');
 }
 
+/**
+ * The addresses in a text that are of images on our own server, below `base`.
+ * Others are not shown, as that would tell their servers who is reading.
+ */
+export function images(text, base) {
+  const urls = links(text).map((part) => part.url).filter(Boolean);
+  return [...new Set(urls)].filter((url) => url.startsWith(base) && /^[0-9a-f]{32}$/.test(url.slice(base.length)));
+}
+
 const cutWord = (text) => {
   const end = text.search(/\s/);
   return end < 0 ? [text, ''] : [text.slice(0, end), text.slice(end).trimStart()];
@@ -370,6 +379,10 @@ export class Client {
     /** Searches that the server has yet to answer, in order. */
     this.searches = [];
     this.canMonitor = false;
+    /** Bytes in an image that can be shared, or 0. */
+    this.imageSize = 0;
+    /** Those who wait for a permit to upload one, in order. */
+    this.permits = [];
     this.status = [['o', '@'], ['v', '+']];
     this.alwaysParam = 'bk';
     this.setParam = 'l';
@@ -387,6 +400,7 @@ export class Client {
     const was = this.registered;
     this.registered = false;
     for (const search of this.searches.splice(0)) this.endSearch(search, 'Disconnected');
+    for (const { reject } of this.permits.splice(0)) reject(new Error('Disconnected'));
     // Channels being joined again must not take the focus.
     for (const b of this.buffers) if (b.joined) this.rejoining.add(lower(b.name));
     for (const buffer of this.buffers) {
@@ -407,6 +421,18 @@ export class Client {
     this.send('NICK', this.nick);
     this.send('USER', 'web', '0', '*', this.options.nick);
     this.send('CAP', 'END');
+  }
+
+  get canShare() {
+    return this.registered && this.imageSize > 0 && this.account !== null;
+  }
+
+  /** Asks to upload an image. Resolves to what the server wants to see then. */
+  permit() {
+    return new Promise((resolve, reject) => {
+      this.permits.push({ resolve, reject });
+      this.send('UPLOAD');
+    });
   }
 
   send(command, ...params) {
@@ -951,6 +977,7 @@ export class Client {
       case 'AUTHENTICATE': return this.authenticate();
       case 'PRIVMSG': case 'NOTICE': return this.said(message);
       case 'BATCH': return this.batch(message);
+      case 'UPLOAD': return this.permits.shift()?.resolve(arg(0));
       case 'JOIN': {
         const buffer = isMe ? this.open(arg(0)) : channel;
         if (!buffer) return;
@@ -1054,6 +1081,7 @@ export class Client {
           if (search) this.endSearch(search, params.at(-1));
           return;
         }
+        if (arg(0) === 'UPLOAD') return this.permits.shift()?.reject(new Error(params.at(-1)));
         if (arg(0) !== 'REDACT' && arg(0) !== 'PRIVMSG') this.newPassword = null;
         return this.error(params.at(-1) ?? '');
       case 'ERROR':
@@ -1248,6 +1276,8 @@ export class Client {
       const [lists = '', always = '', set = ''] = value.split(',');
       this.alwaysParam = lists + always;
       this.setParam = set;
+    } else if (name === 'relayirc/IMAGES') {
+      this.imageSize = Number(value) || 0;
     } else if (name === 'MONITOR') {
       this.canMonitor = true;
     } else if (name === 'NETWORK') {

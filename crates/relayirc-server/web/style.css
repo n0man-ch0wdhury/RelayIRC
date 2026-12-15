@@ -33,7 +33,7 @@ a { color: var(--accent); }
 #connect details label { margin-top: .5rem; }
 #connect details input { color: var(--text); }
 #problem { color: var(--alert); }
-#submit, #compose button { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+#submit, #compose button:not(#share) { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 #submit { padding: .55rem; }
 #submit:disabled { opacity: .6; cursor: default; }
 
@@ -126,6 +126,12 @@ button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .reactions:empty { display: none; }
 .reactions button { border-radius: 1rem; padding: 0 .5rem; font-size: .87rem; }
 .reactions [aria-pressed="true"] { border-color: var(--accent); background: var(--mark); }
+.shared { display: block; width: fit-content; max-width: 100%; margin: .25rem 0; }
+/* Always this high, so that nothing moves when it has loaded. */
+.shared img { display: block; height: 14rem; max-width: 100%; object-fit: scale-down; object-position: left; border-radius: 6px; }
+.missing { display: block; color: var(--quiet); font-size: .87rem; font-style: italic; }
+.dropping { outline: 3px dashed var(--accent); outline-offset: -3px; }
+#share[aria-busy="true"] { opacity: .5; }
 #line { display: block; resize: none; max-height: 10rem; }
 #compose { display: flex; align-items: flex-end; gap: .5rem; padding: .6rem 1rem; border-top: 1px solid var(--line); }
 

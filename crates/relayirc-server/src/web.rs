@@ -20,7 +20,7 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_HEADERS: usize = 100;
 
 const HTML: &str = "text/html; charset=utf-8";
-const FILES: [(&str, &str, &str); 6] = [
+const FILES: [(&str, &str, &str); 7] = [
     ("/", HTML, include_str!("../web/index.html")),
     ("/index.html", HTML, include_str!("../web/index.html")),
     (
@@ -42,6 +42,11 @@ const FILES: [(&str, &str, &str); 6] = [
         "/format.js",
         "text/javascript; charset=utf-8",
         include_str!("../web/format.js"),
+    ),
+    (
+        "/picture.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../web/picture.js"),
     ),
 ];
 
