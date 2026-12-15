@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use relayirc_proto::Message;
@@ -3775,6 +3776,129 @@ async fn images_are_deleted_with_their_message() {
         let answer = look_at(web, &first).await;
         assert!(answer.ends_with(GIF), "it was not for bob to delete");
     }
+}
+
+// --- Link previews ----------------------------------------------------------
+
+/// A web server that answers with what it has for a path, and counts requests.
+async fn start_site(pages: Vec<(&'static str, String)>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (address, requests) = (
+        listener.local_addr().unwrap(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let count = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+            while stream.read_line(&mut line).await.unwrap() > 2 {}
+            count.fetch_add(1, Ordering::Relaxed);
+            let page = pages.iter().find(|(name, _)| *name == path);
+            let answer = page.map_or("HTTP/1.1 404 Not Found\r\n\r\n", |(_, answer)| answer);
+            // Long enough for a second question to arrive meanwhile.
+            sleep(Duration::from_millis(100)).await;
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    (address, requests)
+}
+
+impl Client {
+    async fn preview(&mut self, url: &str) -> Vec<String> {
+        self.send(&format!("PREVIEW x {url}")).await;
+        self.preview_answer().await
+    }
+
+    async fn preview_answer(&mut self) -> Vec<String> {
+        let mut parts = Vec::new();
+        loop {
+            let message = self.until("PREVIEW").await;
+            assert_eq!(message.params[0], "x");
+            if message.params[1] == "END" {
+                return parts;
+            }
+            parts.push(message.params[1..].join(" "));
+        }
+    }
+}
+
+#[tokio::test]
+async fn link_previews() {
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n";
+    let page = "<title>Crabs</title><meta name=description content='All of them'>";
+    let chunked = format!(
+        "{html}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{page}\r\n0\r\n\r\n",
+        page.len()
+    );
+    let (site, requests) = start_site(vec![
+        ("/", chunked),
+        (
+            "/plain?a=b",
+            format!("{html}Connection: close\r\n\r\n{page}"),
+        ),
+        (
+            "/moved",
+            "HTTP/1.1 302 Found\r\nLocation: /?\r\n\r\n".into(),
+        ),
+        ("/?", format!("{html}\r\n<title>There</title>")),
+        (
+            "/loop",
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n".into(),
+        ),
+        (
+            "/pdf",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n<title>x</title>".into(),
+        ),
+    ])
+    .await;
+    let start = async |dir: &tempfile::TempDir, link_previews, previews_from_anywhere| {
+        let mut server = Server::new(Config {
+            link_previews,
+            previews_from_anywhere,
+            ..config()
+        });
+        server.use_database(&dir.path().join("irc.db")).unwrap();
+        launch(server, None).await
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, true, true).await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(
+        guest.ask("PREVIEW x http://a.b").await.params[1],
+        "ACCOUNT_REQUIRED"
+    );
+    let mut alice = Client::create_account(&server, "alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    let expected = ["HOST 127.0.0.1", "TITLE Crabs", "DESCRIPTION All of them"];
+    let url = format!("http://{site}/");
+    alice.send(&format!("PREVIEW x {url}#top")).await;
+    assert_eq!(bob.preview(&url).await, expected);
+    assert_eq!(alice.preview_answer().await, expected);
+    assert_eq!(alice.preview(&url).await, expected);
+    assert_eq!(requests.load(Ordering::Relaxed), 1, "one fetch for all");
+    assert_eq!(bob.preview(&format!("{url}plain?a=b")).await, expected);
+    assert_eq!(bob.preview(&format!("{url}moved")).await[1], "TITLE There");
+    for nothing in ["loop", "pdf", "missing"] {
+        assert!(bob.preview(&format!("{url}{nothing}")).await.is_empty());
+    }
+    assert!(bob.preview("nonsense").await.is_empty());
+
+    // As it is outside of tests.
+    let before = requests.load(Ordering::Relaxed);
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, true, false).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    assert!(alice.preview(&url).await.is_empty());
+    assert_eq!(requests.load(Ordering::Relaxed), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, false, false).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    assert_eq!(alice.ask("PREVIEW x http://a.b").await.command, "421");
 }
 
 // --- Metrics ------------------------------------------------------------------

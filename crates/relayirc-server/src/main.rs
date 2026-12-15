@@ -186,6 +186,12 @@ struct Args {
     #[arg(long, value_name = "MB", default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..), env = "RELAYIRC_IMAGE_SPACE")]
     image_space: u32,
 
+    /// Show the title and description of linked pages in the web client. The
+    /// server opens the links for that, so their sites see its address. Needs
+    /// --db
+    #[arg(long, requires = "db", env = "RELAYIRC_LINK_PREVIEWS")]
+    link_previews: bool,
+
     /// Maximum simultaneous connections
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000), env = "RELAYIRC_MAX_CLIENTS")]
     max_clients: u32,
@@ -271,6 +277,7 @@ impl Args {
             images: self.images,
             image_size: usize::from(self.image_size) * 1_000_000,
             image_space: u64::from(self.image_space) * 1_000_000,
+            link_previews: self.link_previews,
             ws_origins: self.ws_origin.clone(),
             web_client: self.web_client,
             ws_proxies: self.ws_proxy.clone(),

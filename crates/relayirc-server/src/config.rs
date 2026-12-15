@@ -30,6 +30,12 @@ pub struct Config {
     pub image_size: usize,
     /// Bytes in all of them.
     pub image_space: u64,
+    /// Tell people what linked pages are about, for which the server opens them.
+    /// Needs a database.
+    pub link_previews: bool,
+    /// Also open pages on this machine and in its network, and at any port. Only
+    /// for tests.
+    pub previews_from_anywhere: bool,
     /// Sites whose pages may connect by WebSocket, such as
     /// `https://chat.example.org`, or `*` for any.
     pub ws_origins: Vec<String>,
@@ -72,6 +78,8 @@ impl Default for Config {
             images: Some(Duration::from_secs(24 * 3600)),
             image_size: 5_000_000,
             image_space: 1_000_000_000,
+            link_previews: false,
+            previews_from_anywhere: false,
             ws_origins: Vec::new(),
             web_client: false,
             ws_proxies: Vec::new(),
