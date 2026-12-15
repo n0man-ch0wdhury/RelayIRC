@@ -10,6 +10,7 @@ use relayirc_proto::truncate_utf8;
 
 use super::*;
 use crate::history::{EDIT, conversation, micros};
+use crate::images::mentioned;
 
 /// Messages remembered, for all channels and conversations.
 const MAX_SENT: usize = 50_000;
@@ -56,6 +57,8 @@ pub(super) struct Sent {
     place: Place,
     /// If this is a new text for a message, the ID of that message.
     edits: Option<MessageId>,
+    /// The IDs of images it refers to.
+    images: Vec<String>,
 }
 
 /// A code and a text for `FAIL`.
@@ -70,6 +73,7 @@ impl Hub {
         message: MessageId,
         place: Place,
         edits: Option<MessageId>,
+        text: &str,
     ) {
         let Some(author) = self.user_id(id) else {
             return;
@@ -80,6 +84,11 @@ impl Hub {
             account,
             place,
             edits,
+            images: if self.images.is_some() {
+                mentioned(text)
+            } else {
+                Vec::new()
+            },
         };
         self.sent.insert(message, sent);
         if self.sent.len() > MAX_SENT {
@@ -236,10 +245,13 @@ impl Hub {
         let edits = self.sent.range(message..);
         let edits = edits.filter(|(_, sent)| sent.edits == Some(message));
         let edits: Vec<MessageId> = edits.map(|(&id, _)| id).collect();
-        for id in edits.iter().chain([&message]) {
-            self.sent.remove(id);
-        }
         let key = self.history_key(id, &place);
+        self.delete_images(key.as_deref(), message);
+        for id in edits.iter().chain([&message]) {
+            if let Some(sent) = self.sent.remove(id) {
+                self.remove_images(sent.account, sent.images);
+            }
+        }
         if let (Some(history), Some(key)) = (&mut self.history, &key) {
             history.delete(key, message);
         }
@@ -277,6 +289,44 @@ impl Hub {
             });
         }
         Ok(())
+    }
+
+    /// Deletes the images in a message that the history has.
+    fn delete_images(&self, key: Option<&str>, message: MessageId) {
+        if let (Some(history), Some(key)) = (&self.history, key)
+            && let Some(entry) = history.message(key, message)
+        {
+            self.remove_images(entry.account.clone(), mentioned(&entry.text));
+        }
+    }
+
+    /// Deletes images along with a message by their owner. Others may have
+    /// referred to them as well, but that does not give them a say.
+    fn remove_images(&self, account: Option<String>, ids: Vec<String>) {
+        if let (Some(images), Some(account)) = (&self.images, account)
+            && !ids.is_empty()
+        {
+            images.remove(irc_lower(&account), ids);
+        }
+    }
+
+    /// `UPLOAD` asks for permission to upload an image to the web server.
+    pub(super) fn permit_upload(&mut self, id: ClientId) {
+        let Some(images) = self.images.clone() else {
+            return;
+        };
+        let Some(account) = self.account_of(id).map(irc_lower) else {
+            let text = "Log in to an account to share images";
+            return self.fail(id, "UPLOAD", "ACCOUNT_REQUIRED", &[], text);
+        };
+        let Some(permit) = images.permit(&account) else {
+            let text = "Wait until your other images are uploaded";
+            return self.fail(id, "UPLOAD", "TRY_AGAIN", &[], text);
+        };
+        let mut reply = self.reply(id);
+        let server = Prefix::server(&self.config.server_name);
+        reply.message(&Message::new("UPLOAD").from(server).param(permit));
+        self.send(id, reply);
     }
 
     /// The tag that names the message a new text is for.

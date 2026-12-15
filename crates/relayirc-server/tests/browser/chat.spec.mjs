@@ -466,3 +466,84 @@ test('earlier messages', async ({ visitor, relay }) => {
   await expect.poll(() => alice.messages()).toEqual(all);
   expect(Math.abs(await place() - before)).toBeLessThan(2);
 });
+
+/** A picture in two colours, as a file. */
+async function picture(page, type = 'image/png', [width, height] = [300, 200]) {
+  const bytes = await page.evaluate(async ([type, width, height]) => {
+    const canvas = document.createElement('canvas');
+    Object.assign(canvas, { width, height });
+    const context = canvas.getContext('2d');
+    context.fillStyle = 'teal';
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = 'orange';
+    context.fillRect(0, 0, width / 2, height / 2);
+    const blob = await new Promise((resolve) => { canvas.toBlob(resolve, type); });
+    return [...new Uint8Array(await blob.arrayBuffer())];
+  }, [type, width, height]);
+  return Buffer.from(bytes);
+}
+
+test('sharing images', async ({ visitor, relay }) => {
+  const [alice, bob] = [await visitor(), await visitor()];
+  await alice.join('alice');
+  await bob.join('bob');
+  const button = alice.page.getByRole('button', { name: 'Share an image' });
+  await expect(button).toBeHidden();
+  await alice.say('/register some password');
+  await alice.sees('Account alice created');
+  await expect(button).toBeVisible();
+
+  // With a place in it, as phones add to photos.
+  const photo = await picture(alice.page, 'image/jpeg', [3000, 1500]);
+  const place = Buffer.from('Exif\0\0GPS 51.5 N 0.1 W');
+  const marker = Buffer.from([0xff, 0xe1, 0, place.length + 2]);
+  const buffer = Buffer.concat([photo.subarray(0, 2), marker, place, photo.subarray(2)]);
+  const chooser = alice.page.waitForEvent('filechooser');
+  await button.click();
+  await (await chooser).setFiles({ name: 'photo.jpg', mimeType: 'image/jpeg', buffer });
+  const image = bob.log.getByRole('img', { name: 'Image from alice' });
+  await expect(image).toBeVisible();
+  await expect.poll(() => image.evaluate((img) => [img.naturalWidth, img.naturalHeight])).toEqual([2560, 1280]);
+  await expect(image).toBeInViewport({ ratio: 1 });
+  const url = await image.getAttribute('src');
+  expect(url).toContain(`:${relay.port}/images/`);
+  const stored = await (await fetch(url)).bytes();
+  expect(Buffer.from(stored).includes('GPS')).toBe(false);
+
+  // What is not an image is refused.
+  await alice.page.locator('#files').setInputFiles({ name: 'x.png', mimeType: 'image/png', buffer: Buffer.from('no') });
+  await alice.sees('not an image that your browser can open');
+  await expect(button).toBeEnabled();
+
+  const before = await picture(alice.page);
+  await alice.page.locator('#line').evaluate((line, bytes) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([new Uint8Array(bytes)], 'x.png', { type: 'image/png' }));
+    const event = new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true });
+    // Firefox leaves files out of events made by scripts.
+    if (!event.clipboardData.files.length) Object.defineProperty(event, 'clipboardData', { value: clipboardData });
+    line.dispatchEvent(event);
+  }, [...before]);
+  await expect(bob.log.getByRole('img')).toHaveCount(2);
+
+  // Deleting the message deletes the image.
+  await alice.log.locator('.message').first().locator('.text').hover();
+  alice.page.once('dialog', (dialog) => dialog.accept());
+  await alice.page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(bob.log.getByRole('img')).toHaveCount(1);
+  await expect.poll(async () => (await fetch(url)).status).toBe(404);
+  // Those who have seen it may still have a copy for a while.
+  const carol = await visitor();
+  await carol.join('carol');
+  await bob.say(`look ${url}`);
+  await carol.sees('This image is no longer there');
+
+  // A spoiler stays one.
+  const other = await bob.log.getByRole('img').first().getAttribute('src');
+  await bob.say(`||${other}||`);
+  const covered = alice.log.locator('.message').last();
+  await expect(covered.getByRole('button', { name: 'Show the spoiler' })).toBeVisible();
+  await expect(covered.getByRole('img')).toHaveCount(0);
+  await covered.getByRole('button', { name: 'Show the spoiler' }).click();
+  await expect(covered.getByRole('img')).toBeVisible();
+});

@@ -1,10 +1,13 @@
 // The page: shows the state kept by `Client`, and runs the connection.
 
 import { marked, pieces, veiled } from './format.js';
-import { Client, links, lower, summary } from './irc.js';
+import { Client, images, links, lower, summary } from './irc.js';
+import { prepare } from './picture.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'relayirc';
+/** Where images are on our server. */
+const IMAGES = new URL('images/', import.meta.url).href;
 const MAX_ROWS = 2000;
 /** This many lines about who comes and goes become one. */
 const FOLD = 3;
@@ -238,6 +241,9 @@ function bufferItem(buffer) {
 }
 
 function drawMute() {
+  $('share').hidden = !client.canShare || client.active === client.server;
+  $('share').disabled = sharing;
+  $('share').setAttribute('aria-busy', String(sharing));
   const muted = client.isMuted(client.active);
   const label = `Mute ${client.active.name}`;
   $('mute').hidden = client.active === client.server;
@@ -481,6 +487,7 @@ function lineRow(line) {
   }
   if (line.replyTo) content.prepend(quote(client.active, line));
   content.append(element('span', 'text', ...formatted(line)));
+  content.append(...pictures(line));
   if (line.edited && !line.deleted) content.append(' ', element('span', 'edited', '(edited)'));
   const node = element('div', `row ${line.kind}`, time, content);
   node.classList.toggle('highlight', line.highlight);
@@ -511,9 +518,33 @@ function formatted(line) {
     cover.setAttribute('aria-label', 'Show the spoiler');
     cover.addEventListener('click', () => {
       line.revealed = true;
-      cover.closest('.text').replaceChildren(...formatted(line));
+      cover.closest('.row').replaceWith(lineRow(line));
     });
     return cover;
+  });
+}
+
+/** The images that a message links to, unless they are to be a surprise. */
+function pictures(line) {
+  if (!line.from) return [];
+  const open = pieces(line).filter(([, style]) => !style.spoiler || line.revealed);
+  return images(open.map(([text]) => text).join(''), IMAGES).map((url) => {
+    const picture = element('img');
+    picture.alt = `Image from ${line.from}`;
+    picture.loading = 'lazy';
+    picture.src = url;
+    const link = element('a', 'shared', picture);
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    picture.addEventListener('error', () => {
+      const [follow, top] = [atEnd(), topRow()];
+      link.replaceWith(element('span', 'missing', 'This image is no longer there'));
+      const kept = top && rows.querySelector(`[data-id="${top.id}"]`);
+      if (follow) log.scrollTop = log.scrollHeight;
+      else if (kept) log.scrollTop += kept.getBoundingClientRect().top - top.top;
+    });
+    return link;
   });
 }
 
@@ -868,6 +899,81 @@ $('compose').addEventListener('submit', (event) => {
       retryAt = 0;
       welcome('');
     }
+  }
+});
+
+// --- Sharing images
+
+let sharing = false;
+
+/** Sends images to the conversation on screen, one after the other. */
+async function share(files) {
+  if (!files.length || sharing || !client) return;
+  const sender = client;
+  const buffer = client.active;
+  sharing = true;
+  changed();
+  try {
+    if (!sender.canShare) throw new Error('Log in to an account to share images, if this server allows it');
+    if (buffer === sender.server) throw new Error('This is not a conversation. /join a channel first');
+    for (const file of files) {
+      const picture = await prepare(file, sender.imageSize);
+      const permit = await sender.permit();
+      const response = await fetch(new URL('images', import.meta.url), {
+        method: 'POST',
+        body: picture,
+        headers: { Authorization: `Bearer ${permit}` },
+      }).catch(() => { throw new Error('The image could not be uploaded'); });
+      const answer = (await response.text()).trim();
+      if (response.status !== 201) {
+        // A web server in between may answer with a page of its own.
+        throw new Error(answer.length < 200 && !answer.includes('<') ? answer : `The image was refused (${response.status})`);
+      }
+      if (client !== sender || !sender.buffers.includes(buffer)) return;
+      sender.say(buffer, IMAGES + answer);
+    }
+  } catch (error) {
+    if (client === sender) sender.error(error.message, sender.buffers.includes(buffer) ? buffer : sender.active);
+  } finally {
+    sharing = false;
+    changed();
+  }
+}
+
+const areImages = (files) => files.length > 0 && [...files].every(({ type }) => type.startsWith('image/'));
+$('share').addEventListener('click', () => $('files').click());
+$('files').addEventListener('change', () => {
+  const files = [...$('files').files];
+  // So that the same one can be chosen again.
+  $('files').value = '';
+  share(files);
+  line.focus();
+});
+line.addEventListener('paste', (event) => {
+  const { files } = event.clipboardData;
+  // Some programs add a picture of the text that was copied.
+  if (!areImages(files) || event.clipboardData.types.includes('text/plain')) return;
+  event.preventDefault();
+  share([...files]);
+});
+const area = $('conversation');
+const dropping = (on) => area.classList.toggle('dropping', on);
+area.addEventListener('dragover', (event) => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  dropping(true);
+});
+area.addEventListener('dragleave', (event) => { if (!area.contains(event.relatedTarget)) dropping(false); });
+area.addEventListener('drop', (event) => {
+  dropping(false);
+  if (!event.dataTransfer.types.includes('Files')) return;
+  // Or else the browser would open it, and leave.
+  event.preventDefault();
+  const { files } = event.dataTransfer;
+  if (areImages(files)) share([...files]);
+  else {
+    client.error('Only images can be shared');
+    changed();
   }
 });
 

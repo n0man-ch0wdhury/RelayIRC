@@ -16,7 +16,7 @@ const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 9] = [
+const MIGRATIONS: [&str; 10] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -101,6 +101,13 @@ const MIGRATIONS: [&str; 9] = [
     INSERT INTO channel_masks (channel, list, mask, set_by, set_at)
         SELECT channel, 'b', mask, set_by, set_at FROM channel_bans ORDER BY rowid;
     DROP TABLE channel_bans;",
+    "CREATE TABLE images (
+        id      TEXT PRIMARY KEY,
+        account TEXT NOT NULL,    -- case-folded name
+        size    INTEGER NOT NULL, -- bytes
+        expires INTEGER NOT NULL, -- Unix seconds
+        content BLOB NOT NULL     -- encrypted
+    ) STRICT;",
 ];
 
 /// Opens the database, creating or upgrading it if necessary.

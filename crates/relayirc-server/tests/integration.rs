@@ -3596,6 +3596,187 @@ async fn the_web_client_is_served_and_may_connect() {
     }
 }
 
+// --- Images ---------------------------------------------------------------
+
+const GIF: &str = "GIF89a, as far as anyone can tell";
+
+/// A server with accounts and the web client, and the address of the latter.
+async fn start_with_images(dir: &tempfile::TempDir, config: Config) -> (TestServer, SocketAddr) {
+    let mut server = Server::new(Config {
+        web_client: true,
+        ..config
+    });
+    server.use_database(&dir.path().join("irc.db")).unwrap();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let web = server.listen_websocket(any, None).await.unwrap();
+    (launch(server, None).await, web)
+}
+
+async fn http(web: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(web).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    let read = stream.read_to_string(&mut answer);
+    timeout(PATIENCE, read).await.unwrap().unwrap();
+    answer
+}
+
+async fn upload(web: SocketAddr, permit: &str, content: &str) -> String {
+    let length = content.len();
+    let head = format!(
+        "POST /images HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {permit}\r\n\
+         Content-Length: {length}\r\n\r\n"
+    );
+    http(web, &(head + content)).await
+}
+
+async fn look_at(web: SocketAddr, id: &str) -> String {
+    http(
+        web,
+        &format!("GET /images/{id} HTTP/1.1\r\nHost: x\r\n\r\n"),
+    )
+    .await
+}
+
+/// Until the server has deleted an image, which it does not wait for.
+async fn is_deleted(web: SocketAddr, id: &str) -> bool {
+    for _ in 0..100 {
+        if look_at(web, id).await.starts_with("HTTP/1.1 404 ") {
+            return true;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+impl Client {
+    async fn share(&mut self, web: SocketAddr) -> String {
+        self.send("UPLOAD").await;
+        let permit = self.until("UPLOAD").await;
+        let answer = upload(web, &permit.params[0], GIF).await;
+        assert!(answer.starts_with("HTTP/1.1 201 "), "{answer}");
+        answer.rsplit_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+}
+
+#[tokio::test]
+async fn sharing_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = || Config {
+        image_size: 100,
+        ..config()
+    };
+    let (server, web) = start_with_images(&dir, small()).await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(guest.ask("UPLOAD").await.params[1], "ACCOUNT_REQUIRED");
+    let mut alice = Client::create_account(&server, "alice").await;
+    let id = alice.share(web).await;
+
+    let answer = look_at(web, &id).await;
+    assert!(answer.ends_with(GIF) && answer.contains("Content-Type: image/gif\r\n"));
+    assert!(answer.contains("sandbox") && answer.contains("nosniff"));
+    let head = format!("HEAD /images/{id} HTTP/1.1\r\n\r\n");
+    assert!(http(web, &head).await.ends_with("\r\n\r\n"));
+    for wrong in ["", "x", "../irc.db", &"0".repeat(32)] {
+        assert!(look_at(web, wrong).await.starts_with("HTTP/1.1 404 "));
+    }
+
+    let permit = alice.ask("UPLOAD").await.params.remove(0);
+    let refused = upload(web, &permit, "<svg onload='alert(1)'/>").await;
+    assert!(refused.starts_with("HTTP/1.1 415 "), "{refused}");
+    let again = upload(web, &permit, GIF).await;
+    assert!(again.starts_with("HTTP/1.1 403 "), "a permit works once");
+    let permit = alice.ask("UPLOAD").await.params.remove(0);
+    let large = upload(web, &permit, &format!("GIF89a{}", "x".repeat(100))).await;
+    assert!(large.starts_with("HTTP/1.1 413 "), "{large}");
+
+    // Still there after a restart, and gone once this is turned off.
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    let (server, web) = start_with_images(&dir, small()).await;
+    assert!(look_at(web, &id).await.ends_with(GIF));
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    let off = Config {
+        images: None,
+        ..config()
+    };
+    let (server, web) = start_with_images(&dir, off).await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(guest.ask("UPLOAD").await.command, "421");
+    assert!(look_at(web, &id).await.starts_with("HTTP/1.1 404 "));
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    let (_server, web) = start_with_images(&dir, small()).await;
+    assert!(look_at(web, &id).await.starts_with("HTTP/1.1 404 "));
+}
+
+#[tokio::test]
+async fn images_need_their_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let without_history = || Config {
+        history: None,
+        ..config()
+    };
+    let (server, web) = start_with_images(&dir, without_history()).await;
+    let mut alice = Client::create_account(&server, "alice").await;
+    let id = alice.share(web).await;
+    assert!(look_at(web, &id).await.ends_with(GIF));
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    std::fs::remove_file(dir.path().join("irc.db.key")).unwrap();
+    let mut server = Server::new(Config {
+        web_client: true,
+        ..without_history()
+    });
+    let error = server.use_database(&dir.path().join("irc.db")).unwrap_err();
+    assert!(error.to_string().contains("--images off"), "{error}");
+}
+
+#[tokio::test]
+async fn images_are_deleted_with_their_message() {
+    for history in [None, Config::default().history] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, web) = start_with_images(
+            &dir,
+            Config {
+                history,
+                ..config()
+            },
+        )
+        .await;
+        let mut alice = Client::create_account(&server, "alice").await;
+        let mut bob = Client::create_account(&server, "bob").await;
+        for client in [&mut alice, &mut bob] {
+            let caps = "message-tags echo-message draft/message-redaction";
+            client.ask(&format!("CAP REQ :{caps}")).await;
+            client.send("JOIN #c").await;
+            client.until("366").await;
+        }
+        let (first, second) = (alice.share(web).await, alice.share(web).await);
+        bob.send(&format!("PRIVMSG #c :http://{web}/images/{first}"))
+            .await;
+        let quoted = tag(&bob.until("PRIVMSG").await, "msgid")
+            .unwrap()
+            .to_owned();
+        bob.send(&format!("REDACT #c {quoted}")).await;
+        bob.until("REDACT").await;
+        alice
+            .send(&format!("PRIVMSG #c :see http://{web}/images/{second}"))
+            .await;
+        let own = loop {
+            let message = alice.until("PRIVMSG").await;
+            if nick_of(&message) == "alice" {
+                break tag(&message, "msgid").unwrap().to_owned();
+            }
+        };
+        alice.send(&format!("REDACT #c {own}")).await;
+        assert!(is_deleted(web, &second).await);
+        let answer = look_at(web, &first).await;
+        assert!(answer.ends_with(GIF), "it was not for bob to delete");
+    }
+}
+
 // --- Metrics ------------------------------------------------------------------
 
 #[tokio::test]

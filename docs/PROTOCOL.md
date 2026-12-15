@@ -94,6 +94,7 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `BATCH +<name> draft/multiline <target>`, `BATCH -<name>` | A message of [several lines](#several-lines) |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
+| `UPLOAD` | Asks to upload an [image](#images) |
 | `SEARCH <attributes>` | [Finds messages](#searching) in the history |
 | `TAGMSG <target>` | For [reactions and typing](#replies-reactions-and-typing). Never answered with an error |
 | `LIST [#a[,#b]]`, `NAMES <#a[,#b]>` | |
@@ -337,6 +338,30 @@ join despite `+i`, `+k`, `+l` and `+b`. `WHO` and `USERHOST` mark them with `*`,
 for IPv4, and /16 for IPv6. `KLINE` and `UNKLINE` are answered with a `NOTICE`. A banned client receives
 `465` and `ERROR :Banned: <reason>` on connecting, before any other reply. On TLS ports, this follows the
 handshake.
+
+## Images
+
+With accounts and the web client, `005` has `relayirc/IMAGES=<bytes>`, the size of the largest image accepted.
+A client that is logged in asks for a permit, and sends the image to the address of the web client:
+
+```text
+C: UPLOAD
+S: :irc.relayirc.local UPLOAD 5f0c7a...
+
+POST /images HTTP/1.1
+Authorization: Bearer 5f0c7a...
+Content-Length: 48213
+```
+
+The answer is `201` with the image's ID, or an error with an explanation as plain text: `403` without a valid
+permit, `411` without a length, `413` if it is too large, `415` unless it is PNG, JPEG, GIF or WebP, `507` if the
+account or the server has no more space. A permit works once, for 60 seconds, and an account can have ten.
+`FAIL UPLOAD` comes with `ACCOUNT_REQUIRED` or `TRY_AGAIN`.
+
+`GET /images/<id>` returns the image to anyone, until it is deleted. To share it, send a message with that address. When
+the message is deleted, so are the images in it that its author has uploaded.
+
+The server stores what it gets, including what a file says about its origin. Clients should remove that.
 
 ## Channel modes
 

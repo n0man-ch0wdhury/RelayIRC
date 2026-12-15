@@ -23,6 +23,13 @@ pub struct Config {
     pub history_key: Option<PathBuf>,
     /// Whether new channels delete messages once every member has them.
     pub history_until_seen: bool,
+    /// How long images that people share are kept. `None` turns that off. Needs
+    /// a database and the web client.
+    pub images: Option<Duration>,
+    /// Bytes in an image, at most.
+    pub image_size: usize,
+    /// Bytes in all of them.
+    pub image_space: u64,
     /// Sites whose pages may connect by WebSocket, such as
     /// `https://chat.example.org`, or `*` for any.
     pub ws_origins: Vec<String>,
@@ -62,6 +69,9 @@ impl Default for Config {
             history: Some(Duration::from_secs(24 * 3600)),
             history_until_seen: false,
             history_key: None,
+            images: Some(Duration::from_secs(24 * 3600)),
+            image_size: 5_000_000,
+            image_space: 1_000_000_000,
             ws_origins: Vec::new(),
             web_client: false,
             ws_proxies: Vec::new(),

@@ -43,6 +43,7 @@ use crate::accounts::{Accounts, Outcome};
 use crate::channel::Channel;
 use crate::config::Config;
 use crate::history::{Extras, History, MessageId};
+use crate::images::Images;
 use crate::metrics::Metrics;
 use crate::registry::Registry;
 use crate::session::{Close, Peer};
@@ -526,6 +527,8 @@ pub struct Hub {
     history: Option<History>,
     /// `None` without a database, as is `history`.
     registry: Option<Registry>,
+    /// `None` if images cannot be shared.
+    images: Option<Arc<Images>>,
     /// The last message ID given out.
     last_message: MessageId,
     /// Who sent the latest messages, to let them change those.
@@ -556,6 +559,7 @@ impl Hub {
             history: None,
             registry: None,
             last_message: 0,
+            images: None,
             sent: BTreeMap::new(),
             attempts: HashMap::new(),
             response: None,
@@ -563,6 +567,11 @@ impl Hub {
             registered: 0,
             metrics,
         }
+    }
+
+    /// Lets people share images.
+    pub fn use_images(&mut self, images: Arc<Images>) {
+        self.images = Some(images);
     }
 
     /// Processes events until `shutdown` is cancelled.
@@ -685,6 +694,7 @@ impl Hub {
             "WHOIS" => self.whois(id, args),
             "CHATHISTORY" => self.chathistory(id, args),
             "SEARCH" => self.search(id, args),
+            "UPLOAD" if self.images.is_some() => self.permit_upload(id),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {
                 self.send_motd(id);

@@ -46,6 +46,8 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--history` | `24h` | How long to keep messages: `1m` to `7d`, or `off` |
 | `--history-key` | the `--db` file plus `.key` | Key that encrypts kept messages; created if missing |
 | `--history-until-seen` | off | Delete kept messages once every member has them |
+| `--images` | `24h` | How long to keep [shared images](#sharing-images): `1m` to `7d`, or `off` |
+| `--image-size`, `--image-space` | 5, 1000 | Megabytes in one image, and in all of them |
 | `--max-clients` | 1024 | Simultaneous connections |
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
 | `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
@@ -119,7 +121,7 @@ who received them.
 Stored messages are encrypted: sender and text, but not channel names and times. The key is in
 `irc.db.key`, next to the database, so back the two up separately, or use `--history-key` to keep the key
 elsewhere. Whoever has both files can read the messages, and so can the running server. Without the key,
-the server refuses to start; restore it, or start once with `--history off`, which deletes all stored
+the server refuses to start; restore it, or start once with `--history off --images off`, which deletes all stored
 messages.
 
 #### Private messages
@@ -320,6 +322,23 @@ latest messages that the server [keeps](#message-history), and older ones as you
 
 Notifications for mentions, replies to you and private messages are off until you turn them on with the
 button in the sidebar. They need `https://` or `localhost`, and an open page. Some phones do not allow them.
+
+### Sharing images
+
+With `--web-client` and `--db`, people who are logged in can share images from the web page: press 📷, paste a
+picture, or drop files on the conversation. PNG, JPEG, GIF, WebP and whatever else the browser can open will do.
+Everyone on the page sees the image below its link. In other clients, the link opens it in a browser.
+
+- **Anyone with the link can see an image**, without logging in. Links cannot be guessed.
+- The server deletes images after 24 hours, or the time given with `--images`. Deleting your message deletes
+  its image as well, though browsers that have shown it may keep a copy for five minutes. In a channel with
+  `+D`, images stay for the full time.
+- Photos are drawn anew before they are sent, so that they do not tell where and with what they were taken. Large
+  ones are made smaller. GIFs are sent as they are.
+- Images are stored in the database, encrypted with the same key as messages. An account can fill a tenth of
+  `--image-space`.
+- The page only shows images from its own server. Others stay links, as loading them would tell their servers
+  who is reading.
 
 ### WebSocket
 

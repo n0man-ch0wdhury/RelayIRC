@@ -57,8 +57,8 @@ impl Vault {
 
     /// Encrypts `text`. Opening it requires the same `context`, so that sealed
     /// texts cannot be swapped.
-    pub fn seal(&self, context: &str, text: &str) -> Result<Vec<u8>> {
-        let mut sealed = text.as_bytes().to_vec();
+    pub fn seal(&self, context: &str, text: impl AsRef<[u8]>) -> Result<Vec<u8>> {
+        let mut sealed = text.as_ref().to_vec();
         let nonce = self
             .0
             .seal_in_place_append_tag(Aad::from(context), &mut sealed)
@@ -67,16 +67,22 @@ impl Vault {
         Ok(sealed)
     }
 
-    pub fn unseal(&self, context: &str, mut sealed: Vec<u8>) -> Result<String> {
+    pub fn unseal(&self, context: &str, sealed: Vec<u8>) -> Result<String> {
+        Ok(String::from_utf8(self.unseal_bytes(context, sealed)?)?)
+    }
+
+    pub fn unseal_bytes(&self, context: &str, mut sealed: Vec<u8>) -> Result<Vec<u8>> {
         let wrong = || anyhow!("wrong key or damaged data");
         let split = sealed.len().checked_sub(NONCE_LEN).ok_or_else(wrong)?;
         let (text, nonce) = sealed.split_at_mut(split);
         let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| wrong())?;
-        let text = self
+        let length = self
             .0
             .open_in_place(nonce, Aad::from(context), text)
-            .map_err(|_| wrong())?;
-        Ok(String::from_utf8(text.to_vec())?)
+            .map_err(|_| wrong())?
+            .len();
+        sealed.truncate(length);
+        Ok(sealed)
     }
 }
 

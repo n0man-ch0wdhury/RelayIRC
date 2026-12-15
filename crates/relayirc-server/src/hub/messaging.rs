@@ -175,7 +175,7 @@ impl Hub {
             }
             if !tag_only {
                 self.metrics.messages.add(1);
-                self.remember_sent(id, id_of_message, place, edited);
+                self.remember_sent(id, id_of_message, place, edited, text.unwrap_or_default());
             }
             let mut outgoing = Message::new(command).from(self.prefix(id)).param(name);
             if let Some(text) = text {

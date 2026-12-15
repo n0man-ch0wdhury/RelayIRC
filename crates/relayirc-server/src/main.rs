@@ -173,6 +173,19 @@ struct Args {
     #[arg(long, env = "RELAYIRC_HISTORY_UNTIL_SEEN")]
     history_until_seen: bool,
 
+    /// How long images shared in the web client are kept: from 1m to 7d, or off.
+    /// Needs --db and --web-client
+    #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history, env = "RELAYIRC_IMAGES")]
+    images: History,
+
+    /// Largest image accepted, in megabytes
+    #[arg(long, value_name = "MB", default_value_t = 5, value_parser = clap::value_parser!(u16).range(1..=100), env = "RELAYIRC_IMAGE_SIZE")]
+    image_size: u16,
+
+    /// Space for all images, in megabytes. An account can use a tenth of it
+    #[arg(long, value_name = "MB", default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..), env = "RELAYIRC_IMAGE_SPACE")]
+    image_space: u32,
+
     /// Maximum simultaneous connections
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_000_000), env = "RELAYIRC_MAX_CLIENTS")]
     max_clients: u32,
@@ -255,6 +268,9 @@ impl Args {
             history: self.history,
             history_until_seen: self.history_until_seen,
             history_key: self.history_key.clone(),
+            images: self.images,
+            image_size: usize::from(self.image_size) * 1_000_000,
+            image_space: u64::from(self.image_space) * 1_000_000,
             ws_origins: self.ws_origin.clone(),
             web_client: self.web_client,
             ws_proxies: self.ws_proxy.clone(),

@@ -7,6 +7,7 @@ pub mod config;
 pub mod database;
 pub mod history;
 pub mod hub;
+pub mod images;
 pub mod metrics;
 pub mod network;
 pub mod rate_limit;
