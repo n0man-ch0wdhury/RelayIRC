@@ -46,6 +46,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--history` | `24h` | How long to keep messages: `1m` to `7d`, or `off` |
 | `--history-key` | the `--db` file plus `.key` | Key that encrypts kept messages; created if missing |
 | `--history-until-seen` | off | Delete kept messages once every member has them |
+| `--web-url` | | Public address of the web client, for [sharing images](#sharing-images) from the terminal |
 | `--images` | `24h` | How long to keep [shared images](#sharing-images): `1m` to `7d`, or `off` |
 | `--image-size`, `--image-space` | 5, 1000 | Megabytes in one image, and in all of them |
 | `--link-previews` | off | Show in the web client [what links are about](#link-previews) |
@@ -179,6 +180,7 @@ elsewhere, or without a mouse:
 | | |
 |---|---|
 | `/reply <nick> <text>` | Answer the latest message of someone |
+| `/image <file>` | Share an [image](#sharing-images); Tab completes the file name |
 | `/react <emoji> [nick]` | React to the latest message, or the latest of someone; again to take it back |
 | `/typing off`, `/typing on` | Do not let others see that you are typing; or do |
 
@@ -330,12 +332,19 @@ With `--web-client` and `--db`, people who are logged in can share images from t
 picture, or drop files on the conversation. PNG, JPEG, GIF, WebP and whatever else the browser can open will do.
 Everyone on the page sees the image below its link. In other clients, the link opens it in a browser.
 
+In the terminal client, `/image ~/photo.jpg` does the same for PNG, JPEG, GIF and WebP files. Many terminals fill in
+the path when you drop a file on them. The server has to say where its web client is:
+
+```sh
+./target/release/relayirc-server ... --web-client --web-url https://chat.example.org/
+```
+
 - **Anyone with the link can see an image**, without logging in. Links cannot be guessed.
 - The server deletes images after 24 hours, or the time given with `--images`. Deleting your message deletes
   its image as well, though browsers that have shown it may keep a copy for five minutes. In a channel with
   `+D`, images stay for the full time.
-- Photos are drawn anew before they are sent, so that they do not tell where and with what they were taken. Large
-  ones are made smaller. GIFs are sent as they are.
+- Before a photo is sent, the client removes what it tells about where and with what it was taken. GIFs are sent
+  as they are. The web page also makes large photos smaller, while the terminal client refuses them.
 - Images are stored in the database, encrypted with the same key as messages. An account can fill a tenth of
   `--image-space`.
 - The page only shows images from its own server. Others stay links, as loading them would tell their servers

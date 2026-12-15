@@ -6,7 +6,7 @@
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
 | `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `previews` (linked pages), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
-| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `ui` (drawing, no state changes) |
+| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `upload` and `picture` (sharing images), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
 
@@ -110,6 +110,11 @@ Images never pass through the hub. `Images` has its own database connection, use
 only asks it for permits and deletions. At most 32 are sent or received at once, which bounds the memory they
 take. The type is taken from the content and never from the uploader, SVG is refused as it can contain
 scripts, and images are served with a policy that forbids everything.
+
+The terminal client uploads in a task of its own, so that a slow upload does not hold up the chat. It believes the
+server's web address only if that is `https` and not on the user's machine, unless the server is there too.
+`picture` copies from a file only the parts known to matter for how the image looks, and leaves out everything else.
+So it needs no decoder, and unknown kinds of metadata are left out too.
 
 The hub remembers which images a message refers to for as long as it can be deleted. Only the uploader's own are
 deleted with it: otherwise anyone could quote a link, delete their message, and so delete the image.

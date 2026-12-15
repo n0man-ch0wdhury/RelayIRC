@@ -86,6 +86,9 @@ location /irc {
 }
 ```
 
+To let people share images from the terminal client too, set `--web-url` to the address that browsers use, with
+the path if there is one. Clients started with `--tls-ca` trust only those certificates there as well.
+
 Clients then connect to `wss://chat.example.org/irc`.
 
 To offer the web client as well, add `RELAYIRC_WEB_CLIENT=true`, and use `location /` in place of
