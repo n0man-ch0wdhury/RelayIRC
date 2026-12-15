@@ -5,7 +5,7 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
 | `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
@@ -100,6 +100,19 @@ Messages come from strangers, so they are only ever inserted as text. As a secon
 The server's own page may connect without `--ws-origin`, if `Origin` and `Host` agree. This is limited to
 TLS, `localhost` and bare addresses: over plain HTTP, anyone could point a domain of theirs at the server,
 and its pages would pass.
+
+### Images
+
+Uploads go over HTTP, as they would hold up a chat connection. They need a permit from the hub, which knows who
+is logged in. So there is no password to check, and no cookie that another website could make use of.
+
+Images never pass through the hub. `Images` has its own database connection, used on blocking threads, and the hub
+only asks it for permits and deletions. At most 32 are sent or received at once, which bounds the memory they
+take. The type is taken from the content and never from the uploader, SVG is refused as it can contain
+scripts, and images are served with a policy that forbids everything.
+
+The hub remembers which images a message refers to for as long as it can be deleted. Only the uploader's own are
+deleted with it: otherwise anyone could quote a link, delete their message, and so delete the image.
 
 ## Metrics
 

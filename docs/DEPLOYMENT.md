@@ -79,6 +79,8 @@ location /irc {
     proxy_set_header Connection "upgrade";
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
+    # For shared images: at least --image-size.
+    client_max_body_size 5m;
     # Longer than --ping-interval, after which the server sends something.
     proxy_read_timeout 120s;
 }
@@ -158,6 +160,9 @@ rather than `cp`, which can miss recent changes:
 ```sh
 sudo -u relayirc sqlite3 /var/lib/relayirc/irc.db ".backup '/var/lib/relayirc/backup.db'"
 ```
+
+The database also holds shared images, up to `--image-space`. It does not shrink when they are deleted, but the space
+is used again.
 
 Keep the key apart from the database, since the two together reveal stored messages.
 
