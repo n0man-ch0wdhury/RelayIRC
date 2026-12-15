@@ -497,6 +497,7 @@ function lineRow(line) {
     node.dataset.msgid = line.msgid;
     node.append(reactions(client.active, line));
   }
+  expectPreview(line, node);
   return node;
 }
 
@@ -524,11 +525,56 @@ function formatted(line) {
   });
 }
 
-/** The images that a message links to, unless they are to be a surprise. */
-function pictures(line) {
-  if (!line.from) return [];
+/** Text of a message that may be acted on: without what is to be a surprise. */
+function openText(line) {
+  if (!line.from) return '';
   const open = pieces(line).filter(([, style]) => !style.spoiler || line.revealed);
-  return images(open.map(([text]) => text).join(''), IMAGES).map((url) => {
+  return open.map(([text]) => text).join('');
+}
+
+/** Changes the height of something without moving what the user is reading. */
+function steadily(change) {
+  const [follow, top] = [atEnd(), topRow()];
+  change();
+  const kept = top && rows.querySelector(`[data-id="${top.id}"]`);
+  if (follow) log.scrollTop = log.scrollHeight;
+  else if (kept) log.scrollTop += kept.getBoundingClientRect().top - top.top;
+}
+
+/** Asks about links only once they are in view. */
+const inView = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    inView.unobserve(target);
+    if (client) showPreview(target);
+  }
+}, { root: log });
+const awaited = new WeakMap();
+
+async function showPreview(row) {
+  const url = awaited.get(row);
+  const page = await client.preview(url);
+  if (!page || !row.isConnected) return;
+  const card = element('a', 'preview', element('span', 'host', page.host), element('span', 'title', page.title));
+  if (page.description) card.append(element('span', 'description', page.description));
+  card.href = url;
+  card.target = '_blank';
+  card.rel = 'noopener noreferrer';
+  steadily(() => row.querySelector('p').append(card));
+}
+
+/** Has a row show what its first link is about, if the server can tell. */
+function expectPreview(line, row) {
+  if (line.hidden || line.deleted || !client.canPreview(client.active)) return;
+  const url = links(openText(line)).map((part) => part.url).find((url) => url && !url.startsWith(IMAGES));
+  if (!url) return;
+  awaited.set(row, url);
+  inView.observe(row);
+}
+
+/** The images that a message links to. */
+function pictures(line) {
+  return images(openText(line), IMAGES).map((url) => {
     const picture = element('img');
     picture.alt = `Image from ${line.from}`;
     picture.loading = 'lazy';
@@ -538,11 +584,7 @@ function pictures(line) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     picture.addEventListener('error', () => {
-      const [follow, top] = [atEnd(), topRow()];
-      link.replaceWith(element('span', 'missing', 'This image is no longer there'));
-      const kept = top && rows.querySelector(`[data-id="${top.id}"]`);
-      if (follow) log.scrollTop = log.scrollHeight;
-      else if (kept) log.scrollTop += kept.getBoundingClientRect().top - top.top;
+      steadily(() => link.replaceWith(element('span', 'missing', 'This image is no longer there')));
     });
     return link;
   });

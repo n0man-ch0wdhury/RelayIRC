@@ -743,3 +743,26 @@ test('only images of our own server are shown', () => {
     assert.deepEqual(images(other, base), [], other);
   }
 });
+
+test('what is behind links', async () => {
+  const { client, feed, take } = joined();
+  const [channel, query] = [client.active, client.open('bob')];
+  feed(':s 005 me relayirc/PREVIEWS :are supported by this server');
+  assert.ok(!client.canPreview(channel), 'not without an account');
+  feed(':s 900 me me!u@h me :You are now logged in as me');
+  assert.ok(client.canPreview(channel) && !client.canPreview(query));
+  const pages = ['http://a/', 'http://b/', 'http://a/', 'http://c/', 'http://d/'].map((url) => client.preview(url));
+  assert.equal(await client.preview(`http://a/${'x'.repeat(400)}`), null);
+  assert.deepEqual(take(), ['PREVIEW link http://a/'], 'one at a time');
+  feed(':s PREVIEW link HOST a', ':s PREVIEW link TITLE :An \u202eA', ':s PREVIEW link END');
+  assert.deepEqual(await pages[0], { host: 'a', title: 'An A' });
+  assert.equal(pages[2], pages[0]);
+  feed(':s PREVIEW link END');
+  assert.equal(await pages[1], null);
+  feed(':s FAIL PREVIEW ACCOUNT_REQUIRED * :No');
+  assert.equal(await pages[3], null);
+  assert.deepEqual(take(), ['PREVIEW link http://b/', 'PREVIEW link http://c/', 'PREVIEW link http://d/']);
+  client.closed();
+  assert.equal(await pages[4], null);
+  assert.ok(!client.previews.has('http://d/'), 'to be asked again');
+});
