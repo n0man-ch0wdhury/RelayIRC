@@ -10,6 +10,7 @@ pub mod hub;
 pub mod images;
 pub mod metrics;
 pub mod network;
+pub mod previews;
 pub mod rate_limit;
 pub mod registry;
 mod server;

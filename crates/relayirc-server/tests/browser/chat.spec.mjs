@@ -547,3 +547,43 @@ test('sharing images', async ({ visitor, relay }) => {
   await covered.getByRole('button', { name: 'Show the spoiler' }).click();
   await expect(covered.getByRole('img')).toBeVisible();
 });
+
+test('what links are about', async ({ visitor }) => {
+  const alice = await visitor();
+  // The server does not open links to this machine, so the answer is made up.
+  const asked = [];
+  await alice.page.routeWebSocket(/./, (page) => {
+    const server = page.connectToServer();
+    page.onMessage((line) => {
+      const [command, name, url] = line.split(' ');
+      if (command !== 'PREVIEW') return server.send(line);
+      asked.push(url);
+      page.send(`:s PREVIEW ${name} HOST crabs.example`);
+      page.send(`:s PREVIEW ${name} TITLE :All <b>about</b> crabs`);
+      page.send(`:s PREVIEW ${name} DESCRIPTION :They walk sideways`);
+      page.send(`:s PREVIEW ${name} END`);
+    });
+    server.onMessage((line) => {
+      page.send(line);
+      if (/^\S+ 005 /.test(line)) page.send(':s 005 alice relayirc/PREVIEWS :are supported');
+    });
+  });
+  await alice.join('alice');
+  await alice.say('/register some password');
+  await alice.sees('Account alice created');
+  for (let i = 0; i < 40; i += 1) await alice.say(`line ${i}`);
+  await alice.say('see https://crabs.example/a_b. And ||https://secret.example||');
+  const card = alice.log.locator('.preview');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText('All <b>about</b> crabs');
+  await expect(card).toContainText('crabs.example');
+  await expect(card).toHaveAttribute('href', 'https://crabs.example/a_b');
+  await expect(card).toBeInViewport({ ratio: 1 });
+
+  await alice.say('/msg alice https://private.example');
+  await alice.sees('private.example');
+  await expect(card).toHaveCount(0);
+  await alice.conversation('#lobby').click();
+  await expect(card).toHaveCount(1);
+  expect(asked).toEqual(['https://crabs.example/a_b']);
+});

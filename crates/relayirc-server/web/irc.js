@@ -345,6 +345,11 @@ export class Client {
     this.everRegistered = false;
     this.lineId = 0;
     this.newPassword = null;
+    /** What is behind links, as promises by address. See `preview`. */
+    this.previews = new Map();
+    /** Links to ask about, and the one that the server is looking at. */
+    this.curious = [];
+    this.asked = null;
     this.rejoining = new Set();
     /** Passwords of channels, by name, for joining again. Never saved. */
     this.keys = new Map();
@@ -381,6 +386,8 @@ export class Client {
     this.canMonitor = false;
     /** Bytes in an image that can be shared, or 0. */
     this.imageSize = 0;
+    /** The server tells what is behind links. */
+    this.hasPreviews = false;
     /** Those who wait for a permit to upload one, in order. */
     this.permits = [];
     this.status = [['o', '@'], ['v', '+']];
@@ -401,6 +408,11 @@ export class Client {
     this.registered = false;
     for (const search of this.searches.splice(0)) this.endSearch(search, 'Disconnected');
     for (const { reject } of this.permits.splice(0)) reject(new Error('Disconnected'));
+    for (const { url, resolve } of [this.asked, ...this.curious.splice(0)].filter(Boolean)) {
+      this.previews.delete(url);
+      resolve(null);
+    }
+    this.asked = null;
     // Channels being joined again must not take the focus.
     for (const b of this.buffers) if (b.joined) this.rejoining.add(lower(b.name));
     for (const buffer of this.buffers) {
@@ -425,6 +437,46 @@ export class Client {
 
   get canShare() {
     return this.registered && this.imageSize > 0 && this.account !== null;
+  }
+
+  /**
+   * Whether to ask the server about links in a conversation. Not in private
+   * ones: their links are often meant for one person, or work only once.
+   */
+  canPreview(buffer) {
+    return this.registered && this.hasPreviews && this.account !== null && buffer.kind === 'channel';
+  }
+
+  /** Resolves to `{ host, title, description }` of a page, or to null. */
+  preview(url) {
+    let known = this.previews.get(url);
+    if (!known) {
+      // Too long for a line, along with the rest of the command.
+      if (new TextEncoder().encode(url).length > 400) return Promise.resolve(null);
+      known = new Promise((resolve) => { this.curious.push({ url, resolve, found: {} }); });
+      this.previews.set(url, known);
+      this.askNext();
+    }
+    return known;
+  }
+
+  /** One at a time, so that messages do not have to wait behind many of these. */
+  askNext() {
+    if (this.asked || !this.curious.length) return;
+    this.asked = this.curious.shift();
+    this.send('PREVIEW', 'link', this.asked.url);
+  }
+
+  previewed(part, text) {
+    if (!this.asked) return;
+    const { resolve, found } = this.asked;
+    if (part !== 'END') {
+      found[part.toLowerCase()] = clean(text);
+      return;
+    }
+    this.asked = null;
+    resolve(found.host && found.title ? found : null);
+    this.askNext();
   }
 
   /** Asks to upload an image. Resolves to what the server wants to see then. */
@@ -977,6 +1029,7 @@ export class Client {
       case 'AUTHENTICATE': return this.authenticate();
       case 'PRIVMSG': case 'NOTICE': return this.said(message);
       case 'BATCH': return this.batch(message);
+      case 'PREVIEW': return this.previewed(arg(1), arg(2));
       case 'UPLOAD': return this.permits.shift()?.resolve(arg(0));
       case 'JOIN': {
         const buffer = isMe ? this.open(arg(0)) : channel;
@@ -1081,6 +1134,7 @@ export class Client {
           if (search) this.endSearch(search, params.at(-1));
           return;
         }
+        if (arg(0) === 'PREVIEW') return this.previewed('END');
         if (arg(0) === 'UPLOAD') return this.permits.shift()?.reject(new Error(params.at(-1)));
         if (arg(0) !== 'REDACT' && arg(0) !== 'PRIVMSG') this.newPassword = null;
         return this.error(params.at(-1) ?? '');
@@ -1276,6 +1330,8 @@ export class Client {
       const [lists = '', always = '', set = ''] = value.split(',');
       this.alwaysParam = lists + always;
       this.setParam = set;
+    } else if (name === 'relayirc/PREVIEWS') {
+      this.hasPreviews = true;
     } else if (name === 'relayirc/IMAGES') {
       this.imageSize = Number(value) || 0;
     } else if (name === 'MONITOR') {

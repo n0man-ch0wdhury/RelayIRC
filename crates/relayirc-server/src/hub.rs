@@ -19,6 +19,7 @@ mod multiline;
 mod operators;
 mod ownership;
 mod presence;
+mod previews;
 mod private;
 mod queries;
 mod registration;
@@ -45,6 +46,7 @@ use crate::config::Config;
 use crate::history::{Extras, History, MessageId};
 use crate::images::Images;
 use crate::metrics::Metrics;
+use crate::previews::Preview;
 use crate::registry::Registry;
 use crate::session::{Close, Peer};
 use history::{MAX_PAGE, RECEIPT_INTERVAL};
@@ -77,6 +79,11 @@ pub enum HubEvent {
     Account {
         id: ClientId,
         outcome: Outcome,
+    },
+    /// What was found behind a link, if anything.
+    Preview {
+        url: String,
+        preview: Option<Preview>,
     },
 }
 
@@ -244,6 +251,8 @@ struct User {
     last_spoke: Instant,
     /// When the user last used `SEARCH`.
     searched: Option<Instant>,
+    /// Pages fetched for this user, and since when that is counted.
+    previews: (Instant, u32),
     /// At least one.
     devices: Vec<ClientId>,
 }
@@ -265,6 +274,7 @@ impl User {
             signed_on: 0,
             last_spoke: Instant::now(),
             searched: None,
+            previews: (Instant::now(), 0),
             devices: vec![first],
         }
     }
@@ -529,6 +539,8 @@ pub struct Hub {
     registry: Option<Registry>,
     /// `None` if images cannot be shared.
     images: Option<Arc<Images>>,
+    /// `None` unless people can ask about links.
+    previews: Option<previews::Previews>,
     /// The last message ID given out.
     last_message: MessageId,
     /// Who sent the latest messages, to let them change those.
@@ -560,6 +572,7 @@ impl Hub {
             registry: None,
             last_message: 0,
             images: None,
+            previews: None,
             sent: BTreeMap::new(),
             attempts: HashMap::new(),
             response: None,
@@ -633,6 +646,7 @@ impl Hub {
                     self.server_notice(id, "Message ignored: this server accepts only UTF-8");
                 }
             },
+            HubEvent::Preview { url, preview } => self.preview_result(url, preview),
             HubEvent::Account { id, outcome } => self.account_result(id, outcome),
             HubEvent::Disconnect { id, reason } => self.remove(id, &reason, true),
         }
@@ -694,6 +708,7 @@ impl Hub {
             "WHOIS" => self.whois(id, args),
             "CHATHISTORY" => self.chathistory(id, args),
             "SEARCH" => self.search(id, args),
+            "PREVIEW" if self.previews.is_some() => self.preview(id, args),
             "UPLOAD" if self.images.is_some() => self.permit_upload(id),
             "USERHOST" => self.userhost(id, args),
             "MOTD" => {

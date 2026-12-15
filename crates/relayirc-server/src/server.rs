@@ -28,6 +28,7 @@ use crate::history::{self, History, MessageId};
 use crate::hub::Hub;
 use crate::images::{self, Images};
 use crate::metrics::{Metrics, Transport};
+use crate::previews::Fetcher;
 use crate::registry::Registry;
 use crate::session::{self, Peer};
 use crate::vault::Vault;
@@ -62,6 +63,7 @@ pub struct Server {
     history: Option<(History, JoinHandle<()>, MessageId)>,
     registry: Option<(Registry, JoinHandle<()>)>,
     images: Option<Arc<Images>>,
+    previews: Option<Fetcher>,
 }
 
 impl Server {
@@ -74,6 +76,7 @@ impl Server {
             history: None,
             registry: None,
             images: None,
+            previews: None,
         }
     }
 
@@ -139,6 +142,10 @@ impl Server {
         self.accounts = Some((store, keys));
         // Each part has its own connection, since each has its own thread.
         self.registry = Some(Registry::start(database::open(path)?)?);
+        if self.config.link_previews {
+            let fetcher = Fetcher::new(self.config.previews_from_anywhere)?;
+            self.previews = Some(fetcher);
+        }
         let db = database::open(path)?;
         let images_db = database::open(path)?;
         let image_lifetime = self.config.images.filter(|_| self.config.web_client);
@@ -208,6 +215,9 @@ impl Server {
         if let Some((registry, writer)) = self.registry {
             hub.use_registry(registry);
             writers.push(writer);
+        }
+        if let Some(fetcher) = self.previews {
+            hub.use_previews(fetcher, hub_tx.clone());
         }
         if let Some(images) = &self.images {
             hub.use_images(images.clone());

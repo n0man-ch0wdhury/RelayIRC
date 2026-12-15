@@ -371,10 +371,11 @@ impl Hub {
             } else {
                 Vec::new()
             },
-            // The largest one accepted, in bytes.
+            // With the size of the largest one accepted, in bytes.
             self.images
                 .iter()
                 .map(|images| format!("relayirc/IMAGES={}", images.limits.size))
+                .chain(self.previews.iter().map(|_| "relayirc/PREVIEWS".into()))
                 .collect(),
         ] {
             if tokens.is_empty() {

@@ -48,6 +48,7 @@ outside connections, pass `--bind 0.0.0.0:6667`.
 | `--history-until-seen` | off | Delete kept messages once every member has them |
 | `--images` | `24h` | How long to keep [shared images](#sharing-images): `1m` to `7d`, or `off` |
 | `--image-size`, `--image-space` | 5, 1000 | Megabytes in one image, and in all of them |
+| `--link-previews` | off | Show in the web client [what links are about](#link-previews) |
 | `--max-clients` | 1024 | Simultaneous connections |
 | `--rate`, `--burst` | 5, 10 | Messages per second, and burst, per client |
 | `--ping-interval`, `--pong-timeout` | 60, 30 | Seconds |
@@ -339,6 +340,20 @@ Everyone on the page sees the image below its link. In other clients, the link o
   `--image-space`.
 - The page only shows images from its own server. Others stay links, as loading them would tell their servers
   who is reading.
+
+### Link previews
+
+With `--link-previews` and `--db`, the web page shows the title and description of linked pages to people who are
+logged in. This is off by default, as the server opens the links for it:
+
+- The sites see the server's address, and that someone has looked at the link, but not who.
+- Anyone who can post a link can make the server open it. It only connects to public addresses, at the usual
+  ports 80 and 443, so nothing on its own machine or in its network can be reached through it. A site that is
+  public but trusts the server's address could be.
+- It only does so for channels. Links in private messages are often personal, and some work only once.
+
+Pictures are not shown. If the server cannot read a page within 8 seconds, the link stays as it is. What it finds
+is kept in memory for an hour, for up to 1000 pages.
 
 ### WebSocket
 

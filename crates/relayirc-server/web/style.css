@@ -129,6 +129,12 @@ button.spoiler { border: 0; padding: 0 .3rem; color: var(--quiet); }
 .shared { display: block; width: fit-content; max-width: 100%; margin: .25rem 0; }
 /* Always this high, so that nothing moves when it has loaded. */
 .shared img { display: block; height: 14rem; max-width: 100%; object-fit: scale-down; object-position: left; border-radius: 6px; }
+.preview { display: block; max-width: 34rem; margin: .25rem 0; padding: .35rem .7rem; border-left: 3px solid var(--line); border-radius: 4px; background: var(--side); color: var(--text); text-decoration: none; white-space: normal; }
+.preview:hover .title { text-decoration: underline; }
+.preview span { display: block; overflow: hidden; }
+.preview .host { color: var(--quiet); font-size: .8rem; }
+.preview .title { font-weight: 600; }
+.preview .description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: .9rem; }
 .missing { display: block; color: var(--quiet); font-size: .87rem; font-style: italic; }
 .dropping { outline: 3px dashed var(--accent); outline-offset: -3px; }
 #share[aria-busy="true"] { opacity: .5; }
