@@ -83,7 +83,7 @@ impl Address {
 }
 
 /// Trust roots: the public CAs, or only the given file if there is one.
-fn tls_config(ca_file: Option<&PathBuf>) -> Result<ClientConfig> {
+pub fn tls_config(ca_file: Option<&PathBuf>) -> Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_file {
         let certs = CertificateDer::pem_file_iter(path)

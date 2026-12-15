@@ -7,9 +7,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::Result;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use crate::net::{self, Address, Connection, NetEvent};
+use crate::upload::{Upload, upload};
 
 const FIRST_DELAY: Duration = Duration::from_secs(2);
 const MAX_DELAY: Duration = Duration::from_secs(120);
@@ -47,6 +49,8 @@ pub enum LinkEvent {
     Connected,
     /// Connecting failed.
     Failed(String),
+    /// An image has an address now, or there was a problem.
+    Uploaded(u64, Result<String, String>),
 }
 
 pub struct Link {
@@ -54,6 +58,8 @@ pub struct Link {
     state: State,
     /// Reconnections scheduled since the last healthy connection.
     attempts: u32,
+    /// Images on their way. They have their own connections.
+    uploads: JoinSet<LinkEvent>,
 }
 
 impl Link {
@@ -62,6 +68,7 @@ impl Link {
             target,
             state: up(connection),
             attempts: 0,
+            uploads: JoinSet::new(),
         }
     }
 
@@ -71,6 +78,7 @@ impl Link {
             target,
             state: State::Down,
             attempts: 0,
+            uploads: JoinSet::new(),
         };
         link.connect_now();
         link
@@ -86,33 +94,19 @@ impl Link {
     /// Waits for the next event. Dropping the future loses nothing: progress
     /// is kept in `self`.
     pub async fn next(&mut self) -> LinkEvent {
-        loop {
-            match &mut self.state {
-                State::Up { connection, .. } => {
-                    let event = connection.events.recv().await;
-                    return LinkEvent::Net(
-                        event.unwrap_or_else(|| NetEvent::Closed("Connection lost".into())),
-                    );
-                }
-                State::Waiting(until) => {
-                    sleep_until(*until).await;
-                    self.connect_now();
-                }
-                State::Connecting(attempt) => {
-                    let result = attempt.await;
-                    // Replaced at once: a finished future must not be polled.
-                    self.state = State::Down;
-                    return match result {
-                        Ok(connection) => {
-                            self.state = up(connection);
-                            LinkEvent::Connected
-                        }
-                        Err(error) => LinkEvent::Failed(format!("{error:#}")),
-                    };
-                }
-                State::Down => std::future::pending().await,
-            }
+        tokio::select! {
+            event = advance(&mut self.state, &self.target) => event,
+            Some(Ok(event)) = self.uploads.join_next() => event,
         }
+    }
+
+    pub fn upload(&mut self, image: Upload) {
+        let target = self.target.clone();
+        self.uploads.spawn(async move {
+            let id = image.id;
+            let result = upload(image, target).await;
+            LinkEvent::Uploaded(id, result.map_err(|error| format!("{error:#}")))
+        });
     }
 
     /// Drops any connection and schedules the next, returning the delay.
@@ -134,9 +128,44 @@ impl Link {
     /// Starts connecting, unless already connected or trying.
     pub fn connect_now(&mut self) {
         if matches!(self.state, State::Waiting(_) | State::Down) {
-            self.state = State::Connecting(Box::pin(self.target.clone().connect()));
+            self.state = connecting(&self.target);
         }
     }
+}
+
+/// Waits for what happens next to the connection.
+async fn advance(state: &mut State, target: &Target) -> LinkEvent {
+    loop {
+        match state {
+            State::Up { connection, .. } => {
+                let event = connection.events.recv().await;
+                return LinkEvent::Net(
+                    event.unwrap_or_else(|| NetEvent::Closed("Connection lost".into())),
+                );
+            }
+            State::Waiting(until) => {
+                sleep_until(*until).await;
+                *state = connecting(target);
+            }
+            State::Connecting(attempt) => {
+                let result = attempt.await;
+                // Replaced at once: a finished future must not be polled.
+                *state = State::Down;
+                return match result {
+                    Ok(connection) => {
+                        *state = up(connection);
+                        LinkEvent::Connected
+                    }
+                    Err(error) => LinkEvent::Failed(format!("{error:#}")),
+                };
+            }
+            State::Down => std::future::pending().await,
+        }
+    }
+}
+
+fn connecting(target: &Target) -> State {
+    State::Connecting(Box::pin(target.clone().connect()))
 }
 
 fn up(connection: Connection) -> State {
