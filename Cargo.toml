@@ -3,13 +3,13 @@ resolver = "3"
 members = ["crates/relayirc-proto", "crates/relayirc-server", "crates/relayirc-client"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/n0man-ch0wdhury/RelayIRC"
 
 [workspace.dependencies]
-relayirc-proto = { path = "crates/relayirc-proto", version = "0.1.0" }
+relayirc-proto = { path = "crates/relayirc-proto", version = "0.2.0" }
 anyhow = "1"
 argon2 = "0.6"
 aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
