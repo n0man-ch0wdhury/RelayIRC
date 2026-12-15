@@ -3665,10 +3665,16 @@ async fn sharing_images() {
     let dir = tempfile::tempdir().unwrap();
     let small = || Config {
         image_size: 100,
+        web_url: Some("https://chat.example/".into()),
         ..config()
     };
     let (server, web) = start_with_images(&dir, small()).await;
-    let mut guest = Client::register(&server, "guest").await;
+    let mut guest = Client::connect(&server).await;
+    guest.send("NICK guest").await;
+    guest.send("USER guest 0 * :guest").await;
+    let web_token = "relayirc/WEB=https://chat.example/";
+    while !guest.until("005").await.params.contains(&web_token.into()) {}
+    guest.until("376").await;
     assert_eq!(guest.ask("UPLOAD").await.params[1], "ACCOUNT_REQUIRED");
     let mut alice = Client::create_account(&server, "alice").await;
     let id = alice.share(web).await;

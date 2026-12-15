@@ -15,6 +15,7 @@ use relayirc_server::{Config, Server, database};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use url::{Host, Url};
 
 /// RelayIRC server. Set RUST_LOG=debug for verbose logs.
 #[derive(Parser)]
@@ -173,7 +174,12 @@ struct Args {
     #[arg(long, env = "RELAYIRC_HISTORY_UNTIL_SEEN")]
     history_until_seen: bool,
 
-    /// How long images shared in the web client are kept: from 1m to 7d, or off.
+    /// Public address of the web client, such as https://chat.example.org/. The
+    /// terminal client needs it to share images
+    #[arg(long, value_name = "URL", requires = "web_client", value_parser = parse_web_url, env = "RELAYIRC_WEB_URL")]
+    web_url: Option<String>,
+
+    /// How long shared images are kept: from 1m to 7d, or off.
     /// Needs --db and --web-client
     #[arg(long, value_name = "TIME", default_value = "24h", value_parser = parse_history, env = "RELAYIRC_IMAGES")]
     images: History,
@@ -233,6 +239,34 @@ fn parse_origin(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// Accepts the address of a page that others can reach safely.
+fn parse_web_url(text: &str) -> Result<String> {
+    let mut url = Url::parse(text).context("use an address such as https://chat.example.org/")?;
+    let local = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && local),
+        "it must start with https://, unless it is on this machine"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "use only a host and a path"
+    );
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    // It is sent in one line, along with other things.
+    ensure!(url.as_str().len() <= 200, "it is too long");
+    Ok(url.into())
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Replace the password of an account, for someone who has forgotten it.
@@ -277,6 +311,7 @@ impl Args {
             images: self.images,
             image_size: usize::from(self.image_size) * 1_000_000,
             image_space: u64::from(self.image_space) * 1_000_000,
+            web_url: self.web_url.clone(),
             link_previews: self.link_previews,
             ws_origins: self.ws_origin.clone(),
             web_client: self.web_client,
@@ -415,4 +450,26 @@ async fn main() -> Result<()> {
     info!("shutting down");
     shutdown.cancel();
     running.await.context("server task failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_addresses() {
+        let parse = |text| parse_web_url(text).ok();
+        assert_eq!(parse("https://a.b"), Some("https://a.b/".into()));
+        assert_eq!(parse("https://a.b/chat"), Some("https://a.b/chat/".into()));
+        assert!(parse("http://localhost:8067").is_some());
+        for wrong in [
+            "a.b",
+            "http://a.b/",
+            "https://u@a.b/",
+            "https://a.b/?x",
+            "ftp://localhost",
+        ] {
+            assert_eq!(parse(wrong), None, "{wrong}");
+        }
+    }
 }

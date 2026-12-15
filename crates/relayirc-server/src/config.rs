@@ -41,6 +41,9 @@ pub struct Config {
     pub ws_origins: Vec<String>,
     /// Serve the web client on WebSocket listeners.
     pub web_client: bool,
+    /// Where others find the web client. Clients that are not web pages need it to
+    /// share images. Ends with a slash.
+    pub web_url: Option<String>,
     /// Proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed.
     pub ws_proxies: Vec<Network>,
     /// Tells clients to use TLS from now on: the port, and for how long to
@@ -78,6 +81,7 @@ impl Default for Config {
             images: Some(Duration::from_secs(24 * 3600)),
             image_size: 5_000_000,
             image_space: 1_000_000_000,
+            web_url: None,
             link_previews: false,
             previews_from_anywhere: false,
             ws_origins: Vec::new(),
