@@ -343,6 +343,9 @@ handshake.
 ## Images
 
 With accounts and the web client, `005` has `relayirc/IMAGES=<bytes>`, the size of the largest image accepted.
+With `--web-url`, it also has `relayirc/WEB=<url>`, the address of the web client, which ends with a slash; `images`
+is relative to it. Clients should insist on `https`, unless the server is on the same machine.
+
 A client that is logged in asks for a permit, and sends the image to the address of the web client:
 
 ```text

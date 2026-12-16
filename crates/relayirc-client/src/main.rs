@@ -4,9 +4,11 @@ mod app;
 mod format;
 mod link;
 mod net;
+mod picture;
 mod presence;
 mod servers;
 mod ui;
+mod upload;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -282,6 +284,9 @@ async fn run(
                 app.on_link("Connecting");
                 link.connect_now();
             }
+            for image in app.take_uploads() {
+                link.upload(image);
+            }
         }
         if ring {
             let _ = execute!(io::stdout(), Print('\u{7}'));
@@ -335,6 +340,7 @@ fn handle(app: &mut App, link: &mut Link, event: LinkEvent) {
         LinkEvent::Net(NetEvent::Message(message)) => return app.on_message(&message),
         LinkEvent::Net(NetEvent::Closed(reason)) => app.on_closed(&reason),
         LinkEvent::Connected => return app.on_connected(),
+        LinkEvent::Uploaded(id, result) => return app.on_uploaded(id, result),
         LinkEvent::Failed(reason) => app.on_link(reason),
     }
     if app.refused {

@@ -375,6 +375,12 @@ impl Hub {
             self.images
                 .iter()
                 .map(|images| format!("relayirc/IMAGES={}", images.limits.size))
+                .chain(
+                    self.images
+                        .iter()
+                        .filter_map(|_| self.config.web_url.as_ref())
+                        .map(|url| format!("relayirc/WEB={url}")),
+                )
                 .chain(self.previews.iter().map(|_| "relayirc/PREVIEWS".into()))
                 .collect(),
         ] {

@@ -14,6 +14,7 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::format::{self, Span};
 use crate::presence::Presence;
+use crate::upload::{self, Upload};
 
 /// This many lines about who comes and goes become one.
 const FOLD: usize = 3;
@@ -48,7 +49,7 @@ const WANTED_CAPS: [&str; 14] = [
     MULTILINE,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 43] = [
+const COMMANDS: [(&str, &str, &str); 44] = [
     (
         "/bell",
         "<on|off>",
@@ -92,6 +93,11 @@ const COMMANDS: [(&str, &str, &str); 43] = [
         "/ignore",
         "[nick]",
         "hide what someone writes, or list who is ignored",
+    ),
+    (
+        "/image",
+        "<file>",
+        "share an image here; Tab completes its name, or drop it on the terminal",
     ),
     ("/invite", "<nick> [#channel]", "invite someone"),
     ("/join", "<#channel> [password]", "join a channel"),
@@ -426,6 +432,10 @@ struct Support {
     /// Channel mode letters that take one only when set.
     set_param: String,
     monitor: bool,
+    /// Bytes in an image, if the server takes images.
+    images: Option<usize>,
+    /// Where its web client is, to send them to.
+    web: Option<String>,
 }
 
 impl Default for Support {
@@ -435,6 +445,8 @@ impl Default for Support {
             always_param: "bk".into(),
             set_param: "l".into(),
             monitor: false,
+            images: None,
+            web: None,
         }
     }
 }
@@ -448,6 +460,10 @@ impl Support {
             self.status = letters.chars().zip(symbols.chars()).collect();
         } else if token.starts_with("MONITOR") {
             self.monitor = true;
+        } else if let Some(most) = token.strip_prefix("relayirc/IMAGES=") {
+            self.images = most.parse().ok();
+        } else if let Some(url) = token.strip_prefix("relayirc/WEB=") {
+            self.web = Some(url.into());
         } else if let Some(modes) = token.strip_prefix("CHANMODES=") {
             let mut groups = modes.split(',');
             let mut next = || groups.next().unwrap_or_default();
@@ -607,6 +623,16 @@ pub struct Identity {
     pub monitored: Vec<String>,
 }
 
+/// An image that is being shared.
+struct Sharing {
+    id: u64,
+    /// The conversation it is for.
+    target: String,
+    path: String,
+    /// The server allowed it, and it is on its way.
+    permitted: bool,
+}
+
 /// What concerns more than one server.
 #[derive(Debug)]
 pub enum Request {
@@ -665,6 +691,10 @@ pub struct App {
     /// There has been a connection.
     was_connected: bool,
     request: Option<Request>,
+    /// In the order that they were asked for, and how many there have been.
+    sharing: Vec<Sharing>,
+    shared: u64,
+    uploads: Vec<Upload>,
     /// IDs of recent messages, also in order of arrival.
     ids: HashSet<String>,
     id_order: VecDeque<String>,
@@ -761,6 +791,9 @@ impl App {
             reconnect: false,
             was_connected: true,
             request: None,
+            sharing: Vec::new(),
+            shared: 0,
+            uploads: Vec::new(),
             ids: HashSet::new(),
             id_order: VecDeque::new(),
             replaying: None,
@@ -1014,6 +1047,10 @@ impl App {
     pub fn on_closed(&mut self, reason: &str) {
         self.connected = false;
         self.tags = false;
+        // The server will not answer these any more.
+        while self.allow_image(None) {
+            self.error("Disconnected before an image could be shared");
+        }
         if std::mem::take(&mut self.registered) {
             self.reclaim.get_or_insert_with(|| self.nick.clone());
         }
@@ -1527,6 +1564,9 @@ impl App {
                 let text = message.params.last().map_or("", String::as_str);
                 self.info(self.active, text);
             }
+            "UPLOAD" => {
+                self.allow_image(Some(arg(0)));
+            }
             "FAIL" if arg(0) == "SEARCH" => {
                 let text = message.params.last().map_or("", String::as_str);
                 self.error(format!("The server did not search: {text}"));
@@ -1535,6 +1575,9 @@ impl App {
             "FAIL" => {
                 if matches!(arg(0), "REGISTER" | "PASSWD") {
                     self.new_password = None;
+                }
+                if arg(0) == "UPLOAD" {
+                    self.allow_image(None);
                 }
                 self.error(message.params.last().map_or("", String::as_str));
             }
@@ -2164,6 +2207,12 @@ impl App {
         if self.absent.remove(&irc_lower(from)) {
             self.absent.insert(irc_lower(to));
         }
+        for image in &mut self.sharing {
+            // Not to whoever takes the old name.
+            if irc_eq(&image.target, from) {
+                image.target = to.into();
+            }
+        }
         for index in 1..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             let member = buffer.members.remove(&irc_lower(from));
@@ -2536,6 +2585,10 @@ impl App {
             }
             None => {
                 let before = &self.input.text[..self.input.cursor];
+                if let Some(path) = before.strip_prefix("/image ") {
+                    let start = before.len() - path.len();
+                    return self.complete_path(start, upload::matching(path));
+                }
                 let start = before.rfind(' ').map_or(0, |i| i + 1);
                 let word = irc_lower(&before[start..]);
                 if word.is_empty() {
@@ -2575,6 +2628,106 @@ impl App {
         if let Some(completion) = &self.completion {
             self.input.delete_back_to(completion.start);
             self.input.insert(&completion.candidates[completion.index]);
+        }
+    }
+
+    fn complete_path(&mut self, start: usize, candidates: Vec<String>) {
+        let Some(first) = candidates.first() else {
+            return;
+        };
+        self.input.delete_back_to(start);
+        self.input.insert(first);
+        // The next Tab looks into the only directory, or goes on to the next.
+        if candidates.len() > 1 {
+            self.completion = Some(Completion {
+                start,
+                candidates,
+                index: 0,
+            });
+        }
+    }
+
+    // --- Images -----------------------------------------------------------
+
+    /// Asks the server whether an image can be sent to it.
+    fn share(&mut self, path: &str) {
+        let buffer = self.active_buffer();
+        let problem = match buffer.kind {
+            BufferKind::Server => "Join a channel first, for example /join #lobby",
+            BufferKind::Channel if !buffer.joined => "You are not in this channel. /join to return",
+            _ if self.support.images.is_none() => "This server does not take images",
+            _ if self.support.web.is_none() => {
+                "This server takes images in its web client only. Its operator can change that with --web-url"
+            }
+            _ if self.account.is_none() => "Log in first, by starting with --account",
+            _ => "",
+        };
+        if !problem.is_empty() {
+            return self.error(problem);
+        }
+        let target = buffer.name.clone();
+        self.shared += 1;
+        self.sharing.push(Sharing {
+            id: self.shared,
+            target,
+            path: path.into(),
+            permitted: false,
+        });
+        self.send(Message::new("UPLOAD"));
+    }
+
+    /// The server has answered about the image asked about first: with a permit,
+    /// or not. Returns whether there was one.
+    fn allow_image(&mut self, permit: Option<&str>) -> bool {
+        let Some(index) = self.sharing.iter().position(|image| !image.permitted) else {
+            return false;
+        };
+        let (Some(permit), Some(web), Some(most)) =
+            (permit, &self.support.web, self.support.images)
+        else {
+            self.sharing.remove(index);
+            return true;
+        };
+        let image = &mut self.sharing[index];
+        image.permitted = true;
+        self.uploads.push(Upload {
+            id: image.id,
+            path: image.path.clone(),
+            web: web.clone(),
+            permit: permit.into(),
+            most,
+        });
+        let text = format!("Sending {}", image.path);
+        self.info(self.active, text);
+        true
+    }
+
+    /// Images to be sent to the server's web address.
+    pub fn take_uploads(&mut self) -> Vec<Upload> {
+        std::mem::take(&mut self.uploads)
+    }
+
+    /// An image has been uploaded to this address, or not for this reason.
+    pub fn on_uploaded(&mut self, id: u64, result: Result<String, String>) {
+        let Some(index) = self.sharing.iter().position(|image| image.id == id) else {
+            return;
+        };
+        let Sharing { target, path, .. } = self.sharing.remove(index);
+        let url = match result {
+            Ok(url) => url,
+            Err(reason) => return self.error(format!("Cannot share {path}: {reason}")),
+        };
+        // The user may have left meanwhile.
+        let there = self.find(&target).is_some_and(|index| {
+            let buffer = &self.buffers[index];
+            buffer.joined || buffer.kind == BufferKind::Query
+        });
+        if there && self.registered {
+            self.say(&target, &url, false, "");
+        } else {
+            self.error(format!(
+                "The image is at {url}, but was not sent to {target}"
+            ));
         }
     }
 
@@ -2851,6 +3004,7 @@ impl App {
             "/monitor" => return self.change_monitored(first, true),
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
+            "/image" if !args.is_empty() => return self.share(args),
             "/search" if !args.is_empty() => return self.search(args),
             "/color" if !after_first.is_empty() => return self.colour(first, after_first),
             "/edit" if !args.is_empty() => return self.edit(args),
@@ -3865,6 +4019,91 @@ mod tests {
         feed(&mut app, "BATCH +c soju.im/search");
         feed(&mut app, "BATCH -c");
         assert_eq!(texts(&mut app).last().unwrap(), "vic <vic> a secret lunch");
+    }
+
+    #[test]
+    fn sharing_images() {
+        let mut app = joined();
+        let problem = |app: &mut App, text: &str| {
+            assert!(enter(app, "/image a b.png").is_empty());
+            let line = last(app, app.active);
+            assert!(
+                line.kind == LineKind::Error && line.text.contains(text),
+                "{}",
+                line.text
+            );
+        };
+        problem(&mut app, "does not take images");
+        feed(&mut app, ":srv 005 me relayirc/IMAGES=5000 :are supported");
+        problem(&mut app, "web client only");
+        feed(
+            &mut app,
+            ":srv 005 me relayirc/WEB=https://a.b/?x=1 :are supported",
+        );
+        problem(&mut app, "Log in first");
+        feed(
+            &mut app,
+            ":srv 900 me me!u@h me :You are now logged in as me",
+        );
+        app.switch(0);
+        problem(&mut app, "Join a channel first");
+        app.switch(1);
+
+        assert_eq!(enter(&mut app, "/image a b.png"), ["UPLOAD"]);
+        enter(&mut app, "/msg alice");
+        assert_eq!(enter(&mut app, "/image second.png"), ["UPLOAD"]);
+        assert_eq!(enter(&mut app, "/image third.png"), ["UPLOAD"]);
+        feed(&mut app, ":srv UPLOAD permit1");
+        feed(&mut app, ":srv UPLOAD permit2");
+        feed(&mut app, ":srv FAIL UPLOAD TRY_AGAIN :Too many");
+        let uploads = app.take_uploads();
+        let about: Vec<_> = uploads.iter().map(|u| (&*u.path, &*u.permit)).collect();
+        assert_eq!(about, [("a b.png", "permit1"), ("second.png", "permit2")]);
+        assert_eq!(
+            (&*uploads[0].web, uploads[0].most),
+            ("https://a.b/?x=1", 5000)
+        );
+        assert_eq!(app.sharing.len(), 2);
+
+        // Each goes where it was meant to, whatever is on screen now.
+        feed(&mut app, ":alice!u@h NICK alicia");
+        app.on_uploaded(uploads[1].id, Ok("https://a.b/images/2".into()));
+        assert_eq!(sent(&mut app), ["PRIVMSG alicia :https://a.b/images/2"]);
+        feed(&mut app, ":op!u@h KICK #c me");
+        app.on_uploaded(uploads[0].id, Ok("https://a.b/images/1".into()));
+        assert!(sent(&mut app).is_empty());
+        assert!(last(&app, app.active).text.contains("https://a.b/images/1"));
+
+        assert_eq!(enter(&mut app, "/image x.png"), ["UPLOAD"]);
+        feed(&mut app, ":srv UPLOAD permit3");
+        let id = app.take_uploads()[0].id;
+        app.on_uploaded(id, Err("it is a cat".into()));
+        assert_eq!(
+            last(&app, app.active).text,
+            "Cannot share x.png: it is a cat"
+        );
+        enter(&mut app, "/image x.png");
+        app.on_closed("gone");
+        assert!(app.sharing.is_empty());
+        feed(&mut app, ":srv UPLOAD unasked");
+        assert!(app.take_uploads().is_empty());
+    }
+
+    #[test]
+    fn completing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        std::fs::create_dir(directory.path().join("my pictures")).unwrap();
+        for name in ["a.png", "b.jpg", "c.txt"] {
+            std::fs::write(directory.path().join("my pictures").join(name), "").unwrap();
+        }
+        let mut app = joined();
+        typed(&mut app, &format!("/image {root}/my"));
+        for expected in ["", "a.png", "b.jpg", "a.png"] {
+            key(&mut app, KeyCode::Tab);
+            let expected = format!("/image {root}/my pictures/{expected}");
+            assert_eq!(app.input.text, expected);
+        }
     }
 
     #[test]
