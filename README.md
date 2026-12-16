@@ -180,6 +180,7 @@ elsewhere, or without a mouse:
 | | |
 |---|---|
 | `/reply <nick> <text>` | Answer the latest message of someone |
+| `/devices`, `/devices remove <name>` | List your [devices that have keys](#keys-of-your-devices), or remove one |
 | `/image <file>` | Share an [image](#sharing-images); Tab completes the file name |
 | `/react <emoji> [nick]` | React to the latest message, or the latest of someone; again to take it back |
 | `/typing off`, `/typing on` | Do not let others see that you are typing; or do |
@@ -524,6 +525,19 @@ npm test
 
 Clippy is configured to reject `unwrap`, `expect`, `panic!` and `todo!` outside tests, and `unsafe`
 is forbidden.
+
+## Keys of your devices
+
+This prepares for encrypted private messages. **Nothing is encrypted with these keys yet**: the server can still
+read private messages.
+
+When you log in with the terminal client, it creates keys for this device and tells the server the public ones. The
+secret ones stay in `~/.local/share/relayirc`, or the directory given with `--data-dir`, in a file that only you can
+read. The file is not protected by a password, so whoever can read it has the keys. Do not copy it to another
+device: each makes its own.
+
+`/devices` lists your devices that have keys. If you lose one, remove it with `/devices remove` and change your
+password, as it could log in and return otherwise.
 
 ## Not included
 

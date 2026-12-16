@@ -22,6 +22,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 ratatui = "0.30"
 rpassword = "7"
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 thiserror = "2"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -37,6 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
+vodozemac = { version = "0.12", default-features = false, features = ["precomputed-tables"] }
 webpki-roots = "1"
 
 # Panicking on untrusted input is a denial of service, so the ban is enforced by

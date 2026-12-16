@@ -27,6 +27,7 @@ use crate::database;
 use crate::history::{self, History, MessageId};
 use crate::hub::Hub;
 use crate::images::{self, Images};
+use crate::keys::Keys;
 use crate::metrics::{Metrics, Transport};
 use crate::previews::Fetcher;
 use crate::registry::Registry;
@@ -62,6 +63,7 @@ pub struct Server {
     accounts: Option<(AccountStore, HashSet<String>)>,
     history: Option<(History, JoinHandle<()>, MessageId)>,
     registry: Option<(Registry, JoinHandle<()>)>,
+    keys: Option<(Keys, JoinHandle<()>)>,
     images: Option<Arc<Images>>,
     previews: Option<Fetcher>,
 }
@@ -75,6 +77,7 @@ impl Server {
             accounts: None,
             history: None,
             registry: None,
+            keys: None,
             images: None,
             previews: None,
         }
@@ -142,6 +145,7 @@ impl Server {
         self.accounts = Some((store, keys));
         // Each part has its own connection, since each has its own thread.
         self.registry = Some(Registry::start(database::open(path)?)?);
+        self.keys = Some(Keys::start(database::open(path)?)?);
         if self.config.link_previews {
             let fetcher = Fetcher::new(self.config.previews_from_anywhere)?;
             self.previews = Some(fetcher);
@@ -214,6 +218,10 @@ impl Server {
         }
         if let Some((registry, writer)) = self.registry {
             hub.use_registry(registry);
+            writers.push(writer);
+        }
+        if let Some((keys, writer)) = self.keys {
+            hub.use_keys(keys);
             writers.push(writer);
         }
         if let Some(fetcher) = self.previews {

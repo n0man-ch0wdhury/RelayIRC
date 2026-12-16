@@ -422,6 +422,8 @@ mod tests {
             alerts: vec![],
             muted: vec![],
             monitored: vec![],
+            data_dir: None,
+            address: "irc.test:6667".into(),
         };
         let mut app = App::new("irc.test", &identity);
         for line in [

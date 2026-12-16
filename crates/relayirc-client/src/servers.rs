@@ -165,10 +165,9 @@ impl Servers {
     /// account with our nickname.
     pub fn add(&mut self, place: Place, password: Option<String>) -> Result<Target> {
         let nick = self.check(&place, password.is_some())?;
-        let Address { host, port } = &place.target.address;
+        let host = &place.target.address.host;
         let name = match self.apps.iter().any(|app| app.server == *host) {
-            true if host.contains(':') => format!("[{host}]:{port}"),
-            true => format!("{host}:{port}"),
+            true => place.target.address.to_string(),
             false => host.clone(),
         };
         let identity = Identity {
@@ -178,6 +177,7 @@ impl Servers {
             }),
             private: place.is_private(),
             channels: place.channels,
+            address: place.target.address.to_string(),
             nick,
             ..self.identity.clone()
         };
@@ -306,6 +306,8 @@ mod tests {
             alerts: vec![],
             muted: vec![],
             monitored: vec![],
+            data_dir: None,
+            address: "irc.test:6667".into(),
         };
         let address = Address::parse("one.test", 6667).unwrap();
         let mut servers = Servers::new(App::new("one.test", &identity), address, identity);

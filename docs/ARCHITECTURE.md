@@ -5,8 +5,8 @@
 | Crate | Contents |
 |---|---|
 | `relayirc-proto` | `message` (parse and serialize), `codec` (framing and size limits), `names` (validation and case folding), `numerics` |
-| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `previews` (linked pages), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
-| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `upload` and `picture` (sharing images), `ui` (drawing, no state changes) |
+| `relayirc-server` | `server` (listeners, lifecycle), `session` (one connection), `hub` (all state), `channel` (channel rules), `accounts` (storage and passwords), `history` (missed messages), `database` (the SQLite file), `vault` (encryption), `registry` (server bans and registered channels), `images` (shared images), `previews` (linked pages), `keys` (public keys of devices), `network` (address ranges), `websocket` (translation to lines, proxies), `web` (the web client's files), `metrics`, `rate_limit`, `tls` |
+| `relayirc-client` | `net` (connection tasks), `link` (reconnection), `app` (state of one server, no I/O), `servers` (several of them), `upload` and `picture` (sharing images), `keys` (the secret keys of this device), `ui` (drawing, no state changes) |
 
 The server is a library with a thin `main.rs`, so tests and benchmarks run it in-process.
 

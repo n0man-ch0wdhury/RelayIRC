@@ -94,6 +94,7 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `BATCH +<name> draft/multiline <target>`, `BATCH -<name>` | A message of [several lines](#several-lines) |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
+| `KEYS <action> ...` | Publishes and gets [keys of devices](#keys) |
 | `PREVIEW <reference> <url>` | Asks what a [linked page](#link-previews) is about |
 | `UPLOAD` | Asks to upload an [image](#images) |
 | `SEARCH <attributes>` | [Finds messages](#searching) in the history |
@@ -366,6 +367,37 @@ account or the server has no more space. A permit works once, for 60 seconds, an
 the message is deleted, so are the images in it that its author has uploaded.
 
 The server stores what it gets, including what a file says about its origin. Clients should remove that.
+
+## Keys
+
+With accounts, `005` has `relayirc/KEYS`, and the server passes on public keys of devices, for encryption between
+them. They are for Olm, as implemented by [vodozemac](https://github.com/matrix-org/vodozemac). Keys (32 bytes) and
+signatures (64 bytes) are in base64 without padding. All of this requires a login.
+
+| Command | Answer | |
+|---|---|---|
+| `KEYS PUBLISH <device> <signing> <fallback> <signature>` | `KEYS COUNT <device> <n>` | Adds this device, or renews it. `device` is its Curve25519 identity key, `signing` its Ed25519 key, `n` how many one-time keys the server has |
+| `KEYS ADD <key> <signature> [<key> <signature>...]` | `KEYS ADDED <device> <n>` | Adds one-time keys for the device published on this connection, up to 50 |
+| `KEYS LIST <account>` | `KEYS DEVICE <account> <device> <signing>` for each, `KEYS END <account>` | |
+| `KEYS GET <account>` | The same, with `<key> <signature>` at the end | Also gives a key to start a conversation with each device, except the one that asks: a one-time key, or else the fallback key |
+| `KEYS REMOVE <device>` | `KEYS REMOVED <device>` | Removes one of one's own devices |
+
+The server also sends `KEYS COUNT` when a device is running out of one-time keys. An account has up to ten devices;
+another one replaces the one not seen for longest. Devices not seen for 90 days are removed.
+
+A signature is over this text, with the account in lower case as in IRC (`{}|^` for `[]\~`):
+
+```text
+relayirc key 1
+<account>
+<device>
+<key>
+```
+
+Clients must check the signatures, because the server does not. They do not show that a device belongs to a person:
+a dishonest server could make up a device. Only comparing keys in another way can rule that out.
+
+`FAIL KEYS` comes with `ACCOUNT_REQUIRED`, `INVALID_PARAMS` or `UNKNOWN_DEVICE`.
 
 ## Link previews
 

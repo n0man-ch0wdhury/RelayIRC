@@ -2,6 +2,7 @@
 
 mod app;
 mod format;
+mod keys;
 mod link;
 mod net;
 mod picture;
@@ -86,6 +87,10 @@ struct Args {
     /// Do not let others see that you are typing
     #[arg(long)]
     no_typing: bool,
+
+    /// Where to keep the keys of this device [default: ~/.local/share/relayirc]
+    #[arg(long, value_name = "DIRECTORY")]
+    data_dir: Option<PathBuf>,
 
     /// Connect with TLS
     #[arg(long)]
@@ -185,6 +190,8 @@ async fn main() -> Result<()> {
         alerts: args.alerts,
         muted: args.muted,
         monitored: args.monitored,
+        data_dir: args.data_dir.or_else(keys::default_directory),
+        address: target.address.to_string(),
     };
     let mut app = App::new(&target.address.host, &identity);
     app.bell = args.bell;

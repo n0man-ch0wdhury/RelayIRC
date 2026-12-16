@@ -16,7 +16,7 @@ const MAX_BATCH: usize = 500;
 
 /// Each entry upgrades the schema by one version. Entries are never edited once
 /// released, only added.
-const MIGRATIONS: [&str; 10] = [
+const MIGRATIONS: [&str; 11] = [
     "CREATE TABLE accounts (
         key           TEXT PRIMARY KEY, -- case-folded name
         name          TEXT NOT NULL,
@@ -107,6 +107,23 @@ const MIGRATIONS: [&str; 10] = [
         size    INTEGER NOT NULL, -- bytes
         expires INTEGER NOT NULL, -- Unix seconds
         content BLOB NOT NULL     -- encrypted
+    ) STRICT;",
+    // Public keys only. Accounts are case-folded names.
+    "CREATE TABLE devices (
+        account   TEXT NOT NULL,
+        device    TEXT NOT NULL,    -- its identity key
+        signing   TEXT NOT NULL,
+        fallback  TEXT NOT NULL,
+        signature TEXT NOT NULL,    -- of the fallback key
+        used      INTEGER NOT NULL, -- Unix seconds
+        PRIMARY KEY (account, device)
+    ) STRICT;
+    CREATE TABLE one_time_keys (
+        account   TEXT NOT NULL,
+        device    TEXT NOT NULL,
+        key       TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        PRIMARY KEY (account, device, key)
     ) STRICT;",
 ];
 
