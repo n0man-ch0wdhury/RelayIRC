@@ -1,6 +1,8 @@
 //! Client state and behaviour, with no I/O: messages and keys go in, and
 //! messages to send come out through [`App::take_outgoing`].
 
+mod encryption;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -59,7 +61,7 @@ const WANTED_CAPS: [&str; 14] = [
     MULTILINE,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 45] = [
+const COMMANDS: [(&str, &str, &str); 46] = [
     (
         "/bell",
         "<on|off>",
@@ -93,6 +95,11 @@ const COMMANDS: [(&str, &str, &str); 45] = [
         "leave this server and close its conversations",
     ),
     ("/edit", "<text>", "change your latest message"),
+    (
+        "/encrypt",
+        "[off]",
+        "hide what you write in this private conversation from the server",
+    ),
     (
         "/fold",
         "",
@@ -733,6 +740,7 @@ pub struct App {
     keys_offered: bool,
     /// One-time keys made during this connection.
     new_keys: usize,
+    encryption: encryption::Encryption,
     /// Names of our devices, as far as they have been listed.
     devices: Vec<String>,
     /// IDs of recent messages, also in order of arrival.
@@ -839,6 +847,7 @@ impl App {
             device: None,
             keys_offered: false,
             new_keys: 0,
+            encryption: encryption::Encryption::default(),
             devices: Vec::new(),
             ids: HashSet::new(),
             id_order: VecDeque::new(),
@@ -1097,6 +1106,7 @@ impl App {
         while self.allow_image(None) {
             self.error("Disconnected before an image could be shared");
         }
+        self.stop_encrypting();
         if std::mem::take(&mut self.registered) {
             self.reclaim.get_or_insert_with(|| self.nick.clone());
         }
@@ -1613,6 +1623,15 @@ impl App {
                 self.info(self.active, text);
             }
             "KEYS" => self.on_keys(message),
+            "ENCRYPTED" => self.on_encrypted(message),
+            "FAIL" if arg(0) == "ENCRYPTED" => {
+                let text = message.params.last().map_or("", String::as_str);
+                self.on_encrypted_refused(arg(1), arg(2), text);
+            }
+            "FAIL" if arg(0) == "KEYS" && matches!(arg(2), "LIST" | "GET") => {
+                let text = message.params.last().map_or("", String::as_str);
+                self.on_keys_refused(text);
+            }
             "UPLOAD" => {
                 self.allow_image(Some(arg(0)));
             }
@@ -1842,6 +1861,12 @@ impl App {
             live,
         };
         self.show_text(index, &incoming);
+        let private = !target.starts_with(['#', '&']) && !notice && live;
+        let other = if is_me { target } else { &from };
+        if private && self.device.is_some() && self.must_encrypt(other) {
+            let text = "The message above was not encrypted. The server could read or change it";
+            self.note(index, LineKind::Error, text);
+        }
     }
 
     /// Gives a message a new text. False if it is not here.
@@ -2080,7 +2105,9 @@ impl App {
                 return self.error("This cannot be searched for");
             }
         }
-        if self.searches && self.account.is_some() && kept {
+        // The server must not learn the words either.
+        let secret = !everywhere && self.must_encrypt(&self.active_buffer().name);
+        if self.searches && self.account.is_some() && kept && !secret {
             self.send(Message::new("SEARCH").param(attributes));
         } else {
             self.show_found();
@@ -2256,7 +2283,12 @@ impl App {
         if self.absent.remove(&irc_lower(from)) {
             self.absent.insert(irc_lower(to));
         }
-        for image in &mut self.sharing {
+        // These stay with the account, whatever name it uses.
+        let encrypted = !is_me && self.must_encrypt(from);
+        if encrypted && let Some(index) = self.find(from) {
+            self.event(index, format!("{text}. This conversation stays here"));
+        }
+        for image in self.sharing.iter_mut().filter(|_| !encrypted) {
             // Not to whoever takes the old name.
             if irc_eq(&image.target, from) {
                 image.target = to.into();
@@ -2265,7 +2297,8 @@ impl App {
         for index in 1..self.buffers.len() {
             let buffer = &mut self.buffers[index];
             let member = buffer.members.remove(&irc_lower(from));
-            let conversation = buffer.kind == BufferKind::Query && irc_eq(&buffer.name, from);
+            let conversation =
+                buffer.kind == BufferKind::Query && irc_eq(&buffer.name, from) && !encrypted;
             if conversation {
                 buffer.name = to.into();
                 if self.muted.remove(&irc_lower(from)).is_some() {
@@ -2763,8 +2796,8 @@ impl App {
                     }
                 }
             }
-            "DEVICE" if self.is_own_account(arg(1)) => self.devices.push(arg(2).into()),
-            "END" if self.is_own_account(arg(1)) => self.show_devices(),
+            "DEVICE" => self.on_listed(message),
+            "END" => self.on_list_end(),
             "REMOVED" => {
                 let text = format!(
                     "Removed {}. If someone else has it, change your password too, or it can return",
@@ -2785,9 +2818,8 @@ impl App {
             _ if !self.support.keys => self.error("This server does not pass on keys"),
             None => self.error("Log in first, by starting with --account"),
             Some(account) => {
-                let list = Message::new("KEYS").param("LIST").param(account);
-                self.devices.clear();
-                self.send(list);
+                let account = account.clone();
+                self.ask_for_own_devices(&account);
             }
         }
     }
@@ -2847,6 +2879,10 @@ impl App {
             permitted: false,
         });
         self.send(Message::new("UPLOAD"));
+        if self.must_encrypt(&self.active_buffer().name) {
+            let text = "The link is sent encrypted, but the server stores the image and can see it";
+            self.info(self.active, text);
+        }
     }
 
     /// The server has answered about the image asked about first: with a permit,
@@ -2909,6 +2945,7 @@ impl App {
     fn submit(&mut self) {
         let text = std::mem::take(&mut self.input).text;
         self.browsing = None;
+        self.returned = false;
         if text.trim().is_empty() {
             return;
         }
@@ -3177,6 +3214,7 @@ impl App {
             "/monitor" => return self.change_monitored(first, true),
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
+            "/encrypt" => return self.encrypt(args),
             "/devices" if args.is_empty() => return self.list_devices(),
             "/devices" if first == "remove" && !after_first.is_empty() => {
                 return self.remove_device(after_first);
@@ -3256,6 +3294,7 @@ impl App {
     /// Sends text, divided into messages that the server can relay. `reply` is
     /// the ID of the message to answer, if any.
     fn say(&mut self, target: &str, text: &str, action: bool, mut reply: &str) {
+        let encrypted = self.must_encrypt(target);
         let flat;
         let text = if action {
             flat = text.replace('\n', " ");
@@ -3263,6 +3302,9 @@ impl App {
         } else {
             trim_lines(text)
         };
+        if encrypted {
+            return self.say_encrypted(target, text, action, reply);
+        }
         let messages = if self.multiline.is_some() && !action {
             vec![text.to_owned()]
         } else {
@@ -3323,6 +3365,10 @@ impl App {
     /// Sends a text as one message. If it is too long for that, the user gets
     /// it back, and the answer is false.
     fn post(&mut self, target: &str, text: &str, action: bool, tag: Option<Tag>) -> bool {
+        if self.must_encrypt(target) {
+            self.error("Encrypted messages cannot be changed. /delete it and write it again");
+            return false;
+        }
         let room = self.room(target, action);
         let mut lines = Vec::new();
         for mut line in text.split('\n') {
@@ -3545,7 +3591,7 @@ mod tests {
         app
     }
 
-    fn feed(app: &mut App, line: &str) {
+    pub(super) fn feed(app: &mut App, line: &str) {
         app.on_message(&Message::parse(line).unwrap());
     }
 
@@ -3568,20 +3614,20 @@ mod tests {
     }
 
     /// Types a line, presses Enter, and returns what was sent.
-    fn enter(app: &mut App, text: &str) -> Vec<String> {
+    pub(super) fn enter(app: &mut App, text: &str) -> Vec<String> {
         typed(app, text);
         key(app, KeyCode::Enter);
         sent(app)
     }
 
-    fn sent(app: &mut App) -> Vec<String> {
+    pub(super) fn sent(app: &mut App) -> Vec<String> {
         app.take_outgoing()
             .iter()
             .map(|m| m.encode().unwrap().trim_end().to_owned())
             .collect()
     }
 
-    fn last(app: &App, index: usize) -> &Line {
+    pub(super) fn last(app: &App, index: usize) -> &Line {
         app.buffers[index].lines.back().unwrap()
     }
 

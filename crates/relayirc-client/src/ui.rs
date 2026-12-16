@@ -85,7 +85,7 @@ pub fn draw(frame: &mut Frame, apps: &[App], shown: usize) {
     if members > 0 {
         draw_members(frame, app, right);
     }
-    draw_title(frame, buffer, title);
+    draw_title(frame, buffer, app.is_encrypted(buffer), title);
     draw_messages(frame, buffer, messages);
     draw_status(frame, apps, shown, status);
     draw_input(frame, app, input);
@@ -168,8 +168,10 @@ fn draw_members(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(rows), inner);
 }
 
-fn draw_title(frame: &mut Frame, buffer: &Buffer, area: Rect) {
-    let title = if buffer.topic.is_empty() {
+fn draw_title(frame: &mut Frame, buffer: &Buffer, encrypted: bool, area: Rect) {
+    let title = if encrypted {
+        format!(" {} | encrypted", buffer.name)
+    } else if buffer.topic.is_empty() {
         format!(" {}", buffer.name)
     } else {
         format!(" {} | {}", buffer.name, buffer.topic)
