@@ -12,6 +12,7 @@ mod changes;
 mod channels;
 mod devices;
 mod history;
+mod keys;
 mod label;
 mod messaging;
 mod monitor;
@@ -24,6 +25,8 @@ mod private;
 mod queries;
 mod registration;
 mod search;
+
+pub use devices::MAX_DEVICES;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -314,6 +317,8 @@ struct Client {
     /// When the client last gave its current password, to set a new one.
     password_confirmed: Option<Instant>,
     caps: Caps,
+    /// The device whose keys this client has published.
+    device: Option<String>,
     /// A message of several lines that is not complete yet.
     incoming: Option<multiline::Incoming>,
     tags_enabled: Arc<AtomicBool>,
@@ -349,6 +354,7 @@ impl Client {
             failed_logins: 0,
             password_confirmed: None,
             caps: Caps::default(),
+            device: None,
             incoming: None,
             tags_enabled: new.tags_enabled,
             confirmed: 0,
@@ -537,6 +543,8 @@ pub struct Hub {
     history: Option<History>,
     /// `None` without a database, as is `history`.
     registry: Option<Registry>,
+    /// `None` if the server runs without a database.
+    keys: Option<crate::keys::Keys>,
     /// `None` if images cannot be shared.
     images: Option<Arc<Images>>,
     /// `None` unless people can ask about links.
@@ -570,6 +578,7 @@ impl Hub {
             accounts,
             history: None,
             registry: None,
+            keys: None,
             last_message: 0,
             images: None,
             previews: None,
@@ -605,6 +614,7 @@ impl Hub {
                     self.forget_sent();
                     self.sweep_history();
                     self.sweep_registry();
+                    self.sweep_keys(Utc::now().timestamp());
                 }
                 _ = receipts.tick() => self.request_receipts(),
                 event = events.recv() => match event {
@@ -708,6 +718,7 @@ impl Hub {
             "WHOIS" => self.whois(id, args),
             "CHATHISTORY" => self.chathistory(id, args),
             "SEARCH" => self.search(id, args),
+            "KEYS" if self.keys.is_some() => self.keys_command(id, args),
             "PREVIEW" if self.previews.is_some() => self.preview(id, args),
             "UPLOAD" if self.images.is_some() => self.permit_upload(id),
             "USERHOST" => self.userhost(id, args),

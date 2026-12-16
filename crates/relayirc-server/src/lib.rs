@@ -8,6 +8,7 @@ pub mod database;
 pub mod history;
 pub mod hub;
 pub mod images;
+pub mod keys;
 pub mod metrics;
 pub mod network;
 pub mod previews;

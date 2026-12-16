@@ -381,6 +381,7 @@ impl Hub {
                         .filter_map(|_| self.config.web_url.as_ref())
                         .map(|url| format!("relayirc/WEB={url}")),
                 )
+                .chain(self.keys.iter().map(|_| "relayirc/KEYS".into()))
                 .chain(self.previews.iter().map(|_| "relayirc/PREVIEWS".into()))
                 .collect(),
         ] {

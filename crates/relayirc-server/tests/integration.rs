@@ -3907,6 +3907,107 @@ async fn link_previews() {
     assert_eq!(alice.ask("PREVIEW x http://a.b").await.command, "421");
 }
 
+// --- Keys -------------------------------------------------------------------
+
+fn fake_key(name: &str) -> String {
+    format!("{name:A<43}")
+}
+
+fn fake_signed(name: &str) -> String {
+    format!("{} {}", fake_key(name), "s".repeat(86))
+}
+
+impl Client {
+    async fn keys(&mut self, command: &str) -> Vec<String> {
+        self.send(&format!("KEYS {command}")).await;
+        let mut lines = Vec::new();
+        loop {
+            let message = self.until("KEYS").await;
+            if message.params[0] == "END" {
+                return lines;
+            }
+            let names = message.params[1..].iter();
+            let names: Vec<&str> = names.map(|p| p.trim_end_matches('A')).collect();
+            lines.push(names.join(" "));
+        }
+    }
+}
+
+#[tokio::test]
+async fn keys_of_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut guest = Client::register(&server, "guest").await;
+    assert_eq!(
+        guest.ask("KEYS LIST alice").await.params[1],
+        "ACCOUNT_REQUIRED"
+    );
+    let mut alice = Client::create_account(&server, "Alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    let early = alice.ask(&format!("KEYS ADD {}", fake_signed("x"))).await;
+    assert_eq!(early.params[1], "UNKNOWN_DEVICE");
+    for wrong in [
+        "PUBLISH a b c d".to_owned(),
+        "ADD x".into(),
+        "ADD".into(),
+        "GET".into(),
+        "WHAT".into(),
+    ] {
+        let answer = alice.ask(&format!("KEYS {wrong}")).await;
+        assert_eq!(answer.params[1], "INVALID_PARAMS", "{wrong}");
+    }
+    let publish = |name: &str| {
+        let fallback = fake_signed("fallback");
+        format!(
+            "KEYS PUBLISH {} {} {fallback}",
+            fake_key(name),
+            fake_key("sign")
+        )
+    };
+    let count = alice.ask(&publish("laptop")).await;
+    assert_eq!(count.params, ["COUNT", &fake_key("laptop"), "0"]);
+    let two = format!("KEYS ADD {} {}", fake_signed("one"), fake_signed("two"));
+    let added = alice.ask(&two).await;
+    assert_eq!(added.params, ["ADDED", &fake_key("laptop"), "2"]);
+
+    assert_eq!(bob.keys("LIST alice").await, ["alice laptop sign"]);
+    let signature = "s".repeat(86);
+    for key in ["one", "two", "fallback", "fallback"] {
+        let expected = format!("alice laptop sign {key} {signature}");
+        assert_eq!(bob.keys("GET alice").await, [expected]);
+    }
+    assert_eq!(
+        alice.until("KEYS").await.params[2],
+        "0",
+        "told to send more"
+    );
+    assert!(bob.keys("GET nobody").await.is_empty());
+
+    // A device does not get keys to talk to itself.
+    let mut phone = log_in(&server, "Alice").await;
+    phone.send(&publish("phone")).await;
+    phone.until("KEYS").await;
+    let others = phone.keys("GET alice").await;
+    assert!(
+        others.len() == 1 && others[0].starts_with("alice laptop"),
+        "{others:?}"
+    );
+    bob.send(&format!("KEYS REMOVE {}", fake_key("laptop")))
+        .await;
+    assert_eq!(bob.until("FAIL").await.params[1], "UNKNOWN_DEVICE");
+    phone
+        .send(&format!("KEYS REMOVE {}", fake_key("laptop")))
+        .await;
+    assert_eq!(phone.until("KEYS").await.params[0], "REMOVED");
+    assert_eq!(bob.keys("LIST alice").await, ["alice phone sign"]);
+
+    server.shutdown.cancel();
+    server.task.await.unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut bob = log_in(&server, "bob").await;
+    assert_eq!(bob.keys("LIST alice").await, ["alice phone sign"]);
+}
+
 // --- Metrics ------------------------------------------------------------------
 
 #[tokio::test]
