@@ -132,6 +132,19 @@ parser only looks for titles and descriptions, and never fails on garbage. The r
 The hub remembers answers, and lets everyone who asks about the same page wait for a single request. The web
 client asks for one link at a time, and only when it is in view.
 
+### Encrypted messages
+
+The cryptography is that of [vodozemac](https://github.com/matrix-org/vodozemac), as used by Matrix. `keys` in the
+client wraps it and keeps its state in a file, and `app/encryption` decides what is sent and shown.
+
+- The state is saved before anything encrypted with it is sent, because a key used for two messages would reveal
+  something about both. A lock keeps a second client from using the same state.
+- `must_encrypt` guards all ways to send text to a person. It is true from the moment that the user asks for
+  encryption, while the keys are still on their way, and when the keys cannot be used at all.
+- A conversation is with an account, not with a nickname, so it does not follow when someone changes theirs.
+- The server compares the devices addressed with those it knows. Otherwise a new device would miss messages without
+  anyone noticing. Clients announce new devices, as a dishonest server could add one to read along.
+
 ## Metrics
 
 Counters are atomics that any task may raise; the hub updates the gauges after each event. A request only

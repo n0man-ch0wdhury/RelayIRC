@@ -181,6 +181,7 @@ elsewhere, or without a mouse:
 |---|---|
 | `/reply <nick> <text>` | Answer the latest message of someone |
 | `/devices`, `/devices remove <name>` | List your [devices that have keys](#keys-of-your-devices), or remove one |
+| `/encrypt`, `/encrypt off` | [Encrypt](#encrypted-private-messages) what you write in this private conversation, or no longer |
 | `/image <file>` | Share an [image](#sharing-images); Tab completes the file name |
 | `/react <emoji> [nick]` | React to the latest message, or the latest of someone; again to take it back |
 | `/typing off`, `/typing on` | Do not let others see that you are typing; or do |
@@ -526,22 +527,40 @@ npm test
 Clippy is configured to reject `unwrap`, `expect`, `panic!` and `todo!` outside tests, and `unsafe`
 is forbidden.
 
-## Keys of your devices
+## Encrypted private messages
 
-This prepares for encrypted private messages. **Nothing is encrypted with these keys yet**: the server can still
-read private messages.
+In the terminal client, open a private conversation and enter `/encrypt`. From then on, the server passes on what
+you both write there without being able to read it. Both of you need an account and RelayIRC's terminal client.
+
+> **Not finished.** You cannot check yet whether the keys you get really belong to the other person. So this keeps
+> messages from someone who reads the server's traffic or database, but **not from a server that actively
+> cheats**. Nobody independent has reviewed it either. Do not rely on it where much is at stake.
+
+- Encryption is off until one of you turns it on. It then also turns on for the other person, who could
+  otherwise give away in an answer what you wrote.
+- It stays on after a restart. If a message cannot be encrypted, it is not sent, and you get its text back.
+  `/encrypt off` turns it off again on your device.
+- You are told if someone has a new device that can read along, and if a message arrives that was not encrypted.
+- The other person has to be online: the server does not store these messages. `/search` finds them only in what
+  the client still shows, and they cannot be changed, only deleted.
+- The web client and other IRC clients show a notice in place of the message.
+
+The server still sees who writes to whom and when, roughly how much, reactions, and that someone is typing. It can
+also see [images](#sharing-images) that you share, as only the link is encrypted. Channels are not encrypted.
+
+### Keys of your devices
 
 When you log in with the terminal client, it creates keys for this device and tells the server the public ones. The
 secret ones stay in `~/.local/share/relayirc`, or the directory given with `--data-dir`, in a file that only you can
 read. The file is not protected by a password, so whoever can read it has the keys. Do not copy it to another
-device: each makes its own.
+device: each makes its own. Only one client at a time can use it.
 
 `/devices` lists your devices that have keys. If you lose one, remove it with `/devices remove` and change your
 password, as it could log in and return otherwise.
 
 ## Not included
 
-Server-to-server links, and end-to-end encryption.
+Server-to-server links, and end-to-end encryption of channels.
 
 ## License
 

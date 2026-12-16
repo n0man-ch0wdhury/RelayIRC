@@ -94,6 +94,7 @@ of `[]\~`.
 | `NOTICE <target[,target]> <text>` | Never answered with an error |
 | `BATCH +<name> draft/multiline <target>`, `BATCH -<name>` | A message of [several lines](#several-lines) |
 | `REDACT <target> <msgid> [reason]` | [Deletes a message](#editing-and-deleting). The reason has up to 200 bytes |
+| `ENCRYPTED <action> ...` | Sends a [message that the server cannot read](#encrypted-messages) |
 | `KEYS <action> ...` | Publishes and gets [keys of devices](#keys) |
 | `PREVIEW <reference> <url>` | Asks what a [linked page](#link-previews) is about |
 | `UPLOAD` | Asks to upload an [image](#images) |
@@ -398,6 +399,51 @@ Clients must check the signatures, because the server does not. They do not show
 a dishonest server could make up a device. Only comparing keys in another way can rule that out.
 
 `FAIL KEYS` comes with `ACCOUNT_REQUIRED`, `INVALID_PARAMS` or `UNKNOWN_DEVICE`.
+
+## Encrypted messages
+
+A message is sent as a copy for each device of both accounts, except the one that sends it. Copies are divided
+into parts, and leave together:
+
+```text
+C: ENCRYPTED PART <device> <part>
+C: ENCRYPTED PART <device> <part>
+C: ENCRYPTED SEND <reference> <account>
+S: :irc.relayirc.local ENCRYPTED SENT <reference> <msgid>
+```
+
+Each device receives only its own copy, in parts that may be divided differently. The last line has the usual tags:
+
+```text
+S: :irc.relayirc.local ENCRYPTED PART <part>
+S: @msgid=1767268860000000 :alice!~alice@host ENCRYPTED MESSAGE <to> <from> <device>
+```
+
+`to` and `from` are accounts, and `device` is the one that has sent it. Parts count as a fifth of a message for the rate
+limit. Connections that have not published keys get a `PRIVMSG` with a notice instead. `REDACT` works as usual.
+
+`FAIL ENCRYPTED <code> <reference>` means that nobody got the message:
+
+| Code | |
+|---|---|
+| `DEVICES_CHANGED` | A device was left out or does not exist. Get the keys again and repeat |
+| `NO_DEVICES` | The account has no device with keys |
+| `OFFLINE` | Nobody is logged in to the account. These messages are not stored |
+| `TOO_LONG` | A copy is longer than 12000 characters |
+| `ACCOUNT_REQUIRED`, `UNKNOWN_DEVICE`, `INVALID_PARAMS` | Log in, or publish the keys of this device first; or a mistake |
+
+A copy is the type of the Olm message (`0` or `1`), followed by the message in base64 without padding. Sessions are
+of version 1. Inside is a JSON object, followed by spaces up to a multiple of 64 bytes:
+
+| Field | |
+|---|---|
+| `from`, `to` | Accounts, in lower case as above |
+| `device` | The device that this copy is for |
+| `text` | As in a `PRIVMSG`, with formatting codes and line breaks |
+| `reply` | The `msgid` of the message that this one answers, or empty |
+
+Clients must check that `from`, `to` and `device` are what the server says, and must not keep anything of a message
+where they are not.
 
 ## Link previews
 
