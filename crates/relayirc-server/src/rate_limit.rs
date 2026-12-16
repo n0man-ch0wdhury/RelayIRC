@@ -28,9 +28,14 @@ impl TokenBucket {
     /// on it. The caller is expected to wait, so the debt never exceeds one
     /// message.
     pub fn take(&mut self, now: Instant) -> Duration {
+        self.take_part(now, 1.0)
+    }
+
+    /// The same for a fraction of a token.
+    pub fn take_part(&mut self, now: Instant, tokens: f64) -> Duration {
         let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
         self.updated = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst) - 1.0;
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst) - tokens;
         Duration::from_secs_f64((-self.tokens).max(0.0) / self.rate)
     }
 }

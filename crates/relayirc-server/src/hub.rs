@@ -11,6 +11,7 @@ mod accounts;
 mod changes;
 mod channels;
 mod devices;
+mod encrypted;
 mod history;
 mod keys;
 mod label;
@@ -319,6 +320,8 @@ struct Client {
     caps: Caps,
     /// The device whose keys this client has published.
     device: Option<String>,
+    /// An encrypted message that is not complete yet.
+    copies: encrypted::Copies,
     /// A message of several lines that is not complete yet.
     incoming: Option<multiline::Incoming>,
     tags_enabled: Arc<AtomicBool>,
@@ -355,6 +358,7 @@ impl Client {
             password_confirmed: None,
             caps: Caps::default(),
             device: None,
+            copies: encrypted::Copies::default(),
             incoming: None,
             tags_enabled: new.tags_enabled,
             confirmed: 0,
@@ -718,6 +722,7 @@ impl Hub {
             "WHOIS" => self.whois(id, args),
             "CHATHISTORY" => self.chathistory(id, args),
             "SEARCH" => self.search(id, args),
+            "ENCRYPTED" if self.keys.is_some() => self.encrypted(id, args),
             "KEYS" if self.keys.is_some() => self.keys_command(id, args),
             "PREVIEW" if self.previews.is_some() => self.preview(id, args),
             "UPLOAD" if self.images.is_some() => self.permit_upload(id),

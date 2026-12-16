@@ -25,6 +25,8 @@ use crate::rate_limit::TokenBucket;
 
 /// Upper bound on bytes moved from the SendQ into the socket write buffer.
 const WRITE_BATCH: usize = 16 * 1024;
+/// What a part of an encrypted message counts for, in messages.
+const ENCRYPTED_PART: f64 = 0.2;
 
 /// The hub's instruction to end a connection.
 #[derive(Debug, Clone)]
@@ -166,7 +168,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
 
         // Over the limit, stop reading rather than discard: TCP pushes back on
         // the sender and nothing is lost.
-        let delay = bucket.take(last_heard);
+        let delay = match &frame {
+            // A single message takes many of these, several for each device.
+            Frame::Line(line) if line.starts_with(b"ENCRYPTED PART ") => {
+                bucket.take_part(last_heard, ENCRYPTED_PART)
+            }
+            _ => bucket.take(last_heard),
+        };
         if !delay.is_zero() {
             metrics.throttled.add(1);
             tokio::select! {

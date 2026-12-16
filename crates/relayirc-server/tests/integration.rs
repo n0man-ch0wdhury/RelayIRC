@@ -4008,6 +4008,88 @@ async fn keys_of_devices() {
     assert_eq!(bob.keys("LIST alice").await, ["alice phone sign"]);
 }
 
+#[tokio::test]
+async fn encrypted_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_accounts(&dir).await;
+    let mut alice = Client::create_account(&server, "Alice").await;
+    let mut bob = Client::create_account(&server, "bob").await;
+    let mut laptop = log_in(&server, "Alice").await;
+    let mut web = log_in(&server, "bob").await;
+    let publish = async |client: &mut Client, name: &str| {
+        let fallback = fake_signed("fallback");
+        let keys = format!("{} {} {fallback}", fake_key(name), fake_key("sign"));
+        client.send(&format!("KEYS PUBLISH {keys}")).await;
+        client.until("KEYS").await;
+    };
+    let part = |device: &str, text: &str| format!("ENCRYPTED PART {} {text}", fake_key(device));
+    let refusal = async |client: &mut Client| {
+        client.send("ENCRYPTED SEND r Bob").await;
+        let fail = client.until("FAIL").await;
+        assert_eq!(fail.params[2], "r");
+        fail.params[1].clone()
+    };
+    assert_eq!(refusal(&mut alice).await, "UNKNOWN_DEVICE");
+    publish(&mut alice, "a").await;
+    assert_eq!(refusal(&mut alice).await, "NO_DEVICES");
+    publish(&mut laptop, "l").await;
+    publish(&mut bob, "b").await;
+
+    // Every device has to get a copy, and nobody else.
+    alice.send(&part("b", "x")).await;
+    assert_eq!(refusal(&mut alice).await, "DEVICES_CHANGED");
+    for device in ["b", "l", "other"] {
+        alice.send(&part(device, "x")).await;
+    }
+    assert_eq!(refusal(&mut alice).await, "DEVICES_CHANGED");
+    for _ in 0..40 {
+        alice.send(&part("b", &"x".repeat(400))).await;
+    }
+    assert_eq!(refusal(&mut alice).await, "TOO_LONG");
+
+    let long = "0123456789".repeat(40);
+    alice.send(&part("b", &long)).await;
+    alice.send(&part("l", "forlaptop")).await;
+    alice.send(&part("b", "end")).await;
+    alice.send("ENCRYPTED SEND r1 BOB").await;
+    let sent = alice.until("ENCRYPTED").await;
+    assert_eq!(sent.params[..2], ["SENT", "r1"]);
+    let receive = async |client: &mut Client| {
+        let mut copy = String::new();
+        loop {
+            let message = client.until("ENCRYPTED").await;
+            if message.params[0] == "MESSAGE" {
+                assert_eq!(message.params[1..], ["bob", "Alice", &fake_key("a")]);
+                assert_eq!(nick_of(&message), "Alice");
+                return copy;
+            }
+            copy.push_str(&message.params[1]);
+        }
+    };
+    assert_eq!(receive(&mut bob).await, long + "end");
+    assert_eq!(receive(&mut laptop).await, "forlaptop");
+    let notice = web.until("PRIVMSG").await;
+    assert!(notice.params[1].starts_with("(Encrypted message."));
+
+    // It can be deleted like any other.
+    alice.send("CAP REQ draft/message-redaction").await;
+    alice.send(&format!("REDACT bob {}", sent.params[2])).await;
+    alice.send("ENCRYPTED WHAT").await;
+    assert_eq!(
+        alice.until("FAIL").await.params[..2],
+        ["ENCRYPTED", "INVALID_PARAMS"]
+    );
+
+    bob.send("QUIT").await;
+    web.send("QUIT").await;
+    alice.send("MONITOR + bob").await;
+    while alice.until("731").await.params[1] != "bob" {}
+    for device in ["b", "l"] {
+        alice.send(&part(device, "x")).await;
+    }
+    assert_eq!(refusal(&mut alice).await, "OFFLINE");
+}
+
 // --- Metrics ------------------------------------------------------------------
 
 #[tokio::test]
