@@ -2,6 +2,7 @@
 //! messages to send come out through [`App::take_outgoing`].
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -13,6 +14,7 @@ use relayirc_proto::{Message, Tag, irc_eq, irc_lower, is_valid_nick, truncate_ut
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use crate::format::{self, Span};
+use crate::keys;
 use crate::presence::Presence;
 use crate::upload::{self, Upload};
 
@@ -28,6 +30,14 @@ const TYPING_EVERY: Duration = Duration::from_secs(3);
 const QUOTE_LEN: usize = 30;
 /// Messages shown by `/search`.
 const MAX_FOUND: usize = 20;
+/// One-time keys for the server to give out: how many it should have, and when
+/// to send more.
+const ONE_TIME_KEYS: usize = 20;
+const FEW_KEYS: usize = 10;
+/// Sent in one line.
+const KEYS_PER_LINE: usize = 3;
+/// Made during one connection, in case the server asks for ever more.
+const MAX_NEW_KEYS: usize = 2000;
 const SEARCH: &str = "soju.im/search";
 /// Messages of several lines, and the mark of lines that continue others.
 const MULTILINE: &str = "draft/multiline";
@@ -49,7 +59,7 @@ const WANTED_CAPS: [&str; 14] = [
     MULTILINE,
 ];
 /// Command, usage and summary, for `/help` and completion.
-const COMMANDS: [(&str, &str, &str); 44] = [
+const COMMANDS: [(&str, &str, &str); 45] = [
     (
         "/bell",
         "<on|off>",
@@ -71,6 +81,11 @@ const COMMANDS: [(&str, &str, &str); 44] = [
         "/delete",
         "[nick]",
         "delete your latest message, or as an operator that of someone else",
+    ),
+    (
+        "/devices",
+        "[remove <name>]",
+        "list your devices that can read encrypted messages, or remove one",
     ),
     (
         "/disconnect",
@@ -432,6 +447,8 @@ struct Support {
     /// Channel mode letters that take one only when set.
     set_param: String,
     monitor: bool,
+    /// The server passes on the keys of devices.
+    keys: bool,
     /// Bytes in an image, if the server takes images.
     images: Option<usize>,
     /// Where its web client is, to send them to.
@@ -445,6 +462,7 @@ impl Default for Support {
             always_param: "bk".into(),
             set_param: "l".into(),
             monitor: false,
+            keys: false,
             images: None,
             web: None,
         }
@@ -460,6 +478,8 @@ impl Support {
             self.status = letters.chars().zip(symbols.chars()).collect();
         } else if token.starts_with("MONITOR") {
             self.monitor = true;
+        } else if token == "relayirc/KEYS" {
+            self.keys = true;
         } else if let Some(most) = token.strip_prefix("relayirc/IMAGES=") {
             self.images = most.parse().ok();
         } else if let Some(url) = token.strip_prefix("relayirc/WEB=") {
@@ -593,6 +613,11 @@ fn action(body: &str) -> Option<&str> {
     Some(text.trim_end_matches('\u{1}'))
 }
 
+/// Enough of a device's name to tell it from the user's others.
+fn short_name(device: &str) -> &str {
+    truncate_utf8(device, 8)
+}
+
 /// The start of a message, to show what another one is about.
 fn shorten(text: &str) -> String {
     let start: String = text.graphemes(true).take(QUOTE_LEN).collect();
@@ -621,6 +646,10 @@ pub struct Identity {
     pub muted: Vec<String>,
     /// Nicknames of people to be told about when they come and go.
     pub monitored: Vec<String>,
+    /// Where to keep keys, if anywhere.
+    pub data_dir: Option<PathBuf>,
+    /// Of the server, with its port.
+    pub address: String,
 }
 
 /// An image that is being shared.
@@ -695,6 +724,17 @@ pub struct App {
     sharing: Vec<Sharing>,
     shared: u64,
     uploads: Vec<Upload>,
+    /// Where keys are kept, if anywhere, and the address they are for.
+    data_dir: Option<PathBuf>,
+    address: String,
+    /// The keys of this device, once logged in.
+    device: Option<keys::Device>,
+    /// The server has been told about them, or they cannot be used.
+    keys_offered: bool,
+    /// One-time keys made during this connection.
+    new_keys: usize,
+    /// Names of our devices, as far as they have been listed.
+    devices: Vec<String>,
     /// IDs of recent messages, also in order of arrival.
     ids: HashSet<String>,
     id_order: VecDeque<String>,
@@ -794,6 +834,12 @@ impl App {
             sharing: Vec::new(),
             shared: 0,
             uploads: Vec::new(),
+            data_dir: identity.data_dir.clone(),
+            address: identity.address.clone(),
+            device: None,
+            keys_offered: false,
+            new_keys: 0,
+            devices: Vec::new(),
             ids: HashSet::new(),
             id_order: VecDeque::new(),
             replaying: None,
@@ -1094,6 +1140,8 @@ impl App {
         self.account = None;
         self.offered_caps.clear();
         self.support = Support::default();
+        self.keys_offered = false;
+        self.new_keys = 0;
         // Anything still queued was meant for the old session.
         self.outgoing.clear();
         self.replaying = None;
@@ -1564,6 +1612,7 @@ impl App {
                 let text = message.params.last().map_or("", String::as_str);
                 self.info(self.active, text);
             }
+            "KEYS" => self.on_keys(message),
             "UPLOAD" => {
                 self.allow_image(Some(arg(0)));
             }
@@ -2363,7 +2412,10 @@ impl App {
             RPL_MONONLINE | RPL_MONOFFLINE => {
                 self.on_monitored(arg(1), code == RPL_MONONLINE);
             }
-            RPL_ISUPPORT => rest.iter().for_each(|token| self.support.learn(token)),
+            RPL_ISUPPORT => {
+                rest.iter().for_each(|token| self.support.learn(token));
+                self.offer_keys();
+            }
             RPL_NAMREPLY => {
                 let Some(index) = self.find(arg(2)) else {
                     return;
@@ -2448,6 +2500,7 @@ impl App {
             RPL_LOGGEDIN => {
                 self.account = Some(arg(2).into());
                 self.info(0, arg(3));
+                self.offer_keys();
             }
             RPL_SASLSUCCESS => self.end_negotiation(),
             ERR_SASLFAIL | ERR_SASLTOOLONG | ERR_SASLABORTED => {
@@ -2645,6 +2698,126 @@ impl App {
                 index: 0,
             });
         }
+    }
+
+    // --- Keys -------------------------------------------------------------
+
+    /// Tells the server about the keys of this device, once per connection.
+    fn offer_keys(&mut self) {
+        let (Some(account), Some(directory)) = (&self.account, &self.data_dir) else {
+            return;
+        };
+        if self.keys_offered || !self.support.keys {
+            return;
+        }
+        self.keys_offered = true;
+        if !self.device.as_ref().is_some_and(|d| d.belongs_to(account)) {
+            // First, as it may be the same file.
+            self.device = None;
+            match keys::Device::open(directory, &self.address, account) {
+                Ok(device) => self.device = Some(device),
+                Err(error) => return self.event(0, format!("No encryption keys: {error:#}")),
+            }
+        }
+        let published = self.device.as_mut().map(keys::Device::publish);
+        match published {
+            Some(Ok(keys)) => {
+                let message = Message::new("KEYS").param("PUBLISH");
+                self.send(keys.into_iter().fold(message, Message::param));
+            }
+            Some(Err(error)) => {
+                // Keys that cannot be saved must not be used.
+                self.device = None;
+                self.event(0, format!("No encryption keys: {error:#}"));
+            }
+            None => {}
+        }
+    }
+
+    fn on_keys(&mut self, message: &Message) {
+        let arg = |n: usize| message.params.get(n).map_or("", String::as_str);
+        match arg(0) {
+            "COUNT" => {
+                let count = arg(2).parse().unwrap_or(ONE_TIME_KEYS);
+                let Some(device) = self.device.as_mut().filter(|d| d.name() == arg(1)) else {
+                    return;
+                };
+                if count >= FEW_KEYS || self.new_keys >= MAX_NEW_KEYS {
+                    return;
+                }
+                let missing = ONE_TIME_KEYS - count;
+                self.new_keys += missing;
+                match device.one_time_keys(missing) {
+                    Ok(keys) => {
+                        for keys in keys.chunks(KEYS_PER_LINE) {
+                            let mut message = Message::new("KEYS").param("ADD");
+                            for (key, signature) in keys {
+                                message = message.param(key).param(signature);
+                            }
+                            self.send(message);
+                        }
+                    }
+                    Err(error) => {
+                        self.device = None;
+                        self.event(0, format!("No encryption keys: {error:#}"));
+                    }
+                }
+            }
+            "DEVICE" if self.is_own_account(arg(1)) => self.devices.push(arg(2).into()),
+            "END" if self.is_own_account(arg(1)) => self.show_devices(),
+            "REMOVED" => {
+                let text = format!(
+                    "Removed {}. If someone else has it, change your password too, or it can return",
+                    short_name(arg(1))
+                );
+                self.info(self.active, text);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_own_account(&self, name: &str) -> bool {
+        self.account.as_ref().is_some_and(|own| irc_eq(own, name))
+    }
+
+    fn list_devices(&mut self) {
+        match &self.account {
+            _ if !self.support.keys => self.error("This server does not pass on keys"),
+            None => self.error("Log in first, by starting with --account"),
+            Some(account) => {
+                let list = Message::new("KEYS").param("LIST").param(account);
+                self.devices.clear();
+                self.send(list);
+            }
+        }
+    }
+
+    fn show_devices(&mut self) {
+        let own = self.device.as_ref().map(keys::Device::name);
+        let mut names: Vec<String> = Vec::new();
+        for device in &self.devices {
+            let here = own.as_ref() == Some(device);
+            let here = if here { " (this one)" } else { "" };
+            names.push(format!("{}{here}", short_name(device)));
+        }
+        let text = if names.is_empty() {
+            "None of your devices has published keys".into()
+        } else {
+            format!("Your devices with keys: {}", names.join(", "))
+        };
+        self.info(self.active, text);
+    }
+
+    fn remove_device(&mut self, start: &str) {
+        let mut found = self.devices.iter().filter(|name| name.starts_with(start));
+        let (Some(name), None) = (found.next().cloned(), found.next()) else {
+            return self.error("Give the name of one device, as shown by /devices");
+        };
+        if self.device.as_ref().is_some_and(|own| own.name() == name) {
+            return self.error("This is the device that you are using");
+        }
+        self.devices.retain(|device| *device != name);
+        self.send(Message::new("KEYS").param("REMOVE").param(name));
     }
 
     // --- Images -----------------------------------------------------------
@@ -3004,6 +3177,10 @@ impl App {
             "/monitor" => return self.change_monitored(first, true),
             "/unmonitor" if !first.is_empty() => return self.change_monitored(first, false),
             "/setname" if !args.is_empty() => Message::new("SETNAME").trailing(args),
+            "/devices" if args.is_empty() => return self.list_devices(),
+            "/devices" if first == "remove" && !after_first.is_empty() => {
+                return self.remove_device(after_first);
+            }
             "/image" if !args.is_empty() => return self.share(args),
             "/search" if !args.is_empty() => return self.search(args),
             "/color" if !after_first.is_empty() => return self.colour(first, after_first),
@@ -3350,6 +3527,8 @@ mod tests {
             alerts: vec![],
             muted: vec![],
             monitored: vec![],
+            data_dir: None,
+            address: "irc.test:6667".into(),
         };
         let mut app = App::new("irc.test", &identity);
         app.take_outgoing();
@@ -3419,6 +3598,8 @@ mod tests {
             alerts: vec![],
             muted: vec![],
             monitored: vec![],
+            data_dir: None,
+            address: "irc.test:6667".into(),
         };
         let mut app = App::new("irc.test", &identity);
         assert_eq!(
@@ -3684,6 +3865,8 @@ mod tests {
             alerts: vec![],
             muted: vec![],
             monitored: vec![],
+            data_dir: None,
+            address: "irc.test:6667".into(),
         };
         let mut app = App::new("irc.test", &identity);
         sent(&mut app);
@@ -4019,6 +4202,79 @@ mod tests {
         feed(&mut app, "BATCH +c soju.im/search");
         feed(&mut app, "BATCH -c");
         assert_eq!(texts(&mut app).last().unwrap(), "vic <vic> a secret lunch");
+    }
+
+    #[test]
+    fn publishing_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = joined();
+        app.data_dir = Some(directory.path().into());
+        feed(
+            &mut app,
+            ":srv 900 me me!u@h me :You are now logged in as me",
+        );
+        assert!(
+            sent(&mut app).is_empty(),
+            "not to servers that do not know this"
+        );
+        feed(&mut app, ":srv 005 me relayirc/KEYS :are supported");
+        feed(&mut app, ":srv 005 me MONITOR=100 :are supported");
+        let published = sent(&mut app);
+        assert!(published.len() == 1 && published[0].starts_with("KEYS PUBLISH "));
+        let name = app.device.as_ref().unwrap().name();
+        feed(&mut app, ":srv KEYS COUNT other 0");
+        feed(&mut app, &format!(":srv KEYS COUNT {name} 10"));
+        assert!(sent(&mut app).is_empty());
+        feed(&mut app, &format!(":srv KEYS COUNT {name} 4"));
+        let added = sent(&mut app);
+        assert_eq!(added.len(), 6);
+        let keys = |line: &String| (line.split(' ').count() - 2) / 2;
+        assert_eq!(added.iter().map(keys).sum::<usize>(), 16);
+        assert!(added.iter().all(|line| line.len() <= 510));
+        feed(&mut app, &format!(":srv KEYS ADDED {name} 7"));
+        assert!(sent(&mut app).is_empty(), "the rest is on its way");
+
+        // Only one program can use them.
+        let mut second = joined();
+        second.data_dir = Some(directory.path().into());
+        feed(&mut second, ":srv 005 me relayirc/KEYS :are supported");
+        feed(
+            &mut second,
+            ":srv 900 me me!u@h me :You are now logged in as me",
+        );
+        assert!(sent(&mut second).is_empty());
+        assert!(last(&second, 0).text.contains("another client"));
+        for _ in 0..1000 {
+            feed(&mut app, &format!(":srv KEYS COUNT {name} 0"));
+            if sent(&mut app).is_empty() {
+                break;
+            }
+        }
+        assert!(app.new_keys < MAX_NEW_KEYS + ONE_TIME_KEYS);
+
+        // The same device after reconnecting.
+        app.on_closed("gone");
+        app.on_connected();
+        sent(&mut app);
+        feed(
+            &mut app,
+            ":srv 900 * me!u@h me :You are now logged in as me",
+        );
+        feed(&mut app, ":srv 005 me relayirc/KEYS :are supported");
+        assert_eq!(sent(&mut app), published);
+
+        assert_eq!(enter(&mut app, "/devices"), ["KEYS LIST me"]);
+        feed(&mut app, &format!(":srv KEYS DEVICE me {name} signing"));
+        feed(&mut app, ":srv KEYS DEVICE me phone12345 signing");
+        feed(&mut app, ":srv KEYS END me");
+        let text = &last(&app, app.active).text;
+        let start = &name[..8];
+        let expected = format!("Your devices with keys: {start} (this one), phone123");
+        assert_eq!(*text, expected);
+        assert!(enter(&mut app, &format!("/devices remove {start}")).is_empty());
+        assert!(enter(&mut app, "/devices remove x").is_empty());
+        let removed = enter(&mut app, "/devices remove phone123");
+        assert_eq!(removed, ["KEYS REMOVE phone12345"]);
     }
 
     #[test]

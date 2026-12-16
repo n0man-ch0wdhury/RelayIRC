@@ -20,12 +20,15 @@ ratatui.workspace = true
 relayirc-proto.workspace = true
 rpassword.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 url.workspace = true
+vodozemac.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
